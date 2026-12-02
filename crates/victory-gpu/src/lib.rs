@@ -358,6 +358,20 @@ pub use shadow::{
 };
 #[cfg(windows)]
 pub use arena::arena_reserved;
+/// Whether the title's physical pages the card reads are at home on the card
+/// (`VICTORY_PAGES_ON_CARD=1`): their writers copy what they write into the
+/// homes too ([`physical_page_written`]).
+#[cfg(windows)]
+pub fn pages_on_card() -> bool {
+    arena::homes::asked()
+}
+/// A writer wrote `bytes` bytes at `within` of the physical page of
+/// `section` at byte `offset`, read from `from`: into its home on the card,
+/// if it has one (`VICTORY_PAGES_ON_CARD=1`).
+#[cfg(windows)]
+pub fn physical_page_written(section: usize, offset: u64, within: usize, from: *const u8, bytes: usize) {
+    arena::homes::written(section, offset, within, from, bytes);
+}
 
 /// The title asks Windows about `[at, at + len)` (`XMemVirtualQuery`): the
 /// arena's pages the no-access probe shut there are opened first, counted as
