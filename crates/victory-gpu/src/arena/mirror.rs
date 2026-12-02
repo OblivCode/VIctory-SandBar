@@ -374,6 +374,12 @@ pub(crate) fn in_pool(at: usize) -> bool {
     POOL.get().and_then(Option::as_ref).is_some_and(|m| (m.at..m.at + m.len).contains(&at))
 }
 
+/// Whether title address `at` lies in a tile of the pool's mirror that has
+/// card memory (for `super::remaps`' line).
+pub(crate) fn pool_on_card(at: usize) -> bool {
+    POOL.get().and_then(Option::as_ref).is_some_and(|m| (m.at..m.at + m.len).contains(&at) && m.is_committed((at - m.at) / TILE))
+}
+
 /// Whether `[at, end)` meets the pool's mirror.
 #[inline]
 pub(crate) fn meets_pool(at: usize, end: usize) -> bool {
