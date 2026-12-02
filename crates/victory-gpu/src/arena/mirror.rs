@@ -870,13 +870,15 @@ fn map_region(device: &ID3D12Device, queue: &ID3D12CommandQueue, made: &Made, mu
         pending.retain(|(first, _, _, _)| seen.insert(*first));
         pending.reverse();
     }
-    // Checked, and the tiles' mapped bits set (each tile once).
+    // Checked, and the tiles' mapped bits set (each tile once). (The homes'
+    // heaps are bigger than the mirror's own.)
+    let heap_tiles = if again { super::homes::HEAP_PAGES } else { CHUNK_TILES } as usize;
     pending.retain(|(first, count, _, offset)| {
         let (first, count) = (*first as usize, *count as usize);
         let fits = count != 0
             && first + count <= tiles
             && first / WINDOW_TILES == (first + count - 1) / WINDOW_TILES
-            && *offset as usize + count <= CHUNK_TILES as usize;
+            && *offset as usize + count <= heap_tiles;
         if !fits {
             tracing::error!(first, count, offset, tiles, "arena mirror: a tile mapping out of range left out");
             return false;
