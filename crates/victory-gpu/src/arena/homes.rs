@@ -293,6 +293,43 @@ fn make_heap() -> Option<Heap> {
     Some(Heap { heap, _buffer: buffer, cpu: at as usize })
 }
 
+/// Why an arena texture is detiled from title memory with the pages at home
+/// on the card (`crate::texture`'s `ram_why`, from 1).
+pub(crate) const RAM_WHY: [&str; 5] = [
+    "the card writes it",
+    "not from mip 0",
+    "mirror textures off (VICTORY_ARENA_MIRROR_TEXTURES)",
+    "refused by the mirror",
+    "no detile on the card for its layout",
+];
+
+/// [`RAM_WHY`]'s detilings from title memory and their bytes.
+static FROM_RAM: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+
+/// An arena texture was detiled from `bytes` of title memory, for `why`
+/// ([`RAM_WHY`], from 1).
+pub(crate) fn texture_from_ram(why: u8, bytes: usize) {
+    if let Some(n) = FROM_RAM.get(why as usize - 1) {
+        n[0].fetch_add(1, Relaxed);
+        n[1].fetch_add(bytes as u64, Relaxed);
+    }
+}
+
+/// [`texture_from_ram`] a frame, by why.
+fn ram_line(frames: f64) -> String {
+    let parts: Vec<String> = FROM_RAM
+        .iter()
+        .zip(RAM_WHY)
+        .filter_map(|(n, why)| {
+            let [count, bytes] = [n[0].swap(0, Relaxed), n[1].swap(0, Relaxed)];
+            (count != 0).then(|| {
+                format!("{why} {:.1} ({:.2} MB)", count as f64 / frames.max(1.0), bytes as f64 / 1e6 / frames.max(1.0))
+            })
+        })
+        .collect();
+    format!("; arena textures detiled from title memory a frame: [{}]", parts.join(", "))
+}
+
 /// The busiest tellers of [`copy_in`]'s bytes, MB a frame.
 fn by_line(frames: f64) -> String {
     let mut all: Vec<((&str, u32), u64)> = std::mem::take(&mut *BY.lock().unwrap_or_else(|e| e.into_inner())).into_iter().collect();
@@ -336,5 +373,5 @@ pub(crate) fn line(frames: f64) -> String {
         d[FILLED_BYTES] / 1e6,
         d[COPIED_BYTES] / 1e6,
         d[REFUSED],
-    ) + &checked + &by_line(frames)
+    ) + &checked + &by_line(frames) + &ram_line(frames)
 }
