@@ -647,6 +647,9 @@ fn readable_len(addr: u64, max_bytes: u64) -> u64 {
     // this nearly every the title's quant24 VB and meshlet IB read as not there
     // and the ray-tracing scene had 7 meshes instead of ~950 (nvrt-1).
     crate::watch::materialize(addr as usize, max_bytes as usize);
+    // The same for the arena's pages the no-access probe shut
+    // (`VICTORY_ARENA_NOACCESS_PROBE=1`): opened, counted, before asking.
+    crate::arena::probe::open(addr as usize, max_bytes as usize);
     let mut cur = addr;
     let end = addr.saturating_add(max_bytes);
     while cur < end {
