@@ -5013,7 +5013,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
     // The arena uploaded on write: all that it shows now is new.
-    crate::arena::wrote(at, len);
+    crate::arena::remapped(at, len);
     // `VICTORY_ARENA_NOACCESS_PROBE=1`: made no-access, its touches counted.
     crate::arena::probe::mapped(at, len);
 }
