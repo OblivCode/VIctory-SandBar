@@ -202,6 +202,15 @@ pub(crate) fn wrote(at: usize, len: usize) {
 /// included), and only the copies by address take the remap as written.
 #[track_caller]
 pub(crate) fn remapped(at: usize, len: usize) {
+    wrote_not_homes(at, len);
+}
+
+/// [`wrote`] of bytes the pages' homes on the card have already (`homes`):
+/// a remap, which writes nothing, or a write told again at another view of
+/// the same pages, or DirectStorage's page writes, which `xmem` copies into
+/// the homes by page.
+#[track_caller]
+pub(crate) fn wrote_not_homes(at: usize, len: usize) {
     REMAP.set(true);
     wrote_by(at, len, std::panic::Location::caller());
     REMAP.set(false);
@@ -217,7 +226,7 @@ fn wrote_by(at: usize, len: usize, by: &'static std::panic::Location<'static>) {
     // With the pages at home on the card: what a writer wrote goes into the
     // homes of the pages there too (a remap writes nothing).
     if mirror::pages() && !REMAP.get() {
-        homes::copy_in(at, len);
+        homes::copy_in(at, len, by);
     }
     // The mirror's bytes to send, first: a texture that sees the count
     // raised below then finds them among the ones its submission sends

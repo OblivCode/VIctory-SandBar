@@ -209,7 +209,7 @@ pub fn written(section: usize, offset: u64, within: usize, from: *const u8, byte
 /// channel but remaps): what of it lies on pages with a home, wherever the
 /// title shows them (the arena, the page pool, any view), is copied into
 /// those homes from title memory.
-pub(crate) fn copy_in(at: usize, len: usize) {
+pub(crate) fn copy_in(at: usize, len: usize, by: &'static std::panic::Location<'static>) {
     if HOMES.lock().unwrap_or_else(|e| e.into_inner()).of.is_empty() {
         return;
     }
@@ -226,12 +226,17 @@ pub(crate) fn copy_in(at: usize, len: usize) {
                 let dst = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, b - a) };
                 if crate::host::read_into(a as *const u8, dst) {
                     COUNTS[COPIED_BYTES].fetch_add((b - a) as u64, Relaxed);
+                    let mut by_whom = BY.lock().unwrap_or_else(|e| e.into_inner());
+                    *by_whom.entry((by.file(), by.line())).or_default() += (b - a) as u64;
                 }
             }
         }
         page += PAGE;
     }
 }
+
+/// Bytes [`copy_in`] copied, by the code that told of the write.
+static BY: Mutex<BTreeMap<(&'static str, u32), u64>> = Mutex::new(BTreeMap::new());
 
 /// The title gave back a section: its pages' homes are given out again. (The
 /// mirror's tiles that show them are mapped anew when the title shows other
@@ -288,6 +293,15 @@ fn make_heap() -> Option<Heap> {
     Some(Heap { heap, _buffer: buffer, cpu: at as usize })
 }
 
+/// The busiest tellers of [`copy_in`]'s bytes, MB a frame.
+fn by_line(frames: f64) -> String {
+    let mut all: Vec<((&str, u32), u64)> = std::mem::take(&mut *BY.lock().unwrap_or_else(|e| e.into_inner())).into_iter().collect();
+    all.sort_by_key(|e| std::cmp::Reverse(e.1));
+    let parts: Vec<String> =
+        all.iter().take(6).map(|((file, line), n)| format!("{file}:{line} {:.2}", *n as f64 / 1e6 / frames.max(1.0))).collect();
+    format!("; copied in by: [{}]", parts.join(", "))
+}
+
 /// The line for the mirror's frame line: homes now and their MB; per frame,
 /// made, given back, remaps served by a tile mapping, DirectStorage's MB
 /// copied in, MB filled from title memory, refused.
@@ -322,5 +336,5 @@ pub(crate) fn line(frames: f64) -> String {
         d[FILLED_BYTES] / 1e6,
         d[COPIED_BYTES] / 1e6,
         d[REFUSED],
-    ) + &checked
+    ) + &checked + &by_line(frames)
 }
