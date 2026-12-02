@@ -32,6 +32,7 @@
 
 pub(crate) mod mirror;
 pub(crate) mod probe;
+pub(crate) mod remaps;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -76,6 +77,7 @@ pub(crate) fn check_on() -> bool {
 /// here on.
 pub fn arena_reserved(at: usize, len: usize, protect: u32) {
     crate::rtcard::stale::placeholder(at, len, protect);
+    remaps::reserved(at, len, protect);
     if !upload_on() || len < SMALLEST || at == 0 {
         return;
     }
