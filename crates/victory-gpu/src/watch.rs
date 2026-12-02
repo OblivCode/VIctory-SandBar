@@ -4459,15 +4459,26 @@ pub fn stream_written(at: usize, len: usize, all_views: bool) {
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
 /// is dropped ([`kernel_writing`]).
-pub struct KernelWrite(usize, usize, #[allow(dead_code)] crate::arena::Noting);
+pub struct KernelWrite(
+    usize,
+    usize,
+    #[allow(dead_code)] crate::arena::Noting,
+    /// `VICTORY_ARENA_NOACCESS_PROBE=1`: the arena's pages of it held open.
+    #[allow(dead_code)] Option<crate::arena::probe::Hold>,
+);
 
 /// The runtime is about to have the kernel write title memory
 /// `[at, at + len)` (a file read): its guarded blocks are opened, as by
 /// [`writing`], and no refresh guards them again before what this returns is
 /// dropped, at the end of that call. One that did would make the kernel's
 /// write fail (the kernel does not fault into our handler): a read cut
-/// short, which the title takes for what the file holds.
+/// short, which the title takes for what the file holds. The same goes for
+/// the arena's pages the no-access probe shuts (`crate::arena::probe`): they
+/// are opened first and held open until then (counted as the caller's).
+#[track_caller]
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    // Before anything else: the kernel's write must find them open.
+    let held = crate::arena::probe::hold(at, len);
     #[cfg(windows)]
     if crate::copycount::copies_on() {
         crate::copycount::noted_write("file reads", at as u64, len as u64);
@@ -4495,7 +4506,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     // The arena uploaded on write: noted now and again when the read is
     // done (the bytes are in when this is dropped).
     crate::arena::wrote(at, len);
-    KernelWrite(first, if len == 0 { first } else { last }, crate::arena::Noting::new(at, len))
+    KernelWrite(first, if len == 0 { first } else { last }, crate::arena::Noting::new(at, len), held)
 }
 
 impl Drop for KernelWrite {
@@ -5002,6 +5013,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
     // The arena uploaded on write: all that it shows now is new.
     crate::arena::wrote(at, len);
+    // `VICTORY_ARENA_NOACCESS_PROBE=1`: made no-access, its touches counted.
+    crate::arena::probe::mapped(at, len);
 }
 
 /// Runs `f`, in which this thread changes many mappings of title memory
@@ -5020,6 +5033,7 @@ pub fn title_memory_notes_gathered<R>(f: impl FnOnce() -> R) -> R {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    crate::arena::probe::unmapped(at, len);
     crate::texback::remapped(at, len);
     #[cfg(windows)]
     crate::hwrt::title_memory_freed(at, len);
@@ -5276,6 +5290,12 @@ pub(crate) fn install() {
     };
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
         let _fault = crate::timeline::span("a fault looked at");
+        // The arena's pages made no-access (`VICTORY_ARENA_NOACCESS_PROBE=1`):
+        // opened and counted, before anything here sends a copy of ours to
+        // its failing exit.
+        if crate::arena::probe::fault(info) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
         const READ: usize = 0;
