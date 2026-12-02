@@ -914,6 +914,15 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             let twice = shown.len() == 2;
             v.pages_twice += usize::from(twice);
         }
+        // `VICTORY_ARENA_REMAP_STATS=1`: whether the arena showed these pages before.
+        if crate::arena::remaps::on()
+            && let Some((lo, hi)) = crate::arena::remaps::range()
+            && at >= lo
+            && at < hi
+        {
+            let outside = |off: u64| v.pages.get(&(section, off)).and_then(|shown| shown.iter().copied().find(|&a| a < lo || a >= hi));
+            crate::arena::remaps::mapped(at, len, section, offset, outside);
+        }
         sync_view_bounds(&v);
     }
     // This view is writable from now on: a guard over the same bytes at
