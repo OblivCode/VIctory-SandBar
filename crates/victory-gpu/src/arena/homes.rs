@@ -43,7 +43,7 @@ pub(crate) const PAGE: usize = 64 << 10;
 /// The homes' heaps: few, so few mappings for the CPU take the title's
 /// address window.
 const HEAP: u64 = 256 << 20;
-const HEAP_PAGES: u32 = (HEAP / PAGE as u64) as u32;
+pub(crate) const HEAP_PAGES: u32 = (HEAP / PAGE as u64) as u32;
 
 /// Whether the pages are at home on the card (`VICTORY_PAGES_ON_CARD=1`).
 pub(crate) fn asked() -> bool {
@@ -77,13 +77,14 @@ static HOMES: Mutex<Homes> = Mutex::new(Homes { heaps: Vec::new(), used: 0, free
 /// Counters for the line: homes made, given back, bytes of DirectStorage
 /// copied into homes, tile mappings asked for by remaps, refused (full or no
 /// heap).
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 const MADE: usize = 0;
 const GIVEN_BACK: usize = 1;
 const WRITTEN_BYTES: usize = 2;
 const REMAPS: usize = 3;
 const REFUSED: usize = 4;
 const FILLED_BYTES: usize = 5;
+const COPIED_BYTES: usize = 6;
 
 pub(crate) fn counted(what: usize, n: u64) {
     COUNTS[what].fetch_add(n, Relaxed);
@@ -97,6 +98,9 @@ pub(crate) const COUNT_REMAPS: usize = REMAPS;
 pub(crate) fn home(section: usize, offset: u64, from: usize, most: u64) -> Option<(ID3D12Heap, u32)> {
     let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&(h, p)) = homes.of.get(&(section, offset)) {
+        if check() != 0 {
+            check_page(homes.heaps[h as usize].cpu + p as usize * PAGE, from);
+        }
         return Some((homes.heaps[h as usize].heap.clone(), p));
     }
     if homes.of.len() as u64 >= most {
@@ -134,6 +138,44 @@ pub(crate) fn home(section: usize, offset: u64, from: usize, most: u64) -> Optio
     Some((heap, p))
 }
 
+/// `VICTORY_PAGES_CHECK` (off by default; a measurement): `1`, a page that
+/// has a home and is shown again (a remap, or a range made over it) has its
+/// home compared with title memory, and the pages that differ are counted;
+/// `refill`, those are then filled from title memory again (the copy by
+/// address the mirror did, for these pages only).
+fn check() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_PAGES_CHECK").as_deref() {
+        Ok("1") => 1,
+        Ok("refill") => 2,
+        _ => 0,
+    })
+}
+
+/// Checked pages: the same, differing, and their differing bytes.
+static CHECKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn check_page(home: usize, from: usize) {
+    let mut title = vec![0u8; PAGE];
+    if !crate::host::read_into(from as *const u8, &mut title) {
+        return;
+    }
+    let mut ours = vec![0u8; PAGE];
+    // SAFETY: a home of ours, mapped for the CPU, a page long.
+    unsafe { std::ptr::copy_nonoverlapping(home as *const u8, ours.as_mut_ptr(), PAGE) };
+    let differ = title.iter().zip(&ours).filter(|(a, b)| a != b).count();
+    if differ == 0 {
+        CHECKED[0].fetch_add(1, Relaxed);
+        return;
+    }
+    CHECKED[1].fetch_add(1, Relaxed);
+    CHECKED[2].fetch_add(differ as u64, Relaxed);
+    if check() == 2 {
+        // SAFETY: as above.
+        unsafe { std::ptr::copy_nonoverlapping(title.as_ptr(), home as *mut u8, PAGE) };
+    }
+}
+
 /// The heap of any home (for a copy in place over tiles with no page yet).
 pub(crate) fn any_heap() -> Option<ID3D12Heap> {
     let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
@@ -161,6 +203,34 @@ pub fn written(section: usize, offset: u64, within: usize, from: *const u8, byte
     // `within`, inside its page (checked above).
     unsafe { std::ptr::copy_nonoverlapping(from, to as *mut u8, bytes) };
     COUNTS[WRITTEN_BYTES].fetch_add(bytes as u64, Relaxed);
+}
+
+/// A writer wrote `[at, at + len)` of title memory (`super::wrote`, every
+/// channel but remaps): what of it lies on pages with a home, wherever the
+/// title shows them (the arena, the page pool, any view), is copied into
+/// those homes from title memory.
+pub(crate) fn copy_in(at: usize, len: usize) {
+    if HOMES.lock().unwrap_or_else(|e| e.into_inner()).of.is_empty() {
+        return;
+    }
+    let (from, to) = (at, at.saturating_add(len));
+    let mut page = from & !(PAGE - 1);
+    while page < to {
+        let (a, b) = (from.max(page), to.min(page + PAGE));
+        if let Some((section, offset)) = crate::inplace::page_at(page) {
+            let homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&(h, p)) = homes.of.get(&(section, offset)) {
+                let dst = homes.heaps[h as usize].cpu + p as usize * PAGE + (a - page);
+                // SAFETY: a home of ours, mapped for the CPU; `b - a` bytes
+                // inside its page.
+                let dst = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, b - a) };
+                if crate::host::read_into(a as *const u8, dst) {
+                    COUNTS[COPIED_BYTES].fetch_add((b - a) as u64, Relaxed);
+                }
+            }
+        }
+        page += PAGE;
+    }
 }
 
 /// The title gave back a section: its pages' homes are given out again. (The
@@ -222,14 +292,26 @@ fn make_heap() -> Option<Heap> {
 /// made, given back, remaps served by a tile mapping, DirectStorage's MB
 /// copied in, MB filled from title memory, refused.
 pub(crate) fn line(frames: f64) -> String {
-    static BEFORE: Mutex<[u64; 6]> = Mutex::new([0; 6]);
-    let now: [u64; 6] = std::array::from_fn(|i| COUNTS[i].load(Relaxed));
+    static BEFORE: Mutex<[u64; 7]> = Mutex::new([0; 7]);
+    let now: [u64; 7] = std::array::from_fn(|i| COUNTS[i].load(Relaxed));
     let mut before = BEFORE.lock().unwrap_or_else(|e| e.into_inner());
-    let d: [f64; 6] = std::array::from_fn(|i| (now[i] - before[i]) as f64 / frames.max(1.0));
+    let d: [f64; 7] = std::array::from_fn(|i| (now[i] - before[i]) as f64 / frames.max(1.0));
     *before = now;
     let homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+    let checked = if check() != 0 {
+        let [same, differ, bytes] = std::array::from_fn(|i| CHECKED[i].swap(0, Relaxed));
+        format!(
+            "; checked (VICTORY_PAGES_CHECK) a frame: {:.1} pages the same as title memory, {:.1} differing ({:.0} bytes each){}",
+            same as f64 / frames.max(1.0),
+            differ as f64 / frames.max(1.0),
+            bytes as f64 / differ.max(1) as f64,
+            if check() == 2 { ", filled again" } else { "" }
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "; pages on the card (VICTORY_PAGES_ON_CARD): {} homes ({} MB in {} heaps); a frame {:.1} made, {:.1} given back, {:.1} remaps as tile mappings, {:.2} MB from DirectStorage, {:.2} MB filled from title memory, {:.1} refused",
+        "; pages on the card (VICTORY_PAGES_ON_CARD): {} homes ({} MB in {} heaps); a frame {:.1} made, {:.1} given back, {:.1} remaps as tile mappings, {:.2} MB from DirectStorage, {:.2} MB filled from title memory, {:.2} MB of other writers' notices copied in, {:.1} refused",
         homes.of.len(),
         (homes.of.len() * PAGE) >> 20,
         homes.heaps.len(),
@@ -238,6 +320,7 @@ pub(crate) fn line(frames: f64) -> String {
         d[REMAPS],
         d[WRITTEN_BYTES] / 1e6,
         d[FILLED_BYTES] / 1e6,
+        d[COPIED_BYTES] / 1e6,
         d[REFUSED],
-    )
+    ) + &checked
 }
