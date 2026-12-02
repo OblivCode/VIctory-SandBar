@@ -31,6 +31,35 @@ pub(crate) fn reserved(at: usize, len: usize, protect: u32) {
     if on() && at != 0 && len >= super::SMALLEST && protect & 0xf800 != 0 {
         let _ = RANGE.set((at, at + len));
     }
+    if on() && at != 0 && (2usize << 30..=8usize << 30).contains(&len) {
+        let _ = POOL_RANGE.set((at, at + len));
+    }
+}
+
+/// The title's page pool (the first placeholder of 2-8 GiB): whether a page
+/// it maps there was there before at the same address, at another, or never.
+static POOL_RANGE: OnceLock<(usize, usize)> = OnceLock::new();
+static POOL_LAST: Mutex<Option<HashMap<(usize, u64), usize>>> = Mutex::new(None);
+const POOL_NAMES: [&str; 3] = ["new", "same_address", "other_address"];
+static POOL_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(crate) fn pool_range() -> Option<(usize, usize)> {
+    POOL_RANGE.get().copied()
+}
+
+/// The title mapped `[at, at + len)` of its page pool as `section` from `offset`.
+pub(crate) fn pool_mapped(at: usize, len: usize, section: usize, offset: u64) {
+    let mut last = POOL_LAST.lock().unwrap();
+    let last = last.get_or_insert_with(HashMap::new);
+    for k in 0..len.div_ceil(PAGE) {
+        let (here, off) = (at + k * PAGE, offset + (k * PAGE) as u64);
+        let kind = match last.insert((section, off), here) {
+            None => 0,
+            Some(was) if was == here => 1,
+            Some(_) => 2,
+        };
+        POOL_COUNTS[kind].fetch_add(1, Relaxed);
+    }
 }
 
 pub(crate) fn range() -> Option<(usize, usize)> {
@@ -139,6 +168,10 @@ fn line() {
     for (base, n) in places.iter().take(6) {
         parts += &format!(" {:#x}: {n}", base << 28);
     }
-    parts += " ]";
+    parts += " ]; page pool mappings by the page's address there before:";
+    for (i, name) in POOL_NAMES.iter().enumerate() {
+        let per = POOL_COUNTS[i].swap(0, Relaxed) as f64 / secs;
+        parts += &format!(" {name}={per:.1}/s");
+    }
     tracing::info!("arena remaps (VICTORY_ARENA_REMAP_STATS=1): 64 KiB pages the title mapped into the arena, by whether the physical page was shown there before;{parts}");
 }
