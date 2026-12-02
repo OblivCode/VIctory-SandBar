@@ -196,8 +196,29 @@ pub(crate) fn wrote(at: usize, len: usize) {
     wrote_by(at, len, std::panic::Location::caller());
 }
 
+/// [`wrote`] for a remap: the title shows other pages at `[at, at + len)`.
+/// Nothing was written to those pages; with the pages at home on the card
+/// (`homes`) their homes keep what they hold (what the card wrote there
+/// included), and only the copies by address take the remap as written.
+#[track_caller]
+pub(crate) fn remapped(at: usize, len: usize) {
+    REMAP.set(true);
+    wrote_by(at, len, std::panic::Location::caller());
+    REMAP.set(false);
+}
+
+thread_local! {
+    /// Whether this thread's [`wrote_by`] is for a remap ([`remapped`]).
+    static REMAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// [`wrote`], told by the code at `by` (for the check's notes, [`Last`]).
 fn wrote_by(at: usize, len: usize, by: &'static std::panic::Location<'static>) {
+    // With the pages at home on the card: what a writer wrote goes into the
+    // homes of the pages there too (a remap writes nothing).
+    if mirror::pages() && !REMAP.get() {
+        homes::copy_in(at, len);
+    }
     // The mirror's bytes to send, first: a texture that sees the count
     // raised below then finds them among the ones its submission sends
     // (`mirror`'s notes).
