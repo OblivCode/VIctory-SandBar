@@ -1878,6 +1878,31 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
     if len == 0 {
         return;
     }
+    // `VICTORY_PAGES_ON_CARD=1`: what was written goes into the pages' homes
+    // on the card too, read through our view of their section.
+    #[cfg(windows)]
+    if victory_gpu::pages_on_card() {
+        let end = offset.saturating_add(len);
+        let first = offset / PAGE;
+        let slices: Vec<Option<Slice>> = {
+            let table = page_table();
+            pages.get(first..end.div_ceil(PAGE)).unwrap_or(&[]).iter().map(|page| table.pages.get(page).cloned()).collect()
+        };
+        for (i, slice) in slices.iter().enumerate() {
+            let Some(slice) = slice else { continue };
+            let lo = if i == 0 { offset % PAGE } else { 0 };
+            let hi = (end - (first + i) * PAGE).min(PAGE);
+            if let Some(view) = slice.section.window(slice.index, 1) {
+                victory_gpu::physical_page_written(
+                    slice.section.handle as usize,
+                    (slice.index * PAGE) as u64,
+                    lo,
+                    (view + lo) as *const u8,
+                    hi - lo,
+                );
+            }
+        }
+    }
     for (at, bytes) in shown_at(pages, offset, len) {
         if stream_notice() {
             victory_gpu::stream_memory_written(at, bytes, true);

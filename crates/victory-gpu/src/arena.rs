@@ -30,6 +30,7 @@
 //! noted them ([`check`]).
 #![cfg(windows)]
 
+pub(crate) mod homes;
 pub(crate) mod mirror;
 pub(crate) mod probe;
 pub(crate) mod remaps;

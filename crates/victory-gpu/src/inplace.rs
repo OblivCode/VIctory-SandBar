@@ -870,6 +870,8 @@ pub fn title_memory_section(section: usize, bytes: u64, native_importable: bool)
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
     crate::alias_rt::section_gone(section);
+    // `VICTORY_PAGES_ON_CARD=1`: its pages' homes are given out again.
+    crate::arena::homes::section_gone(section);
     // Nothing of ours may outlive the section: the port's regions over it are forgotten here
     // (their views stay mapped only while placed buffers hold them).
     crate::port::section_gone(section);
@@ -885,6 +887,14 @@ pub fn title_memory_section_gone(section: usize) {
         // (`crate::watch::title_memory_reading`), which came before this.
         unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }) };
     }
+}
+
+/// The physical page title address `at` shows: its section and the byte
+/// offset of its 64 KiB page there (`None`: no view of a section there).
+pub(crate) fn page_at(at: usize) -> Option<(usize, u64)> {
+    let v = views();
+    let (&start, &(len, section, offset)) = v.views.range(..=at).next_back()?;
+    (at < start + len).then(|| (section, offset + ((at - start) & !(K64 - 1)) as u64))
 }
 
 /// The runtime mapped `[at, at + len)` as a view of `section` from
@@ -931,6 +941,10 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
         }
         sync_view_bounds(&v);
     }
+    // `VICTORY_PAGES_ON_CARD=1`: the mirror's tiles there show these pages'
+    // homes. (Outside the views' lock: the mirror's commit takes its own lock,
+    // then that one.)
+    crate::arena::mirror::shown(at, len, section, offset);
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
