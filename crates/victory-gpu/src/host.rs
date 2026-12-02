@@ -15258,6 +15258,9 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
                 plain = n;
             }
         }
+        // The arena's pages the no-access probe shut would be taken for
+        // not there (`VICTORY_ARENA_NOACCESS_PROBE=1`): opened, counted.
+        crate::arena::probe::open(at as usize, plain);
         // SAFETY: the query inspects an address and fills a local structure.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         let size = unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) };

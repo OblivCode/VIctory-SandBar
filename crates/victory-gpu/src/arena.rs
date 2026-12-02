@@ -31,6 +31,7 @@
 #![cfg(windows)]
 
 pub(crate) mod mirror;
+pub(crate) mod probe;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -50,13 +51,14 @@ static END: AtomicUsize = AtomicUsize::new(0);
 static NOTED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the arena is uploaded on write (`VICTORY_ARENA_UPLOAD=1`, or
-/// the check below, or the mirror, which is driven by the same notices).
+/// the check below, or the mirror, which is driven by the same notices, or
+/// the no-access probe, which needs the arena out of the guards: `probe`).
 /// Read once: the arena is taken from the guards when it is reserved, for
 /// the rest of the run.
 pub(crate) fn upload_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        ["VICTORY_ARENA_UPLOAD", "VICTORY_ARENA_UPLOAD_CHECK", "VICTORY_ARENA_MIRROR"]
+        ["VICTORY_ARENA_UPLOAD", "VICTORY_ARENA_UPLOAD_CHECK", "VICTORY_ARENA_MIRROR", "VICTORY_ARENA_NOACCESS_PROBE"]
             .iter()
             .any(|name| std::env::var_os(name).is_some_and(|v| v == "1"))
     })
@@ -121,6 +123,8 @@ pub fn arena_reserved(at: usize, len: usize, protect: u32) {
         check = check_on(),
         "arena upload-on-write: the arena is neither guarded nor write-watched; the copies over it take what its writers tell (VICTORY_ARENA_UPLOAD=1)"
     );
+    // `VICTORY_ARENA_NOACCESS_PROBE=1`: its pages no-access from now on.
+    probe::start(at, len);
 }
 
 /// The title freed or decommitted `[at, at + len)` (no length: the whole

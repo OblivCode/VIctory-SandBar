@@ -354,6 +354,15 @@ pub use shadow::{
 };
 #[cfg(windows)]
 pub use arena::arena_reserved;
+
+/// The title asks Windows about `[at, at + len)` (`XMemVirtualQuery`): the
+/// arena's pages the no-access probe shut there are opened first, counted as
+/// the title's call (`VICTORY_ARENA_NOACCESS_PROBE=1`; nothing without it).
+#[cfg(windows)]
+#[track_caller]
+pub fn arena_probe_title_call(at: usize, len: usize) {
+    arena::probe::title_call(at, len);
+}
 #[cfg(windows)]
 pub use watch::{
     SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,
