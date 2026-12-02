@@ -923,6 +923,12 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             let outside = |off: u64| v.pages.get(&(section, off)).and_then(|shown| shown.iter().copied().find(|&a| a < lo || a >= hi));
             crate::arena::remaps::mapped(at, len, section, offset, outside);
         }
+        if crate::arena::remaps::on()
+            && let Some((lo, hi)) = crate::arena::remaps::pool_range()
+            && (lo..hi).contains(&at)
+        {
+            crate::arena::remaps::pool_mapped(at, len, section, offset);
+        }
         sync_view_bounds(&v);
     }
     // This view is writable from now on: a guard over the same bytes at

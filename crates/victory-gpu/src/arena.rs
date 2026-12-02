@@ -78,6 +78,7 @@ pub(crate) fn check_on() -> bool {
 pub fn arena_reserved(at: usize, len: usize, protect: u32) {
     crate::rtcard::stale::placeholder(at, len, protect);
     remaps::reserved(at, len, protect);
+    probe::placeholder(at, len);
     if !upload_on() || len < SMALLEST || at == 0 {
         return;
     }
@@ -127,7 +128,9 @@ pub fn arena_reserved(at: usize, len: usize, protect: u32) {
         "arena upload-on-write: the arena is neither guarded nor write-watched; the copies over it take what its writers tell (VICTORY_ARENA_UPLOAD=1)"
     );
     // `VICTORY_ARENA_NOACCESS_PROBE=1`: its pages no-access from now on.
-    probe::start(at, len);
+    if !probe::page_pool_asked() {
+        probe::start(at, len);
+    }
 }
 
 /// Whether the arena upload-on-write took (from the guards, `watch::own`)

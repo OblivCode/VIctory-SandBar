@@ -225,7 +225,33 @@ static HOLDS: Mutex<Vec<(usize, usize, u64)>> = Mutex::new(Vec::new());
 /// Whether the probe was asked for (`VICTORY_ARENA_NOACCESS_PROBE=1`).
 pub(crate) fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ARENA_NOACCESS_PROBE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ARENA_NOACCESS_PROBE").is_some_and(|v| v == "1" || v == "pagepool"))
+}
+
+/// `VICTORY_ARENA_NOACCESS_PROBE=pagepool`: the probe watches the title's
+/// page pool instead of the arena (the placeholder of 2-8 GiB the title
+/// fills pages in before it maps them into the arena; 3,977 MB on Series S,
+/// 6,236 MB on Series X), taken from the guards for it (`crate::watch`'s
+/// `own`), so that its pages are read-write as mapped. A measurement: the
+/// title's later stores there are then not seen by the guards, and the
+/// arena's copies of such pages may be stale.
+pub(crate) fn page_pool_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ARENA_NOACCESS_PROBE").is_some_and(|v| v == "pagepool"))
+}
+
+/// The title reserved a placeholder `[at, at + len)`: with
+/// [`page_pool_asked`], the first of 2-8 GiB is probed.
+pub(crate) fn placeholder(at: usize, len: usize) {
+    if !page_pool_asked() || at == 0 || !(2usize << 30..=8usize << 30).contains(&len) || PROBE.get().is_some() {
+        return;
+    }
+    if !crate::watch::own(at, len) {
+        tracing::warn!(at = format_args!("{at:#x}"), bytes = format_args!("{len:#x}"), "page pool no-access probe: the pool could not be taken from the guards; not probed");
+        return;
+    }
+    tracing::info!(at = format_args!("{at:#x}"), bytes = format_args!("{len:#x}"), "page pool no-access probe (VICTORY_ARENA_NOACCESS_PROBE=pagepool): this placeholder is watched, not the arena");
+    start(at, len);
 }
 
 fn number(name: &str, default: u64) -> u64 {
