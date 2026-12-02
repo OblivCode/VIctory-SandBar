@@ -4426,13 +4426,20 @@ pub fn stream_written(at: usize, len: usize, all_views: bool) {
     // The arena uploaded on write: these bytes, and where the other views
     // of their pages are in it, the same bytes there.
     if crate::arena::range().is_some() {
-        crate::arena::wrote(at, len);
+        // (Pages written through our view of them are in their homes on the
+        // card already, `xmem`'s `pages_written`; and every view of a page
+        // shares one home: told once, not at each view.)
+        if all_views {
+            crate::arena::wrote_not_homes(at, len);
+        } else {
+            crate::arena::wrote(at, len);
+        }
         if !all_views {
             let end = at.saturating_add(len);
             for block in at / BLOCK..end.div_ceil(BLOCK) {
                 let (from, to) = (at.max(block * BLOCK) - block * BLOCK, end.min((block + 1) * BLOCK) - block * BLOCK);
                 for other in crate::inplace::pages_of(block * BLOCK).into_iter().filter(|&other| other != block * BLOCK) {
-                    crate::arena::wrote(other + from, to - from);
+                    crate::arena::wrote_not_homes(other + from, to - from);
                 }
             }
         }
@@ -4567,6 +4574,7 @@ pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::syn
 /// [`page_writes`] says. Called without the runtime's page-table lock;
 /// takes the guards' lock, then, alone, the lock of the ranges kept for
 /// the texture pass.
+#[track_caller]
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     written_by(if pages { "DirectStorage (pages)" } else { "DirectStorage (written)" }, at, len, pages);
 }
@@ -4574,11 +4582,13 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
 /// The title's Bink DLL decoded a frame into its planes `[at, at + len)`
 /// (`victory-hle`'s `bink`, after `BinkDoFrame` / `BinkDoFrameAsyncWait`):
 /// written, as a DirectStorage write at an address is.
+#[track_caller]
 pub fn bink_frame_written(at: usize, len: usize) {
     written_by("Bink frames", at, len, false);
 }
 
 /// [`title_memory_written`], the channel named for the copy counter.
+#[track_caller]
 fn written_by(_channel: &'static str, at: usize, len: usize, pages: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     #[cfg(windows)]
