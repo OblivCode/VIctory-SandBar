@@ -703,6 +703,10 @@ fn virtual_query_traced(
     let size = size_of::<MEMORY_BASIC_INFORMATION>();
     // A lazy view is committed memory to the title.
     materialize_for(address as usize, 1, Touch::TitleCall);
+    // A page of the arena the no-access probe shut is read-write to the
+    // title (`VICTORY_ARENA_NOACCESS_PROBE=1`).
+    #[cfg(windows)]
+    victory_gpu::arena_probe_title_call(address as usize, 1);
     // SAFETY: the title passes room for the whole structure; the host
     // fails on a null one.
     unsafe {
