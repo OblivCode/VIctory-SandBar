@@ -249,7 +249,19 @@ pub(crate) struct Raw {
 }
 
 pub(crate) fn raw_layout(layout: &Layout) -> Raw {
-    let mask_at = layout.size.next_multiple_of(16);
+    raw_layout_at(layout, layout.size.next_multiple_of(16))
+}
+
+/// [`raw_layout`] for a texture whose tiled bytes the card reads where they
+/// lie (the card's memory, or the arena's mirror): the staging buffer holds
+/// only the mask and the tables, not a copy-sized hole before them that
+/// nothing reads (a committed upload buffer of the texture's size, made and
+/// zeroed by Windows, for every such texture).
+pub(crate) fn raw_layout_in_place(layout: &Layout) -> Raw {
+    raw_layout_at(layout, 0)
+}
+
+fn raw_layout_at(layout: &Layout, mask_at: u64) -> Raw {
     let tables_at = mask_at + 16;
     let words: usize = layout.pattern_tables().iter().map(|t| t.len()).sum();
     Raw {
@@ -296,13 +308,16 @@ pub(crate) struct Job {
 }
 
 /// The dispatches that detile every subresource of `layout` into a buffer
-/// laid out as `footprints` (and `rows`), subresource `i` being mip
-/// `i % mips` of slice `i / mips`; `None` if one cannot be detiled this
+/// laid out as `footprints` (and `rows`), subresource `i` being the title's
+/// mip `first + i % mips` of slice `i / mips` (`mips` subresources a slice:
+/// a texture read from a later level holds only the levels from `first`
+/// on); `None` if one cannot be detiled this
 /// way (the texture is then detiled on the PC).
 pub(crate) fn jobs(
     layout: &Layout,
     footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
     rows: &[u32],
+    first: u32,
     mips: u32,
     raw: &Raw,
 ) -> Option<Vec<Job>> {
@@ -310,7 +325,7 @@ pub(crate) fn jobs(
     let mask_at = u32::try_from(raw.mask_at).ok()?;
     let mut out = Vec::with_capacity(footprints.len());
     for (i, (footprint, &row_count)) in footprints.iter().zip(rows).enumerate() {
-        let (mip, slice) = (i as u32 % mips, i as u32 / mips);
+        let (mip, slice) = (first + i as u32 % mips, i as u32 / mips);
         let p = layout.detile_params(mip, slice)?;
         let f = footprint.Footprint;
         let bytes = u64::from(p.width) * u64::from(p.element_bytes);
@@ -501,8 +516,9 @@ mod tests {
     /// The bytes the CPU detile and the card detile leave in a buffer laid
     /// out as the host texture's subresources, for `case`, from the same
     /// pseudo-random tiled bytes; `held` as the mask of held levels (the
-    /// CPU's zeros for the others, as `Staging::detile` writes them).
-    fn both(rig: &mut Rig, d: &Detiler, case: &Case, held: u32) -> bool {
+    /// CPU's zeros for the others, as `Staging::detile` writes them); from
+    /// level `first` on (a texture read from a later level: one slice).
+    fn both(rig: &mut Rig, d: &Detiler, case: &Case, held: u32, first: u32) -> bool {
         let texture = Texture::new(&TextureDesc {
             dimension: case.dimension,
             width: case.width,
@@ -526,13 +542,15 @@ mod tests {
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             ..Default::default()
         };
-        let count = if three_d { case.mips } else { case.mips * case.depth };
+        assert!(first == 0 || (case.depth == 1 && !three_d));
+        let per = case.mips - first;
+        let count = if three_d { case.mips } else { per * case.depth };
         let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
         let mut rows = vec![0u32; count as usize];
         let mut total = 0u64;
         // SAFETY: outputs for `count` subresources.
         unsafe {
-            rig.device.GetCopyableFootprints(&host_desc, 0, count, 0, Some(footprints.as_mut_ptr()), Some(rows.as_mut_ptr()), None, Some(&mut total));
+            rig.device.GetCopyableFootprints(&host_desc, first, count, 0, Some(footprints.as_mut_ptr()), Some(rows.as_mut_ptr()), None, Some(&mut total));
         }
         // The title's bytes.
         let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(case.width * 31 + case.height);
@@ -548,7 +566,7 @@ mod tests {
         // (A last row's padding lies past `total`: room for the CPU's fills.)
         let mut cpu = vec![0xA5u8; total as usize + 4096];
         for (i, (footprint, &r)) in footprints.iter().zip(&rows).enumerate() {
-            let (mip, slice) = (i as u32 % case.mips, i as u32 / case.mips);
+            let (mip, slice) = (first + i as u32 % per, i as u32 / per);
             let f = footprint.Footprint;
             let pitch = f.RowPitch as usize;
             let len = pitch * r as usize * f.Depth as usize;
@@ -561,7 +579,7 @@ mod tests {
         }
         // The card's way.
         let raw = raw_layout(&layout);
-        let jobs = jobs(&layout, &footprints, &rows, case.mips, &raw).expect("detilable on the card");
+        let jobs = jobs(&layout, &footprints, &rows, first, per, &raw).expect("detilable on the card");
         let upload = rig.buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, raw.bytes);
         let data = map(&upload);
         // SAFETY: the mapping holds `raw.bytes`.
@@ -586,7 +604,7 @@ mod tests {
         // copy into the texture never reads).
         let mut same = true;
         for (i, (footprint, &r)) in footprints.iter().zip(&rows).enumerate() {
-            let mip = i as u32 % case.mips;
+            let mip = first + i as u32 % per;
             let m = &layout.mips[mip as usize];
             let n = layout.desc.element_bytes as usize;
             let f = footprint.Footprint;
@@ -643,12 +661,20 @@ mod tests {
         ];
         let mut all = true;
         for case in &cases {
-            all &= both(&mut rig, &d, case, u32::MAX);
+            all &= both(&mut rig, &d, case, u32::MAX, 0);
         }
         // Levels on demand: levels 0 and 1 not the title's (zeros), the rest held.
-        all &= both(&mut rig, &d, &cases[0], !0b11);
-        all &= both(&mut rig, &d, &cases[1], !0b10);
-        all &= both(&mut rig, &d, &cases[4], !0b1);
+        all &= both(&mut rig, &d, &cases[0], !0b11, 0);
+        all &= both(&mut rig, &d, &cases[1], !0b10, 0);
+        all &= both(&mut rig, &d, &cases[4], !0b1, 0);
+        // Read from a later level (only its levels from there on): BC and
+        // plain, 64 KiB and 4 KiB modes, into the mip tail, and linear.
+        all &= both(&mut rig, &d, &cases[0], u32::MAX, 2);
+        all &= both(&mut rig, &d, &cases[1], u32::MAX, 1);
+        all &= both(&mut rig, &d, &cases[2], u32::MAX, 3);
+        all &= both(&mut rig, &d, &cases[4], u32::MAX, 4);
+        all &= both(&mut rig, &d, &cases[5], u32::MAX, 1);
+        all &= both(&mut rig, &d, &cases[11], u32::MAX, 2);
         assert!(all, "the card's detiling differs from the CPU's (see above)");
     }
 
