@@ -7554,9 +7554,18 @@ impl<'a> Lower<'a> {
                 } else {
                     (rq_op::COMMITTED_OBJECT_RAY_DIR, rq_op::COMMITTED_TRIANGLE_FRONT_FACE)
                 };
-                let dx = self.s.ray_query_state_vec_f32(c, rq, dir_op, 0);
-                let dy = self.s.ray_query_state_vec_f32(c, rq, dir_op, 1);
-                let dz = self.s.ray_query_state_vec_f32(c, rq, dir_op, 2);
+                // `VICTORY_HWRT_SYNTH_UP=1` (diagnostic): the normal is the
+                // instance's +Y whatever the ray, instead of facing the ray.
+                let (dx, dy, dz) = if synth_up() {
+                    let (z, m1) = (self.s.m.f32(0), self.s.m.f32((-1.0f32).to_bits()));
+                    (z, m1, z)
+                } else {
+                    (
+                        self.s.ray_query_state_vec_f32(c, rq, dir_op, 0),
+                        self.s.ray_query_state_vec_f32(c, rq, dir_op, 1),
+                        self.s.ray_query_state_vec_f32(c, rq, dir_op, 2),
+                    )
+                };
                 let ff = self.s.ray_query_state_i1(c, rq, ff_op);
 
                 let xx = self.s.m.bin(c, Bin::Mul, dx, dx);
@@ -7731,6 +7740,20 @@ impl<'a> Lower<'a> {
         }
         Ok(())
     }
+}
+
+/// `VICTORY_HWRT_SYNTH_UP=1` (diagnostic, off by default): the triangle a
+/// lifted query gives a program that fetches its vertices
+/// ([`AttrKind::SynthTriVertex`]) has the instance's +Y as its normal instead
+/// of one facing the ray. The console gives the triangle's own normal; ours
+/// faces the ray, so whatever a program lights by it (`N.L`, `N.V`) follows
+/// the ray's direction, which a camera turning sweeps through: with this the
+/// normal stays put, wrong but steady, to tell whether reflections that
+/// "loop over the brightness range" come from here. In the shader cache key
+/// while on (`victory-gpu`'s `shader_cache`).
+pub(crate) fn synth_up() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_HWRT_SYNTH_UP").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// `VICTORY_HWRT_MIN_T=1` (off by default, under test): [`Accumulator::min_t`]

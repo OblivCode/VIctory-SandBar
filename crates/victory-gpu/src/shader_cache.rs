@@ -195,6 +195,11 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_HWRT_MIN_T=1");
             bytes.push(0);
         }
+        // And the synthetic triangles' steady normal (`VICTORY_HWRT_SYNTH_UP=1`).
+        if victory_shader::emit::hw_rt_synth_up() {
+            bytes.extend_from_slice(b"VICTORY_HWRT_SYNTH_UP=1");
+            bytes.push(0);
+        }
         // And sampled-slot marks (`VICTORY_SAMPLED_MARKS=1`): shaders translated
         // with root UAV `u251` (`SLOT_SAMPLED`) must never be served when the
         // switch is off, or `draw` leaves the root UAV unbound and the GPU faults.
@@ -1081,6 +1086,7 @@ mod tests {
             "VICTORY_HW_RT_LIFT",
             // Keyed only when on, as VICTORY_EARLY_DEPTH.
             "VICTORY_HWRT_MIN_T",
+            "VICTORY_HWRT_SYNTH_UP",
             // Keyed only when on with VICTORY_NAN_SCRUB=1 (it changes nothing without).
             "VICTORY_NAN_SCRUB_INF_CLAMP",
         ];

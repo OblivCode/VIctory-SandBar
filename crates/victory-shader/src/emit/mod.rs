@@ -356,6 +356,13 @@ pub fn hw_rt_min_t() -> bool {
     lower::rayquery::min_t_clamp()
 }
 
+/// `VICTORY_HWRT_SYNTH_UP=1` (diagnostic, off by default): a lifted query's
+/// synthetic triangle has the instance's +Y as its normal instead of facing
+/// the ray. Part of the translation: the shader cache keys on it while on.
+pub fn hw_rt_synth_up() -> bool {
+    lower::rayquery::synth_up()
+}
+
 /// What became of a compute program's ray queries with [`hw_rt`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RayQueries {
