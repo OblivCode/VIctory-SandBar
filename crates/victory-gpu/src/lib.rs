@@ -218,6 +218,8 @@ mod pairmiss;
 #[cfg(windows)]
 mod rtcard;
 #[cfg(windows)]
+mod rtlive;
+#[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 mod readback;

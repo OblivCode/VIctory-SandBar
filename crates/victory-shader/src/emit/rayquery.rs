@@ -7382,14 +7382,27 @@ impl<'a> Lower<'a> {
         // `VICTORY_HWRT_MIN_T=1` (off, under test; Darner 33ceb0a, Darner #214): a running minimum
         // of hit distances keeps only those nearer than the committed hit, as the console's
         // pruned walk gives it.
-        if min_t_clamp() && q.accumulators.iter().any(|a| a.min_t) {
+        // `VICTORY_HWRT_LIVE=1`: translated in, kept below the hit only while
+        // the flags say so (`LIVE_MIN_T`).
+        let live = super::super::hw_rt_live();
+        if (live || min_t_clamp()) && q.accumulators.iter().any(|a| a.min_t) {
             let t_f = self.s.ray_query_state_f32(done_blk, rq, rq_op::COMMITTED_RAY_T);
             cached_t = Some(self.as_int(t_f));
+            let off = live.then(|| {
+                let flags = self.live_flags();
+                let k = self.s.m.i32(super::super::shader::LIVE_MIN_T);
+                let set = self.s.m.bin(done_blk, Bin::And, flags, k);
+                let zero = self.s.m.i32(0);
+                self.s.m.cmp(done_blk, pred::EQ, set, zero)
+            });
             for (i, a) in q.accumulators.iter().enumerate() {
                 if a.min_t {
                     let acc_f = self.as_float(acc_phis[i]);
-                    let nearer = self.s.m.cmp(done_blk, pred::OLT, acc_f, t_f);
-                    acc_outs[i] = self.s.m.select(done_blk, nearer, acc_phis[i], acc_inits[i]);
+                    let mut keep = self.s.m.cmp(done_blk, pred::OLT, acc_f, t_f);
+                    if let Some(off) = off {
+                        keep = self.s.m.bin(done_blk, Bin::Or, keep, off);
+                    }
+                    acc_outs[i] = self.s.m.select(done_blk, keep, acc_phis[i], acc_inits[i]);
                 }
             }
         }
@@ -7556,15 +7569,28 @@ impl<'a> Lower<'a> {
                 };
                 // `VICTORY_HWRT_SYNTH_UP=1` (diagnostic): the normal is the
                 // instance's +Y whatever the ray, instead of facing the ray.
-                let (dx, dy, dz) = if synth_up() {
+                // With `VICTORY_HWRT_LIVE=1`, while the flags say so (`LIVE_SYNTH_UP`).
+                let live = super::super::hw_rt_live();
+                let (dx, dy, dz) = if synth_up() && !live {
                     let (z, m1) = (self.s.m.f32(0), self.s.m.f32((-1.0f32).to_bits()));
                     (z, m1, z)
                 } else {
-                    (
+                    let d = (
                         self.s.ray_query_state_vec_f32(c, rq, dir_op, 0),
                         self.s.ray_query_state_vec_f32(c, rq, dir_op, 1),
                         self.s.ray_query_state_vec_f32(c, rq, dir_op, 2),
-                    )
+                    );
+                    if live {
+                        let up = self.live_on(super::super::shader::LIVE_SYNTH_UP);
+                        let (z, m1) = (self.s.m.f32(0), self.s.m.f32((-1.0f32).to_bits()));
+                        (
+                            self.s.m.select(c, up, z, d.0),
+                            self.s.m.select(c, up, m1, d.1),
+                            self.s.m.select(c, up, z, d.2),
+                        )
+                    } else {
+                        d
+                    }
                 };
                 let ff = self.s.ray_query_state_i1(c, rq, ff_op);
 
