@@ -150,6 +150,17 @@ pub(crate) fn nan_scrub() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_NAN_SCRUB_INF_CLAMP=1` (off by default; with `VICTORY_NAN_SCRUB=1`):
+/// the scrub gives an infinity the largest finite half of its sign (±65504)
+/// instead of 0, as Darner's `nan_guard` (Darner 3ea0bbe) does: a highlight
+/// that overflowed stays the brightest value a half-float target holds
+/// rather than becoming a black hole in reflections and their history. NaN
+/// is still 0. In the shader cache key while on.
+pub(crate) fn nan_scrub_inf_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB_INF_CLAMP").is_some_and(|v| v == "1"))
+}
+
 /// Whether dword-or-wider `buffer_load_*`/`buffer_store_*` clear the two low
 /// bits of their byte address, as the console does in DWORD alignment mode
 /// (RDNA2 ISA 8.1.7). `VICTORY_VMEM_ALIGN4=0`: off. A console that runs
@@ -4386,15 +4397,33 @@ impl<'a> Lower<'a> {
     }
 
     fn scrub_nan_value(&mut self, f: V) -> V {
+        self.scrub_nan_form(f, nan_scrub_inf_clamp())
+    }
+
+    /// [`Self::scrub_nan_value`], infinities held to ±65504 with `inf_clamp`.
+    fn scrub_nan_form(&mut self, f: V, inf_clamp: bool) -> V {
         // Integer bit test so host drivers (NVIDIA fast-math) cannot fold NaN checks away.
         let c = self.cur;
         let bits = self.as_int(f);
         let mask = self.s.m.i32(0x7FFF_FFFF);
         let abs = self.s.m.bin(c, Bin::And, bits, mask);
         let inf = self.s.m.i32(0x7F80_0000);
-        let bad = self.s.m.cmp(c, pred::IUGE, abs, inf);
         let zero = self.s.m.f32(0);
-        self.s.m.select(c, bad, zero, f)
+        if !inf_clamp {
+            let bad = self.s.m.cmp(c, pred::IUGE, abs, inf);
+            return self.s.m.select(c, bad, zero, f);
+        }
+        // `VICTORY_NAN_SCRUB_INF_CLAMP=1`: an infinity becomes ±65504 (its sign
+        // kept, `0x477F_E000` is 65504.0), NaN 0.
+        let is_inf = self.s.m.cmp(c, pred::EQ, abs, inf);
+        let nan = self.s.m.cmp(c, pred::IUGT, abs, inf);
+        let sign_mask = self.s.m.i32(0x8000_0000);
+        let sign = self.s.m.bin(c, Bin::And, bits, sign_mask);
+        let half_max = self.s.m.i32(0x477F_E000);
+        let held = self.s.m.bin(c, Bin::Or, sign, half_max);
+        let held = self.as_float(held);
+        let f = self.s.m.select(c, is_inf, held, f);
+        self.s.m.select(c, nan, zero, f)
     }
 
     fn unary(&mut self, op: u32, f: V) -> V {

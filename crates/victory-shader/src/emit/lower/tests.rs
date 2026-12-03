@@ -1349,6 +1349,21 @@ fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
         "scrub_nan must select 0.0 on NaN/Inf"
     );
 
+    // `VICTORY_NAN_SCRUB_INF_CLAMP=1`: NaN still 0, an infinity ±65504 (its
+    // sign or'ed onto 0x477F_E000), both found by integer compares.
+    let preds_before_inf = l.s.m.cmp_preds().len();
+    let held = l.scrub_nan_form(sample, true);
+    let inf_preds = &l.s.m.cmp_preds()[preds_before_inf..];
+    assert!(inf_preds.iter().all(|&p| p == pred::EQ || p == pred::IUGT), "integer compares only: {inf_preds:?}");
+    assert!(inf_preds.contains(&pred::EQ) && inf_preds.contains(&pred::IUGT));
+    let Some((_, t, inner)) = l.s.m.select_operands(held) else { panic!("a select") };
+    assert_eq!(t, zero, "NaN is 0");
+    assert!(
+        matches!(l.s.m.select_operands(inner), Some((_, t, f)) if t != zero && f == sample),
+        "an infinity is held, anything else kept"
+    );
+    assert_eq!(f32::from_bits(0x477F_E000), 65504.0);
+
     let preds_before_clamp = l.s.m.cmp_preds().len();
     let clamped = l.clamp_hdr_value(sample);
     let clamp_preds = &l.s.m.cmp_preds()[preds_before_clamp..];
