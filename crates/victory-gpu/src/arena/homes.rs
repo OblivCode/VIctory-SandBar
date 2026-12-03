@@ -1200,6 +1200,40 @@ fn bucket(age: Option<u64>) -> usize {
     age.map_or(5, |a| AGE_LIMITS.iter().position(|&l| a < l).unwrap_or(4))
 }
 
+/// [`outside_write`]'s faults by what the card reads the page as in the
+/// arena: buffers or views only, textures only, both, nothing taken over it
+/// yet (with `VICTORY_ARENA_COVER_STATS=1`; else all "nothing").
+static USE_FAULTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The arena pages written so since the last line: (class as in
+/// [`USE_FAULTS`], buffers or views and textures taken over it since the start).
+static WRITTEN: Mutex<Option<std::collections::HashMap<usize, (usize, u32, u32)>>> = Mutex::new(None);
+
+/// The last line's part on what the card reads the pages written so as.
+fn use_line(frames: f64) -> String {
+    let faults: Vec<u64> = USE_FAULTS.iter().map(|f| f.swap(0, Relaxed)).collect();
+    let pages = WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let mut count = [0u64; 4];
+    let mut takes = [0u64; 4];
+    for &(class, buffers, textures) in pages.values() {
+        count[class] += 1;
+        takes[class] += u64::from(buffers) + u64::from(textures);
+    }
+    let names = ["buffers or views only", "textures only", "both", "nothing taken yet"];
+    let parts: Vec<String> = (0..4)
+        .map(|c| {
+            format!(
+                "{} {:.1} a frame, {} pages ({:.1} MB), {:.0} takes a page since the start",
+                names[c],
+                faults[c] as f64 / frames.max(1.0),
+                count[c],
+                count[c] as f64 * PAGE as f64 / (1 << 20) as f64,
+                takes[c] as f64 / count[c].max(1) as f64
+            )
+        })
+        .collect();
+    format!("; the pages written so by what the card takes them for (VICTORY_ARENA_COVER_STATS): [{}]", parts.join("; "))
+}
+
 /// Notes the ages of the views of `page` (written, outside the arena) and of
 /// its view in the arena the card reads.
 fn ages(page: usize, lo: usize, hi: usize) {
@@ -1208,6 +1242,18 @@ fn ages(page: usize, lo: usize, hi: usize) {
     let m = MAPPED_AT.lock().unwrap_or_else(|e| e.into_inner());
     let at = |a: usize| m.as_ref().and_then(|m| m.get(&a).copied());
     let (inside, outside) = (arena.and_then(at), at(page));
+    drop(m);
+    if let Some(a) = arena {
+        let [buffers, textures] = super::mirror::page_use(a);
+        let class = match (buffers > 0, textures > 0) {
+            (true, false) => 0,
+            (false, true) => 1,
+            (true, true) => 2,
+            (false, false) => 3,
+        };
+        USE_FAULTS[class].fetch_add(1, Relaxed);
+        WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(std::collections::HashMap::new).insert(a, (class, buffers, textures));
+    }
     AGES[0][bucket(inside.map(|t| now.saturating_sub(t)))].fetch_add(1, Relaxed);
     AGES[1][bucket(outside.map(|t| now.saturating_sub(t)))].fetch_add(1, Relaxed);
     if let (Some(i), Some(o)) = (inside, outside)
@@ -1244,7 +1290,8 @@ fn sites_line(frames: f64) -> String {
     ) + &{
         let take = |k: usize| -> Vec<String> { (0..6).map(|b| AGES[k][b].swap(0, Relaxed).to_string()).collect() };
         let (inside, outside, later) = (take(0), take(1), AGES[2][0].swap(0, Relaxed));
-        format!(
+        use_line(frames)
+            + &format!(
             "; their pages' views by how long ago they were mapped (under 10 ms / 100 ms / 1 s / 10 s / longer / not seen mapped): the arena's [{}], the one written [{}]; the one written mapped after the arena's: {later}",
             inside.join(" / "),
             outside.join(" / ")
