@@ -177,6 +177,13 @@ fn owned(first: usize, last: usize) -> bool {
     owned_in(&owned, first, last)
 }
 
+/// Whether all of `[start, end)` lies in memory [`own`]ed (for the unwatch
+/// census, `crate::unwatch`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn owned_range(start: usize, end: usize) -> bool {
+    owned(start / PAGE, end.div_ceil(PAGE))
+}
+
 #[inline]
 fn owned_in(owned: &[(usize, usize)], first: usize, last: usize) -> bool {
     owned.iter().any(|&(a, b)| a <= first && last <= b)

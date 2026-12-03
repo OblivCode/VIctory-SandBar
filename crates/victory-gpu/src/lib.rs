@@ -219,6 +219,8 @@ mod pairmiss;
 mod rtcard;
 #[cfg(windows)]
 mod shadow;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod unwatch;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
