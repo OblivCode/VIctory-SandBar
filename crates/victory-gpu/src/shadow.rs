@@ -6578,12 +6578,25 @@ impl Shadow {
         }
         let class = (0..mem_class::COUNT).max_by_key(|&c| by_class[c]).unwrap_or(mem_class::UNKNOWN);
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        // (As `Shadow::gpu_writes` decides it.)
+        let left = (self.card.is_some() && wc_no_back_cutoff().is_some_and(|min| self.len >= min) || self.mapped && !self.window)
+            && wc == 2;
+        let view = {
+            use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
+            // SAFETY: plain data filled in by the query.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            let n = unsafe { VirtualQuery(self.start as *const _, &mut info, size_of_val(&info)) };
+            n != 0 && info.Type == MEM_MAPPED
+        };
         crate::unwatch::Facts {
             kind,
             wc: wc == 2,
             class,
             pool: crate::cardpool::in_front(self.start, self.len),
             owned: crate::watch::owned_range(start, end),
+            left,
+            view,
         }
     }
 
@@ -7624,7 +7637,10 @@ impl Shadow {
             return 0;
         }
         #[cfg(feature = "diagnostics")]
-        let census = (crate::unwatch::on() && self.place.is_none() && self.parts.is_empty()).then(std::time::Instant::now);
+        let census = (crate::unwatch::on() && self.place.is_none() && self.parts.is_empty()).then(|| {
+            crate::unwatch::refresh_began();
+            std::time::Instant::now()
+        });
         let n = self.update_ranges(address, len);
         if let Some(class) = class {
             self.class_refreshed(class, address, len);
@@ -7862,7 +7878,11 @@ impl Shadow {
         let span_from = gaps[0].0;
         let span_to = gaps[gaps.len() - 1].1;
         #[cfg(feature = "diagnostics")]
-        let census = crate::unwatch::on().then(std::time::Instant::now);
+        let census = crate::unwatch::on().then(|| {
+            // (What earlier askings on this thread left: not this copy's.)
+            let _ = crate::watch::asked_how();
+            std::time::Instant::now()
+        });
         let Some((now, written)) = crate::watch::writes(span_from, span_to, true) else {
             return gaps.iter().map(|&(a, b)| self.update_free(a, b)).sum();
         };
@@ -7897,7 +7917,11 @@ impl Shadow {
         let prev = self.watched.load(Ordering::Relaxed);
         if prev != NOT_WATCHED {
             #[cfg(feature = "diagnostics")]
-            let census = crate::unwatch::on().then(std::time::Instant::now);
+            let census = crate::unwatch::on().then(|| {
+            // (What earlier askings on this thread left: not this copy's.)
+            let _ = crate::watch::asked_how();
+            std::time::Instant::now()
+        });
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
                 #[cfg(feature = "diagnostics")]
                 self.census_asked(census, now, &written);
@@ -8137,6 +8161,10 @@ impl Shadow {
                 by_parts(runs, &again_at, &parts)
             };
             let runs = self.card_inputs(runs);
+            #[cfg(feature = "diagnostics")]
+            if crate::unwatch::on() {
+                crate::unwatch::copied(&runs);
+            }
             self.take_all(runs)
         };
         for i in stamp {

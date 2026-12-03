@@ -79,6 +79,11 @@ pub(crate) struct Facts {
     pub(crate) pool: bool,
     /// Memory its owner tells the writes of (`crate::watch::own`).
     pub(crate) owned: bool,
+    /// What shaders write in it stays on the card (`VICTORY_WC_NO_BACK`'s
+    /// rule): it is not landed from this copy.
+    pub(crate) left: bool,
+    /// Title memory in views (`MEM_MAPPED`, xmem's physical pages).
+    pub(crate) view: bool,
 }
 
 impl Facts {
@@ -100,6 +105,11 @@ struct Judged {
     landed: bool,
 }
 
+/// Ways an asking was answered (`crate::watch::path`), and who noted pages
+/// (`crate::watch::source`).
+const PATHS: usize = 9;
+const SOURCES: usize = 8;
+
 #[derive(Default, Clone, Copy)]
 struct Cost {
     copied: u64,
@@ -107,17 +117,39 @@ struct Cost {
     refresh_us: u64,
     askings: u64,
     ask_us: u64,
+    /// Askings by the way they were answered.
+    paths: [u64; PATHS],
+    /// Nanoseconds of the askings holding their range, in the kernel's
+    /// asking, publishing.
+    ask_ns: [u64; 3],
+    /// Pages found newly written, by who noted them last; and of those,
+    /// the ones judged a landing's.
+    noted: [u64; SOURCES],
+    noted_landed: [u64; SOURCES],
+    /// Bytes refreshes copied of pages the copy never took whole before
+    /// (first takings, pages the range holds in part), and of pages written
+    /// since it took them.
+    fresh: u64,
+    again: u64,
 }
 
 impl Cost {
     fn since(&self, mark: &Cost) -> Cost {
-        Cost {
-            copied: self.copied - mark.copied,
-            refreshes: self.refreshes - mark.refreshes,
-            refresh_us: self.refresh_us - mark.refresh_us,
-            askings: self.askings - mark.askings,
-            ask_us: self.ask_us - mark.ask_us,
-        }
+        let mut out = *self;
+        out.copied -= mark.copied;
+        out.refreshes -= mark.refreshes;
+        out.refresh_us -= mark.refresh_us;
+        out.askings -= mark.askings;
+        out.ask_us -= mark.ask_us;
+        (0..PATHS).for_each(|k| out.paths[k] -= mark.paths[k]);
+        (0..3).for_each(|k| out.ask_ns[k] -= mark.ask_ns[k]);
+        (0..SOURCES).for_each(|k| {
+            out.noted[k] -= mark.noted[k];
+            out.noted_landed[k] -= mark.noted_landed[k];
+        });
+        out.fresh -= mark.fresh;
+        out.again -= mark.again;
+        out
     }
 
     fn add(&mut self, other: &Cost) {
@@ -126,7 +158,39 @@ impl Cost {
         self.refresh_us += other.refresh_us;
         self.askings += other.askings;
         self.ask_us += other.ask_us;
+        (0..PATHS).for_each(|k| self.paths[k] += other.paths[k]);
+        (0..3).for_each(|k| self.ask_ns[k] += other.ask_ns[k]);
+        (0..SOURCES).for_each(|k| {
+            self.noted[k] += other.noted[k];
+            self.noted_landed[k] += other.noted_landed[k];
+        });
+        self.fresh += other.fresh;
+        self.again += other.again;
     }
+}
+
+thread_local! {
+    /// Bytes this thread's refresh copied: of pages never taken whole, of
+    /// pages written since taken ([`copied`]).
+    static COPIED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// A refresh copies `runs` (from, to, whether the pages were taken before).
+pub(crate) fn copied(runs: &[(usize, usize, bool)]) {
+    let (mut fresh, mut again) = COPIED.get();
+    for &(a, b, known) in runs {
+        if known {
+            again += (b - a) as u64;
+        } else {
+            fresh += (b - a) as u64;
+        }
+    }
+    COPIED.set((fresh, again));
+}
+
+/// A refresh begins on this thread.
+pub(crate) fn refresh_began() {
+    COPIED.set((0, 0));
 }
 
 struct Entry {
@@ -176,7 +240,7 @@ impl Entry {
     /// landing's where `landed(page, since)` says a landing went into it
     /// since frame `since` (when the copy last looked at it). Pages written
     /// before the first asking are not counted.
-    fn judge(&mut self, now: u64, written: &[(usize, u64)], frame: u64, landed: impl Fn(usize, u64) -> bool) {
+    fn judge(&mut self, now: u64, written: &[(usize, u64)], frame: u64, landed: impl Fn(usize, u64) -> bool, new: &mut Vec<(usize, bool)>) {
         if self.base == 0 {
             self.base = now.max(1);
         }
@@ -189,11 +253,13 @@ impl Entry {
             if judged.asking == asking {
                 continue;
             }
-            if landed(page, judged.frame) {
+            let by_landing = landed(page, judged.frame);
+            if by_landing {
                 judged.landed = true;
             } else {
                 judged.cpu = true;
             }
+            new.push((page, by_landing));
             judged.asking = asking;
             judged.frame = frame;
         }
@@ -264,7 +330,7 @@ fn entry<T>(key: Key, facts: impl FnOnce() -> Facts, f: impl FnOnce(&mut Entry, 
 
 /// Facts for an entry made without them (not reached: see [`entry`]).
 fn no_facts() -> Facts {
-    Facts { kind: "?", wc: false, class: 0, pool: false, owned: false }
+    Facts { kind: "?", wc: false, class: 0, pool: false, owned: false, left: false, view: false }
 }
 
 /// Shaders are declared to write `[from, to)` of the copy `key`.
@@ -279,20 +345,44 @@ pub(crate) fn shader_wrote(key: Key, from: u64, to: u64, facts: impl FnOnce() ->
 /// `written` as `crate::watch::writes` gave them, `us` the asking's time.
 pub(crate) fn asked(key: Key, now: u64, written: &[(usize, u64)], us: u64, facts: impl FnOnce() -> Facts) {
     let frame = crate::frame::current();
+    let (how, ns) = crate::watch::asked_how();
+    let mut new = Vec::new();
     entry(key, facts, |e, _| {
         e.cost.askings += 1;
         e.cost.ask_us += us;
-        e.judge(now, written, frame, |page, since| {
-            crate::watch::landed_lately(page * PAGE, PAGE, frame.saturating_sub(since) + 1)
-        });
+        e.cost.paths[usize::from(how).min(PATHS - 1)] += 1;
+        (0..3).for_each(|k| e.cost.ask_ns[k] += ns[k]);
+        e.judge(
+            now,
+            written,
+            frame,
+            |page, since| crate::watch::landed_lately(page * PAGE, PAGE, frame.saturating_sub(since) + 1),
+            &mut new,
+        );
+    });
+    if new.is_empty() {
+        return;
+    }
+    // (The journal's lock, outside the census's.)
+    let pages: Vec<usize> = new.iter().map(|&(page, _)| page).collect();
+    let by = crate::watch::noted_by(&pages);
+    entry(key, no_facts, |e, _| {
+        for (&(_, landed), &by) in new.iter().zip(&by) {
+            let k = usize::from(by).min(SOURCES - 1);
+            e.cost.noted[k] += 1;
+            e.cost.noted_landed[k] += u64::from(landed);
+        }
     });
 }
 
 /// The copy `key` was refreshed, its watch state `watched`: `copied` bytes
 /// in `us`.
 pub(crate) fn refreshed(key: Key, watched: u8, copied: u64, us: u64, facts: impl FnOnce() -> Facts) {
+    let (fresh, again) = COPIED.get();
     entry(key, facts, |e, _| {
         e.watched = watched;
+        e.cost.fresh += fresh;
+        e.cost.again += again;
         e.cost.copied += copied;
         e.cost.refreshes += 1;
         e.cost.refresh_us += us;
@@ -353,6 +443,9 @@ fn say(c: &mut Census, secs: u64, top: bool) {
     let mut not_watched_cost = Cost::default();
     // Shader-written bytes of "both" copies in pages the CPU never wrote.
     let mut both_shader_free = 0u64;
+    // Of the could-unwatch copies, by (left on the card) + 2 (view memory):
+    // copies, bytes, bytes refreshes copied this interval.
+    let (mut split_count, mut split_bytes, mut split_copied) = ([0u64; 4], [0u64; 4], [0u64; 4]);
     for (&(_, len), e) in c.entries.iter_mut() {
         let interval = e.cost.since(&e.mark);
         e.mark = e.cost;
@@ -374,6 +467,12 @@ fn say(c: &mut Census, secs: u64, top: bool) {
         }
         let s = e.shader_bytes();
         let k = class_of(s, e.cpu()) as usize;
+        if k == Class::ShaderOnly as usize {
+            let i = usize::from(e.facts.left) + 2 * usize::from(e.facts.view);
+            split_count[i] += 1;
+            split_bytes[i] += len;
+            split_copied[i] += interval.copied;
+        }
         count[k] += 1;
         bytes[k] += len;
         shader[k] += s;
@@ -424,6 +523,47 @@ fn say(c: &mut Census, secs: u64, top: bool) {
         "unwatch census (VICTORY_UNWATCH_CENSUS): watched copies refreshed since the last line, by who wrote them since \
          the run began: could_unwatch = shaders wrote, the CPU never seen to; costs are this interval's, a frame's \
          average"
+    );
+    // Of the could-unwatch set: how its askings were answered and what they
+    // cost, who noted the pages they found newly written, and what its
+    // refreshes copied.
+    let so_cost = &cost[so];
+    let paths: Vec<String> = (1..PATHS)
+        .filter(|&k| so_cost.paths[k] != 0)
+        .map(|k| format!("{} {:.1}", crate::watch::path::NAMES[k], so_cost.paths[k] as f64 / frames as f64))
+        .collect();
+    let noted: Vec<String> = (0..SOURCES)
+        .filter(|&k| so_cost.noted[k] != 0)
+        .map(|k| {
+            format!(
+                "{} {:.1} ({:.1} landed)",
+                crate::watch::source::NAMES[k],
+                so_cost.noted[k] as f64 / frames as f64,
+                so_cost.noted_landed[k] as f64 / frames as f64
+            )
+        })
+        .collect();
+    let ms = |ns: u64| format!("{:.2}", ns as f64 / frames as f64 / 1e6);
+    let split = |i: usize| format!("{} copies {} MB, {} MB/frame refreshed", split_count[i], mb(split_bytes[i]), per_frame(split_copied[i]));
+    tracing::info!(
+        secs,
+        frames,
+        askings_by_way_frame = paths.join(", "),
+        ask_holding_ms_frame = ms(so_cost.ask_ns[0]),
+        ask_kernel_ms_frame = ms(so_cost.ask_ns[1]),
+        ask_publishing_ms_frame = ms(so_cost.ask_ns[2]),
+        new_pages_by_noter_frame = noted.join(", "),
+        refresh_fresh_mb_frame = per_frame(so_cost.fresh),
+        refresh_again_mb_frame = per_frame(so_cost.again),
+        private_landed_back = split(0),
+        private_left_on_card = split(1),
+        view_landed_back = split(2),
+        view_left_on_card = split(3),
+        "unwatch census why (VICTORY_UNWATCH_CENSUS): the could_unwatch copies' askings by how they were answered, \
+         their time holding the range, in the kernel, publishing; the pages they found newly written by who noted \
+         them last (kernel, guards, landed beside, owner, ours = our writes at submission, arena, heap hooks) and how \
+         many the census took for a landing's; refresh bytes of pages never taken whole (fresh) and written since \
+         taken (again); the set by memory (private/view) and whether this copy's shader writes are landed back"
     );
     if top {
         say_top(c, secs, frame);
@@ -479,10 +619,10 @@ mod tests {
     fn writes_before_the_first_asking_and_seen_ones_are_not_counted_again() {
         let mut e = entry();
         // First asking (number 10): pages 1 and 2 written before it.
-        e.judge(10, &[(1, 4), (2, 10)], 100, |_, _| false);
+        e.judge(10, &[(1, 4), (2, 10)], 100, |_, _| false, &mut Vec::new());
         assert!(e.pages.is_empty() && !e.cpu());
         // Page 3 written since, no landing: the CPU's.
-        e.judge(12, &[(1, 4), (2, 10), (3, 12)], 101, |_, _| false);
+        e.judge(12, &[(1, 4), (2, 10), (3, 12)], 101, |_, _| false, &mut Vec::new());
         assert!(e.cpu() && !e.landed());
         assert_eq!(e.pages[&3].asking, 12);
     }
@@ -490,22 +630,22 @@ mod tests {
     #[test]
     fn a_write_with_a_landing_since_the_last_look_is_the_landings() {
         let mut e = entry();
-        e.judge(10, &[], 100, |_, _| panic!("nothing to judge"));
+        e.judge(10, &[], 100, |_, _| panic!("nothing to judge"), &mut Vec::new());
         // Page 5 written with a landing in it since frame 100 (the last look).
         e.judge(11, &[(5, 11)], 102, |page, since| {
             assert_eq!((page, since), (5, 100));
             true
-        });
+        }, &mut Vec::new());
         assert!(e.landed() && !e.cpu());
         // The same write reported again later is not judged again (the
         // landing is long gone by then).
-        e.judge(20, &[(5, 11)], 200, |_, _| panic!("judged again"));
+        e.judge(20, &[(5, 11)], 200, |_, _| panic!("judged again"), &mut Vec::new());
         assert!(!e.cpu());
         // A newer write with no landing since frame 102: the CPU's.
         e.judge(21, &[(5, 21)], 201, |_, since| {
             assert_eq!(since, 102);
             false
-        });
+        }, &mut Vec::new());
         assert!(e.cpu());
     }
 
@@ -517,8 +657,8 @@ mod tests {
         e.shader.assign(3 * PAGE, 3 * PAGE + 100, ());
         assert_eq!(e.shader_bytes(), (PAGE + 16 + 100) as u64);
         assert_eq!(class_of(e.shader_bytes(), e.cpu()) as usize, Class::ShaderOnly as usize);
-        e.judge(1, &[], 0, |_, _| false);
-        e.judge(2, &[(1, 2)], 1, |_, _| false);
+        e.judge(1, &[], 0, |_, _| false, &mut Vec::new());
+        e.judge(2, &[(1, 2)], 1, |_, _| false, &mut Vec::new());
         assert_eq!(e.shader_on_cpu(), 16);
         assert_eq!(class_of(e.shader_bytes(), e.cpu()) as usize, Class::Both as usize);
     }
