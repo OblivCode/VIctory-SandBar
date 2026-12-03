@@ -4120,7 +4120,9 @@ fn unified_back() -> Option<[bool; mem_class::COUNT]> {
         // Hardware ray tracing: every shader write is copied back. With
         // writes left on the card, DXR lighting swapped between two states
         // every frame (dxr-1..3, 28-62 blinks per 1000 frames; 14 without).
-        if crate::hwrt::requested() {
+        // (`VICTORY_HWRT_CARD_WRITES=0`; off by default, `crate::hwrt`'s
+        // `writes_copied_back`.)
+        if crate::hwrt::writes_copied_back() {
             if std::env::var_os("VICTORY_UNIFIED_BACK").is_some() {
                 tracing::info!("VICTORY_UNIFIED_BACK: not used with hardware ray tracing (VICTORY_HW_RT=1)");
             }
@@ -4534,7 +4536,7 @@ fn writable_subranges(start: u64, len: u64) -> Option<Vec<(u64, u64)>> {
 ///   see what shaders wrote through title memory.
 fn wc_no_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !crate::hwrt::requested() && std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| !crate::hwrt::writes_copied_back() && std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
 }
 
 /// With `VICTORY_UNIFIED_BACK`: whether the write-combined size rule takes

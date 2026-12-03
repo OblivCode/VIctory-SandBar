@@ -84,6 +84,7 @@ pub(super) fn resolve(list: &HostList, kind: usize, va: u64, len: u64) -> Option
     }
     if let Some(sh) = writer {
         crate::rtsources::from(kind, WRITER, va, len);
+        crate::rtsources::copy_held(sh.id(), sh.span().1);
         sh.refresh(list, va, len);
         list.keep(&sh.buffer);
         return Some(sh.gpu(va));
@@ -99,11 +100,28 @@ pub(super) fn resolve(list: &HostList, kind: usize, va: u64, len: u64) -> Option
     small_copy(list, kind, va, len)
 }
 
+/// Whether shaders write `[va, va + len)`: a copy made over it (not title
+/// memory in place) was declared to be written, or a flight not yet done may
+/// be writing it there. Title memory may then not have its bytes (behind by
+/// the copy-back, or never with what is left on the card), so the CPU does
+/// not read them.
+pub(super) fn card_written(va: u64, len: u64) -> bool {
+    let end = va.saturating_add(len);
+    let mut written = false;
+    crate::shadow::for_each_overlapping(va, len, |sh| {
+        written |= !sh.in_place() && (sh.was_written() || sh.writes_pending_in(va as usize, end as usize));
+    });
+    written
+}
+
 /// As before: the host copy `crate::shadow::find` gives, brought up to date.
 fn through_copy(list: &HostList, kind: usize, va: u64, len: u64) -> Option<u64> {
     let sh = crate::shadow::find(va, len);
     crate::rtsources::read(kind, sh.as_deref(), va, len);
     let sh = sh?;
+    if !sh.in_place() {
+        crate::rtsources::copy_held(sh.id(), sh.span().1);
+    }
     sh.refresh(list, va, len);
     list.keep(&sh.buffer);
     Some(sh.gpu(va))

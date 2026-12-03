@@ -196,6 +196,39 @@ pub(crate) fn from(kind: usize, source: usize, va: u64, len: u64) {
     add(kind, source, len);
 }
 
+/// Structure builds asked for (bottom and top levels), per frame.
+static CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Host copies kept up to date that the builds read through, each counted
+/// once a frame: how many, and their whole lengths (what the copy path
+/// keeps and refreshes for the builds, against the bytes they name).
+static HELD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static HELD_SEEN: Mutex<(u64, Vec<u64>)> = Mutex::new((u64::MAX, Vec::new()));
+
+/// A structure build was asked for (`top`: a top level).
+pub(crate) fn build_call(top: bool) {
+    if on() {
+        CALLS[usize::from(top)].fetch_add(1, Relaxed);
+    }
+}
+
+/// A build read through host copy `id` of `len` bytes (not title memory in
+/// place): counted once a frame.
+pub(crate) fn copy_held(id: u64, len: u64) {
+    if !on() {
+        return;
+    }
+    let frame = crate::frame::current();
+    let mut seen = HELD_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.0 != frame {
+        *seen = (frame, Vec::new());
+    }
+    if !seen.1.contains(&id) {
+        seen.1.push(id);
+        HELD[0].fetch_add(1, Relaxed);
+        HELD[1].fetch_add(len, Relaxed);
+    }
+}
+
 /// A read of `[va, va + len)` of title memory by the CPU, of kind `kind`.
 pub(crate) fn cpu(kind: usize, va: u64, len: u64) {
     if !on() {
@@ -309,11 +342,19 @@ pub(crate) fn line(frames: f64) {
     let per = |n: u64| n as f64 / frames.max(1.0);
     let mb = |n: u64| n as f64 / frames.max(1.0) / f64::from(1 << 20);
     let mut kinds = String::new();
+    let mut named = 0u64;
+    let mut copied = 0u64;
     for k in 0..KINDS {
         let mut parts = String::new();
         for s in 0..SOURCES {
             let n = COUNT[k][s].swap(0, Relaxed);
             let b = BYTES[k][s].swap(0, Relaxed);
+            if k != POSTBUILD {
+                named += b;
+                if matches!(s, SHADOW | WRITER | SMALL_COPY) {
+                    copied += b;
+                }
+            }
             if n > 0 {
                 if !parts.is_empty() {
                     parts.push_str(", ");
@@ -327,6 +368,15 @@ pub(crate) fn line(frames: f64) {
     }
     let p = PLACE_BYTES.each_ref().map(|c| mb(c.swap(0, Relaxed)));
     let f = FRESH.each_ref().map(|c| (per(c[0].swap(0, Relaxed)), mb(c[1].swap(0, Relaxed))));
+    let [blas, tlas] = CALLS.each_ref().map(|c| per(c.swap(0, Relaxed)));
+    let [held_n, held_bytes] = HELD.each_ref().map(|c| c.swap(0, Relaxed));
+    tracing::info!(
+        "hardware RT inputs per frame (VICTORY_HWRT_SOURCES=1): {blas:.1} BLAS and {tlas:.1} TLAS builds asked for;          the ranges they name {:.2} MB, of them read through a host copy or a small copy {:.2} MB; host copies          kept up to date that they read through {:.1}, {:.2} MB whole",
+        mb(named),
+        mb(copied),
+        per(held_n),
+        mb(held_bytes),
+    );
     tracing::info!(
         "hardware RT sources per frame (VICTORY_HWRT_SOURCES=1), reads by kind and source, count (MB){kinds}; \
          by where they lie: arena {:.2} MB, pool {:.2}, card pool {:.2}, other {:.2}; \
