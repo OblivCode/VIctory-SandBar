@@ -70,8 +70,8 @@ type Copy = (ID3D12Resource, u64, ID3D12Resource, u64, u64, usize);
 /// The submission whose first list is `first`: its new tiles mapped, and a
 /// list copying what is to be sent into the mirror, the bytes read from
 /// title memory into `first`'s upload memory now. `None`: nothing to send
-/// (or the mirror is off).
-pub(super) fn send(host: &Host, first: &HostList) -> Option<ID3D12CommandList> {
+/// (or the mirror is off). `fence`: the host fence's value signalled last.
+pub(super) fn send(host: &Host, first: &HostList, fence: u64) -> Option<ID3D12CommandList> {
     if !crate::arena::mirror::on() && !crate::arena::mirror::pool_on() {
         return None;
     }
@@ -81,7 +81,7 @@ pub(super) fn send(host: &Host, first: &HostList) -> Option<ID3D12CommandList> {
     // Taken before the mappings are put on the queue: every range taken lies
     // in tiles given out before it was marked, so mapped here at the latest.
     let taken = crate::arena::mirror::take_dirty();
-    crate::arena::mirror::map_pending(&host.device, host.queue());
+    crate::arena::mirror::map_pending(&host.device, host.queue(), fence);
     if taken.is_empty() {
         return None;
     }

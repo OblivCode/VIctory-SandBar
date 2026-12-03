@@ -77,7 +77,7 @@
 //! keeps the ranges the title's CPU writes beside shader writes coherent
 //! both ways, as the copy-back would, and nothing else ([`coherent_on`]).
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -192,6 +192,14 @@ struct Made {
     windows: Box<[OnceLock<Option<Window>>]>,
     committed: Box<[AtomicU64]>,
     mapped: Box<[AtomicU64]>,
+    /// With homes given back (`super::evict`; the arena's alone, empty
+    /// otherwise), per tile: the frame the card was last seen to use it
+    /// ([`touch`]); the number of the home it is mapped to, plus one (0:
+    /// none); a bit each, given back (taken out of `committed`, mapped to
+    /// nothing: a use makes it a home again, [`used`]).
+    used: Box<[AtomicU32]>,
+    home: Box<[AtomicU32]>,
+    evicted: Box<[AtomicU64]>,
 }
 
 /// A window's reserved buffer and its card address.
@@ -355,6 +363,9 @@ fn region(idx: u8, at: usize, len: usize) -> Made {
         windows: (0..len.div_ceil(WINDOW)).map(|_| OnceLock::new()).collect(),
         committed: words(),
         mapped: words(),
+        used: if idx == 0 && super::evict::on() { (0..tiles).map(|_| AtomicU32::new(0)).collect() } else { Box::new([]) },
+        home: if idx == 0 && super::evict::on() { (0..tiles).map(|_| AtomicU32::new(0)).collect() } else { Box::new([]) },
+        evicted: if idx == 0 && super::evict::on() { words() } else { Box::new([]) },
     }
 }
 
@@ -791,21 +802,34 @@ fn commit(made: &Made, at: usize, len: usize) -> Result<ID3D12Heap, Refused> {
 /// homes is given for the copy in place to hold.
 fn commit_homes(made: &Made, at: usize, len: usize) -> Result<ID3D12Heap, Refused> {
     let (from, to) = ((at - made.at) / TILE, (at + len - made.at).div_ceil(TILE));
+    // Used now, before the tiles are looked at (homes given back: a look
+    // that takes them out of the mirror meanwhile sees this, [`uncommit`]).
+    touch(made, from, to);
     let missing: Vec<usize> = (from..to).filter(|&tile| !made.is_committed(tile)).collect();
     let mut kept: Option<ID3D12Heap> = None;
     let mut mappings = Vec::with_capacity(missing.len());
     for &tile in &missing {
         let address = made.at + tile * TILE;
         made.committed[tile / 64].fetch_or(1 << (tile % 64), SeqCst);
+        if let Some(word) = made.evicted.get(tile / 64) {
+            word.fetch_and(!(1 << (tile % 64)), SeqCst);
+        }
         let Some((section, offset)) = crate::inplace::page_at(address) else {
             continue;
         };
-        let Some((heap, page)) = super::homes::home(section, offset, address, most_tiles()) else {
+        // With homes given back, a home made again is filled from our own
+        // view of the page's section (its bytes whatever the title shows
+        // at the address meanwhile).
+        let from = if super::evict::on() { crate::inplace::section_at(section, offset).unwrap_or(address) } else { address };
+        let Some((heap, page)) = super::homes::home(section, offset, from, most_tiles()) else {
             return Err(Refused::Full);
         };
         mappings.push((made.idx, tile as u32, 1, heap.clone(), page));
         kept = Some(heap);
     }
+    // (Homes given back: never a heap of homes, which could not be
+    // released while a copy in place held it.)
+    let kept = if super::evict::on() { None } else { kept };
     let kept = match kept.or_else(super::homes::any_heap) {
         Some(heap) => heap,
         None => return Err(Refused::NoHeap),
@@ -973,10 +997,20 @@ fn resolve_shown() {
 /// heap are joined, and one call takes at most [`REGIONS`] of one window
 /// and one heap. The device is asked after them, so that a removal they
 /// caused is named.
-pub(crate) fn map_pending(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
+///
+/// With homes given back (`super::evict`), `fence` being the host fence's
+/// value signalled last: the homes given back now have their tiles mapped to
+/// nothing first.
+pub(crate) fn map_pending(device: &ID3D12Device, queue: &ID3D12CommandQueue, fence: u64) {
     super::remapcost::tick();
     if deferred() {
         resolve_shown();
+    }
+    if super::evict::on()
+        && let Some(made) = MADE.get().and_then(Option::as_ref)
+    {
+        let nulls = super::evict::tick(fence);
+        unmap_tiles(queue, made, nulls);
     }
     let pending = std::mem::take(&mut HEAPS.lock().unwrap_or_else(|e| e.into_inner()).pending);
     if pending.is_empty() {
@@ -1007,7 +1041,7 @@ fn map_region(device: &ID3D12Device, queue: &ID3D12CommandQueue, made: &Made, mu
     }
     // Checked, and the tiles' mapped bits set (each tile once). (The homes'
     // heaps are bigger than the mirror's own.)
-    let heap_tiles = if again { super::homes::HEAP_PAGES } else { CHUNK_TILES } as usize;
+    let heap_tiles = if again { super::homes::heap_pages() } else { CHUNK_TILES } as usize;
     pending.retain(|(first, count, _, offset)| {
         let (first, count) = (*first as usize, *count as usize);
         let fits = count != 0
@@ -1027,6 +1061,27 @@ fn map_region(device: &ID3D12Device, queue: &ID3D12CommandQueue, made: &Made, mu
         }
         true
     });
+    // Homes given back (`super::evict`): each tile's home noted; a mapping
+    // onto a home given back meanwhile (its section gone) is one to nothing.
+    if again && super::evict::on() {
+        let numbers = super::homes::live_numbers(&pending.iter().map(|p| (p.2.as_raw() as usize, p.3)).collect::<Vec<_>>());
+        let mut dead = Vec::new();
+        pending = pending
+            .into_iter()
+            .zip(numbers)
+            .filter_map(|(p, n)| match n {
+                Some(n) => {
+                    made.home[p.0 as usize].store(n + 1, Relaxed);
+                    Some(p)
+                }
+                None => {
+                    dead.push(p.0);
+                    None
+                }
+            })
+            .collect();
+        unmap_tiles(queue, made, dead);
+    }
     // By window, then heap, then place: runs next to each other joined.
     pending.sort_by_key(|(first, _, heap, offset)| (*first as usize / WINDOW_TILES, heap.as_raw() as usize, *offset));
     let mut joined: Vec<(u32, u32, ID3D12Heap, u32)> = Vec::with_capacity(pending.len());
@@ -1100,6 +1155,174 @@ fn map_region(device: &ID3D12Device, queue: &ID3D12CommandQueue, made: &Made, mu
             "arena mirror: the device is removed right after UpdateTileMappings of its tiles"
         );
     }
+}
+
+/// Maps the arena's `tiles` to nothing on `queue` (homes given back,
+/// `super::evict`): on the submitting thread, in front of the submission's
+/// lists. Runs of tiles next to each other joined, one call per window and
+/// [`REGIONS`] runs.
+fn unmap_tiles(queue: &ID3D12CommandQueue, made: &Made, mut tiles: Vec<u32>) {
+    if tiles.is_empty() {
+        return;
+    }
+    tiles.sort_unstable();
+    tiles.dedup();
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for &tile in &tiles {
+        if let Some(h) = made.home.get(tile as usize) {
+            h.store(0, Relaxed);
+        }
+        match runs.last_mut() {
+            Some(last) if last.0 + last.1 == tile && !(tile as usize).is_multiple_of(WINDOW_TILES) => last.1 += 1,
+            _ => runs.push((tile, 1)),
+        }
+    }
+    let mut i = 0;
+    while i < runs.len() {
+        let w = runs[i].0 as usize / WINDOW_TILES;
+        let mut end = i + 1;
+        while end < runs.len() && end - i < REGIONS && runs[end].0 as usize / WINDOW_TILES == w {
+            end += 1;
+        }
+        let group = &runs[i..end];
+        i = end;
+        let Some(window) = made.window(w) else {
+            continue;
+        };
+        let coordinates: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
+            group.iter().map(|g| D3D12_TILED_RESOURCE_COORDINATE { X: g.0 % WINDOW_TILES as u32, Y: 0, Z: 0, Subresource: 0 }).collect();
+        let regions: Vec<D3D12_TILE_REGION_SIZE> =
+            group.iter().map(|g| D3D12_TILE_REGION_SIZE { NumTiles: g.1, UseBox: false.into(), Width: g.1, Height: 1, Depth: 1 }).collect();
+        // One range to nothing over all the regions.
+        let total: u32 = group.iter().map(|g| g.1).sum();
+        let _span = crate::timeline::span("mirror: UpdateTileMappings to nothing (homes given back)");
+        // SAFETY: `group.len()` regions inside the window's buffer (tiles of
+        // the arena's mirror, cut at its windows); one range of as many tiles,
+        // mapped to nothing, so no heap; the submitting thread, which alone
+        // sends to the queue here.
+        unsafe {
+            queue.UpdateTileMappings(
+                &window.buffer,
+                group.len() as u32,
+                Some(coordinates.as_ptr()),
+                Some(regions.as_ptr()),
+                None::<&ID3D12Heap>,
+                1,
+                Some(&D3D12_TILE_RANGE_FLAG_NULL),
+                Some(&0),
+                Some(&total),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            )
+        };
+        COUNTS[MAPPINGS].fetch_add(1, Relaxed);
+    }
+}
+
+/// Tiles `[from, to)` of `made` are used now (homes given back,
+/// `super::evict`): their frame noted (not stored again if it is already
+/// this one), then a fence, so that a look taking them out of the mirror
+/// ([`uncommit`]) either sees it or is seen ([`commit_homes`], [`used`]).
+fn touch(made: &Made, from: usize, to: usize) {
+    if made.used.is_empty() {
+        return;
+    }
+    let now = super::evict::now();
+    for slot in made.used.get(from..to.min(made.used.len())).unwrap_or(&[]) {
+        if slot.load(Relaxed) != now {
+            slot.store(now, Relaxed);
+        }
+    }
+    std::sync::atomic::fence(SeqCst);
+}
+
+/// The card uses title memory `[at, at + len)` in this submission, as far as
+/// we see (homes given back, `super::evict`: a range a list refreshes over a
+/// copy in place, a texture it samples, a copy it makes): what of it lies in
+/// the arena's tiles is noted used, and those of them given back get homes
+/// again, filled from title memory, mapped in front of this submission's
+/// lists.
+pub(crate) fn used(at: usize, len: usize) {
+    if !super::evict::on() || len == 0 {
+        return;
+    }
+    let Some(made) = MADE.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let (lo, hi) = (at.max(made.at), at.saturating_add(len).min(made.at + made.len));
+    if lo >= hi {
+        return;
+    }
+    let (from, to) = ((lo - made.at) / TILE, (hi - made.at).div_ceil(TILE));
+    touch(made, from, to);
+    for (a, b) in runs(&made.evicted, from, to) {
+        let _ = commit_homes(made, made.at + a * TILE, (b - a) * TILE);
+    }
+}
+
+/// The card writes `[at, at + len)` of the arena: [`used`], and the homes of
+/// those pages are never given back (`super::homes`' `pin`).
+pub(crate) fn card_writes(at: usize, len: usize) {
+    if !super::evict::on() {
+        return;
+    }
+    used(at, len);
+    super::homes::pin(at, len);
+}
+
+/// Every tile of the arena mapped to a home, by home number: the last frame
+/// any of them was used, and the tiles (`super::homes`' `give_back`).
+pub(super) fn tiles_by_home() -> std::collections::HashMap<u32, (u32, Vec<u32>)> {
+    let mut by = std::collections::HashMap::<u32, (u32, Vec<u32>)>::new();
+    let Some(made) = MADE.get().and_then(Option::as_ref) else {
+        return by;
+    };
+    for (tile, (home, used)) in made.home.iter().zip(made.used.iter()).enumerate() {
+        let home = home.load(Relaxed);
+        if home == 0 {
+            continue;
+        }
+        let entry = by.entry(home - 1).or_default();
+        entry.0 = entry.0.max(used.load(Relaxed));
+        entry.1.push(tile as u32);
+    }
+    by
+}
+
+/// `tiles` are taken out of the mirror's (homes given back): no longer
+/// committed, marked given back. A fence after all of them before
+/// [`used_since`] (the caller's).
+pub(super) fn uncommit(tiles: &[u32]) {
+    let Some(made) = MADE.get().and_then(Option::as_ref) else {
+        return;
+    };
+    for &tile in tiles {
+        let (word, bit) = (tile as usize / 64, 1u64 << (tile % 64));
+        made.committed[word].fetch_and(!bit, SeqCst);
+        if let Some(w) = made.evicted.get(word) {
+            w.fetch_or(bit, SeqCst);
+        }
+    }
+}
+
+/// [`uncommit`] undone: the home stays.
+pub(super) fn recommit(tiles: &[u32]) {
+    let Some(made) = MADE.get().and_then(Option::as_ref) else {
+        return;
+    };
+    for &tile in tiles {
+        let (word, bit) = (tile as usize / 64, 1u64 << (tile % 64));
+        if let Some(w) = made.evicted.get(word) {
+            w.fetch_and(!bit, SeqCst);
+        }
+        made.committed[word].fetch_or(bit, SeqCst);
+    }
+}
+
+/// Whether any of `tiles` was used after frame `cutoff`.
+pub(super) fn used_since(tiles: &[u32], cutoff: u32) -> bool {
+    MADE.get()
+        .and_then(Option::as_ref)
+        .is_some_and(|made| tiles.iter().any(|&t| made.used.get(t as usize).is_some_and(|u| u.load(SeqCst) > cutoff)))
 }
 
 /// Whether `[at, at + len)` touches the arena with the mirror on (for the

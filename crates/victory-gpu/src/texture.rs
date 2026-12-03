@@ -2404,6 +2404,14 @@ mod movie_plane_tests {
 }
 
 impl Staging {
+    /// Title memory the card detiles it from where it lies (the arena's
+    /// mirror, or the card's memory): its start and bytes. For the homes
+    /// given back (`crate::arena::evict`), which want to know what is read.
+    #[cfg(windows)]
+    pub(crate) fn mirror_span(&self) -> Option<(usize, usize)> {
+        self.card.map(|_| (self.memory as usize, self.read))
+    }
+
     /// Levels on demand: what says, beside the mapping, which levels of
     /// the texture are the title's now. First the lowest level a live view
     /// of the texture shows (0 without a view that says): the title's own

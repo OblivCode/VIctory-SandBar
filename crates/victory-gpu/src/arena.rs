@@ -30,6 +30,7 @@
 //! noted them ([`check`]).
 #![cfg(windows)]
 
+pub(crate) mod evict;
 pub(crate) mod homes;
 pub(crate) mod mirror;
 pub(crate) mod probe;
