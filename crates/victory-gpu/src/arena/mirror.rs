@@ -1405,6 +1405,7 @@ pub(crate) fn placed(start: u64, len: u64) -> Option<crate::inplace::Placed> {
     let (window, bias, heap) = take(start, len)?;
     COUNTS[BUFFERS].fetch_add(1, Relaxed);
     note_kind(&BUFFER_TILES, start, len);
+    note_use(start, len, 0);
     Some(crate::inplace::Placed { buffer: window.buffer.clone(), heap, gpu: window.gpu + bias, bias, keep: None })
 }
 
@@ -1417,6 +1418,7 @@ pub(crate) fn texture(start: u64, len: u64) -> Option<u64> {
     let (window, offset, _) = taken?;
     COUNTS[TEXTURES].fetch_add(1, Relaxed);
     note_kind(&TEXTURE_TILES, start, len);
+    note_use(start, len, 1);
     Some(window.gpu + offset)
 }
 
@@ -1587,6 +1589,38 @@ fn arena_map(textures: &BTreeMap<usize, usize>, buffers: &BTreeMap<usize, usize>
         });
     }
     (map, counts)
+}
+
+/// With `VICTORY_ARENA_COVER_STATS=1`: for each 64 KiB page of the arena,
+/// how many buffers or views (`[0]`) and textures (`[1]`) were taken over it
+/// since the start, so `crate::arena::homes`'s count of the title's writes
+/// through views outside the arena can say what the card reads those pages
+/// as, and how often.
+static PAGE_USE: Mutex<Option<std::collections::HashMap<usize, [u32; 2]>>> = Mutex::new(None);
+
+/// A take's pages counted at most (64 MiB): past that, its first pages only.
+const USE_PAGES_MOST: usize = 1024;
+
+/// `[start, start + len)` of the arena was taken for a buffer or view
+/// (`kind` 0) or a texture (1): [`PAGE_USE`].
+fn note_use(start: u64, len: u64, kind: usize) {
+    if !stats_on() || len == 0 {
+        return;
+    }
+    const PAGE64: usize = 64 << 10;
+    let (first, end) = (start as usize & !(PAGE64 - 1), (start + len) as usize);
+    let mut g = PAGE_USE.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(std::collections::HashMap::new);
+    for page in (first..end).step_by(PAGE64).take(USE_PAGES_MOST) {
+        let e = m.entry(page).or_default();
+        e[kind] = e[kind].saturating_add(1);
+    }
+}
+
+/// [`PAGE_USE`] of the arena's 64 KiB page at `page`: (buffers or views,
+/// textures) taken over it since the start.
+pub(crate) fn page_use(page: usize) -> [u32; 2] {
+    PAGE_USE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&page).copied()).unwrap_or_default()
 }
 
 /// `[start, start + len)` was taken over the pool's mirror for `kind`.
