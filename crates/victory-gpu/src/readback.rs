@@ -603,12 +603,20 @@ impl Drop for Ours {
                 continue;
             }
             let at = page * PAGE;
-            let Some((now, _)) = query(at) else {
+            // (A writer census page unasked, as in `open`: asking Windows
+            // walks the view's region, milliseconds in the title's big ones.)
+            let now = if tr.writer {
+                Some(tr.old)
+            } else {
+                query(at).map(|q| q.0)
+            };
+            let Some(now) = now else {
                 continue;
             };
             // (As it was given back; else something else changed it since.)
             let mut was = 0;
-            // SAFETY: a committed page of title memory, as before our call.
+            // SAFETY: a committed page of title memory, as before our call
+            // (one that is not there any more fails the call).
             if now == tr.old && unsafe { VirtualProtect(at as *const _, PAGE, tr.armed, &mut was) } != 0 {
                 t.insert(page, tr);
             }
