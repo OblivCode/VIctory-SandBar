@@ -3679,12 +3679,38 @@ impl HwRtManager {
         // dispatch (2026-12-03, meshes jumping in the ray-traced image).
         // `VICTORY_HWRT_SANITIZE_BARRIER=0`: not (A/B with `VICTORY_AB`).
         if crate::toggled!("VICTORY_HWRT_SANITIZE_BARRIER") && builds.iter().any(|b| b.dest_va != 0 && !b.is_tlas) {
-            let uav_barrier = D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
+            // An enhanced global barrier, as the title's own barriers on this
+            // list are: a legacy one among them removed the device on
+            // ruubie's RTX 3080 (3 in 15 runs, 2026-12-03; none in 11
+            // without it). `VICTORY_HWRT_SANITIZE_LEGACY=1`, or a list with
+            // no enhanced barriers: the legacy global UAV barrier.
+            let list7 = if crate::switch::on("VICTORY_HWRT_SANITIZE_LEGACY") {
+                None
+            } else {
+                list4.cast::<ID3D12GraphicsCommandList7>().ok()
             };
-            // SAFETY: open list; a global UAV barrier names no resource.
-            unsafe { list4.ResourceBarrier(&[uav_barrier]) };
+            if let Some(list7) = list7 {
+                let global = [D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                    SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
+                    AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                }];
+                let group = [D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_GLOBAL,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: global.as_ptr() },
+                }];
+                // SAFETY: open list; a global barrier names no resource.
+                unsafe { list7.Barrier(&group) };
+            } else {
+                let uav_barrier = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                };
+                // SAFETY: open list; a global UAV barrier names no resource.
+                unsafe { list4.ResourceBarrier(&[uav_barrier]) };
+            }
         }
         let mut stage: Vec<u8> = Vec::new();
         let mut work = Work::default();
