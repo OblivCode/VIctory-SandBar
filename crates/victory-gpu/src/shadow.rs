@@ -9708,6 +9708,16 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         // go of: the mirror is ours, and a mapping is only a write to it.)
         #[cfg(windows)]
         crate::arena::mirror::made_over(false, key.0, len);
+        // Arena pages the title also shows elsewhere, read in place
+        // (`VICTORY_ARENA_ALIAS_IN_PLACE`): over title memory, let go when
+        // the title maps other pages there.
+        #[cfg(windows)]
+        if let Some(placed) = crate::arena::homes::in_place(key.0, len, false) {
+            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
+            remember_placed(&shadow);
+            entry.shadow = Some(shadow);
+            return BufferHit::Found(entry.shadow.clone());
+        }
         #[cfg(windows)]
         if let Some(placed) = crate::arena::mirror::placed(key.0, len) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
@@ -10390,6 +10400,13 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // mirror, as a buffer there is ([`lookup_buffer`]).
     #[cfg(windows)]
     crate::arena::mirror::made_over(false, start, len);
+    // Arena pages read in place, as in [`lookup_buffer`].
+    #[cfg(windows)]
+    if let Some(placed) = crate::arena::homes::in_place(start, len, true) {
+        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+        remember_placed(&shadow);
+        return Some(shadow);
+    }
     #[cfg(windows)]
     if let Some(placed) = crate::arena::mirror::placed(start, len) {
         return Some(Arc::new(Shadow::placed(placed, start, len, true)));

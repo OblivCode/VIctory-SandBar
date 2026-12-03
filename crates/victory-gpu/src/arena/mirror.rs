@@ -1412,6 +1412,11 @@ pub(crate) fn placed(start: u64, len: u64) -> Option<crate::inplace::Placed> {
 /// A texture's memory `[start, start + len)` in the arena: the card's
 /// address of it in the mirror, for its detiling there.
 pub(crate) fn texture(start: u64, len: u64) -> Option<u64> {
+    // Over pages read in place (`super::homes`'s `alias_in_place`): still
+    // detiled from the mirror (the layouts are tiled), counted.
+    if super::homes::alias_in_place() && super::homes::range_in_place(start as usize, len as usize).0 {
+        super::homes::in_place_counted(super::homes::IP_TEXTURES, 1);
+    }
     TAKING_TEXTURE.set(true);
     let taken = take(start, len);
     TAKING_TEXTURE.set(false);
@@ -1880,13 +1885,15 @@ pub(crate) fn sweep() {
     let Some(made) = MADE.get().and_then(Option::as_ref).filter(|_| on()) else {
         return;
     };
+    let started = std::time::Instant::now();
     if stats_on() {
         crate::watch::arena_sweep(made.at, made.at + made.len);
-        return;
+    } else {
+        for (a, b) in made.committed_runs(0, made.len.div_ceil(TILE)) {
+            crate::watch::arena_sweep(made.at + a * TILE, made.at + b * TILE);
+        }
     }
-    for (a, b) in made.committed_runs(0, made.len.div_ceil(TILE)) {
-        crate::watch::arena_sweep(made.at + a * TILE, made.at + b * TILE);
-    }
+    super::homes::in_place_counted(super::homes::IP_SWEEP_US, started.elapsed().as_micros() as u64);
 }
 
 /// The pool's part of [`sweep`]: what the write watch's journal has of the

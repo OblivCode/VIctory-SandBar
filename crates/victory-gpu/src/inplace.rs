@@ -451,6 +451,15 @@ fn place_view_checked(start: u64, len: u64, window: bool) -> Result<Placed, crat
     }
 }
 
+/// Title memory `[start, start + len)` in place over our own view of the
+/// one run of one section that shows it, with no switch of this file's
+/// (`crate::arena::homes`'s `in_place` asks it, for arena pages the title
+/// also shows elsewhere): [`place_view_checked`]. `None`: not one run, over
+/// [`most`], or refused (counted, said a few times).
+pub(crate) fn place_view_run(start: u64, len: u64, window: bool) -> Option<Placed> {
+    place_view_checked(start, len, window).ok()
+}
+
 /// `VICTORY_INPLACE_VIEW_BIG=<MiB>` (off by default): a title buffer or
 /// window of at least that many MiB in the page pool's view memory is placed
 /// over the title's own memory (our view of its run of the section) before
@@ -924,6 +933,9 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
             shown.push(at + k * K64);
             let twice = shown.len() == 2;
+            // `VICTORY_ARENA_ALIAS_IN_PLACE=1`: a page shown in the arena and
+            // outside it is read in place (`crate::arena::homes`).
+            crate::arena::homes::page_shown(section, offset + (k * K64) as u64, shown);
             v.pages_twice += usize::from(twice);
         }
         // `VICTORY_ARENA_REMAP_STATS=1`: whether the arena showed these pages before.
@@ -966,6 +978,8 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 pub(crate) fn views_gone(at: usize, len: usize) {
     // The hooked view heap's way to our view there goes too.
     crate::heap_hooks::views_gone(at, len);
+    // The arena's blocks there no longer show pages read in place.
+    crate::arena::homes::arena_views_gone(at, len);
     let mut v = views_mut();
     if v.views.is_empty() {
         return;
