@@ -84,6 +84,32 @@ pub(crate) struct Facts {
     pub(crate) left: bool,
     /// Title memory in views (`MEM_MAPPED`, xmem's physical pages).
     pub(crate) view: bool,
+    /// Where its memory lives ([`home`]).
+    pub(crate) home: usize,
+    /// The start of the allocation (or view) its first byte lies in.
+    pub(crate) alloc: usize,
+}
+
+/// Where a copy's title memory lives, for the "unwatch census where" line:
+/// in front of a card pool (the card's memory at the title's addresses),
+/// a `VICTORY_WC_BAR` copy (one buffer in card memory the CPU maps), the
+/// arena or memory whose owner tells its writes, write-combined title memory
+/// in xmem's views of physical pages (`MEM_MAPPED`), write-combined title
+/// memory xmem allocated as private memory (`XMemVirtualAlloc`), memory the
+/// CPU reaches cached (coherent, non-coherent, CPU-only), GPU read-only
+/// memory, and the rest (no protection known).
+pub(crate) mod home {
+    pub(crate) const CARD_POOL: usize = 0;
+    pub(crate) const WC_BAR: usize = 1;
+    pub(crate) const ARENA_OWNED: usize = 2;
+    pub(crate) const WC_VIEW: usize = 3;
+    pub(crate) const WC_PRIVATE: usize = 4;
+    pub(crate) const CACHED: usize = 5;
+    pub(crate) const GPU_READONLY: usize = 6;
+    pub(crate) const OTHER: usize = 7;
+    pub(crate) const COUNT: usize = 8;
+    pub(crate) const NAMES: [&str; COUNT] =
+        ["card_pool", "wc_bar", "arena_owned", "wc_view", "wc_private", "cached", "gpu_readonly", "other"];
 }
 
 impl Facts {
@@ -110,6 +136,28 @@ struct Judged {
 const PATHS: usize = 9;
 const SOURCES: usize = 8;
 
+/// A refresh's steps ([`step`]), counted per copy: nanoseconds and bytes.
+pub(crate) mod step {
+    /// `Rtcard::at_refresh`: the shader-written ranges in the refresh's span.
+    pub(crate) const AT_REFRESH_NS: usize = 0;
+    /// `Shadow::take_cpu_newer`: title memory read and compared dword by
+    /// dword with the CPU's side over kept (shader-written) ranges.
+    pub(crate) const CPU_NEWER_NS: usize = 1;
+    pub(crate) const CPU_NEWER_COMPARED: usize = 2;
+    /// Of those, the bytes found differing (the CPU rewrote them) and taken.
+    pub(crate) const CPU_NEWER_DIFFERING: usize = 3;
+    /// `Shadow::take_all` (or a whole copy's `copy`): title memory read into
+    /// the copy, the bytes, and the bytes of it noted to go to the card.
+    pub(crate) const TAKE_NS: usize = 4;
+    pub(crate) const TAKE_BYTES: usize = 5;
+    pub(crate) const SENT_BYTES: usize = 6;
+    /// Of the taking, `Shadow::take_landed` (pages a landing went into).
+    pub(crate) const TAKE_LANDED_NS: usize = 7;
+    pub(crate) const TAKE_LANDED_BYTES: usize = 8;
+    pub(crate) const STEPS: usize = 9;
+}
+use step::STEPS;
+
 #[derive(Default, Clone, Copy)]
 struct Cost {
     copied: u64,
@@ -131,6 +179,8 @@ struct Cost {
     /// since it took them.
     fresh: u64,
     again: u64,
+    /// The refreshes' steps ([`step`]).
+    steps: [u64; STEPS],
 }
 
 impl Cost {
@@ -149,6 +199,7 @@ impl Cost {
         });
         out.fresh -= mark.fresh;
         out.again -= mark.again;
+        (0..STEPS).for_each(|k| out.steps[k] -= mark.steps[k]);
         out
     }
 
@@ -166,6 +217,7 @@ impl Cost {
         });
         self.fresh += other.fresh;
         self.again += other.again;
+        (0..STEPS).for_each(|k| self.steps[k] += other.steps[k]);
     }
 }
 
@@ -173,6 +225,29 @@ thread_local! {
     /// Bytes this thread's refresh copied: of pages never taken whole, of
     /// pages written since taken ([`copied`]).
     static COPIED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// This thread's refresh's steps ([`step`]).
+    static STEPS_NOW: std::cell::Cell<[u64; STEPS]> = const { std::cell::Cell::new([0; STEPS]) };
+}
+
+/// A step of this thread's refresh: `n` (nanoseconds or bytes) to `k` ([`step`]).
+#[inline]
+pub(crate) fn step(k: usize, n: u64) {
+    let mut all = STEPS_NOW.get();
+    all[k] += n;
+    STEPS_NOW.set(all);
+}
+
+/// This thread's steps, taken (left at zero): for parts of a refresh done on
+/// other threads, whose steps are added to the refresh's with [`steps_add`].
+pub(crate) fn steps_take() -> [u64; STEPS] {
+    STEPS_NOW.replace([0; STEPS])
+}
+
+/// Steps done elsewhere, to this thread's refresh.
+pub(crate) fn steps_add(other: [u64; STEPS]) {
+    let mut all = STEPS_NOW.get();
+    (0..STEPS).for_each(|k| all[k] += other[k]);
+    STEPS_NOW.set(all);
 }
 
 /// A refresh copies `runs` (from, to, whether the pages were taken before).
@@ -191,6 +266,7 @@ pub(crate) fn copied(runs: &[(usize, usize, bool)]) {
 /// A refresh begins on this thread.
 pub(crate) fn refresh_began() {
     COPIED.set((0, 0));
+    STEPS_NOW.set([0; STEPS]);
 }
 
 struct Entry {
@@ -330,7 +406,7 @@ fn entry<T>(key: Key, facts: impl FnOnce() -> Facts, f: impl FnOnce(&mut Entry, 
 
 /// Facts for an entry made without them (not reached: see [`entry`]).
 fn no_facts() -> Facts {
-    Facts { kind: "?", wc: false, class: 0, pool: false, owned: false, left: false, view: false }
+    Facts { kind: "?", wc: false, class: 0, pool: false, owned: false, left: false, view: false, home: home::OTHER, alloc: 0 }
 }
 
 /// Shaders are declared to write `[from, to)` of the copy `key`.
@@ -379,8 +455,10 @@ pub(crate) fn asked(key: Key, now: u64, written: &[(usize, u64)], us: u64, facts
 /// in `us`.
 pub(crate) fn refreshed(key: Key, watched: u8, copied: u64, us: u64, facts: impl FnOnce() -> Facts) {
     let (fresh, again) = COPIED.get();
+    let steps = steps_take();
     entry(key, facts, |e, _| {
         e.watched = watched;
+        (0..STEPS).for_each(|k| e.cost.steps[k] += steps[k]);
         e.cost.fresh += fresh;
         e.cost.again += again;
         e.cost.copied += copied;
@@ -446,12 +524,23 @@ fn say(c: &mut Census, secs: u64, top: bool) {
     // Of the could-unwatch copies, by (left on the card) + 2 (view memory):
     // copies, bytes, bytes refreshes copied this interval.
     let (mut split_count, mut split_bytes, mut split_copied) = ([0u64; 4], [0u64; 4], [0u64; 4]);
+    // Every copy refreshed this interval, by group ([`group_of`]): its steps.
+    let mut groups = [(0u64, Cost::default()); GROUPS];
+    // And by where its memory lives ([`home`]): copies, bytes, cost.
+    let mut homes = [(0u64, 0u64, Cost::default()); home::COUNT];
     for (&(_, len), e) in c.entries.iter_mut() {
         let interval = e.cost.since(&e.mark);
         e.mark = e.cost;
         if e.seen != line {
             continue;
         }
+        let g = &mut groups[group_of(e)];
+        g.0 += u64::from(interval.refreshes != 0);
+        g.1.add(&interval);
+        let h = &mut homes[e.facts.home.min(home::COUNT - 1)];
+        h.0 += 1;
+        h.1 += len;
+        h.2.add(&interval);
         if e.facts.owned {
             owned += len;
             continue;
@@ -565,11 +654,246 @@ fn say(c: &mut Census, secs: u64, top: bool) {
          many the census took for a landing's; refresh bytes of pages never taken whole (fresh) and written since \
          taken (again); the set by memory (private/view) and whether this copy's shader writes are landed back"
     );
+    say_steps(secs, frames, &groups);
+    say_where(secs, frames, &homes);
     if top {
         say_top(c, secs, frame);
+        say_cpu_newer_top(c, secs, frame);
+        say_wc_regions(c, secs, frame);
     }
     c.line += 1;
     c.line_frame = frame;
+}
+
+/// Groups of copies for the steps line: memory (private, view) by where the
+/// copy is (the card's memory, the PC's) by who wrote it (shader-only,
+/// both, CPU only, neither, and not watched or owned).
+const GROUPS: usize = 20;
+const GROUP_WRITERS: [&str; 5] = ["shader_only", "both", "cpu_only", "neither", "unwatched"];
+
+fn group_of(e: &Entry) -> usize {
+    let writers = if e.facts.owned || !e.watched() { 4 } else { class_of(e.shader_bytes(), e.cpu()) as usize };
+    writers + 5 * usize::from(e.facts.card()) + 10 * usize::from(e.facts.view)
+}
+
+fn group_name(g: usize) -> String {
+    let memory = if g >= 10 { "view" } else { "private" };
+    let place = if g % 10 >= 5 { "card" } else { "pc" };
+    format!("{memory}/{place}/{}", GROUP_WRITERS[g % 5])
+}
+
+/// One line: where the refreshes' time went this interval, a frame's
+/// average, per group of copies ([`group_of`]) with refreshes.
+fn say_steps(secs: u64, frames: u64, groups: &[(u64, Cost); GROUPS]) {
+    let ms = |ns: u64| format!("{:.2}", ns as f64 / frames as f64 / 1e6);
+    let mbf = |b: u64| format!("{:.2}", b as f64 / frames as f64 / 1e6);
+    let mut parts = Vec::new();
+    let mut all = Cost::default();
+    for (g, (copies, cost)) in groups.iter().enumerate() {
+        if cost.refreshes == 0 {
+            continue;
+        }
+        all.add(cost);
+        parts.push(format!("{} [{copies} copies]: {}", group_name(g), steps_of(cost, frames, &ms, &mbf)));
+    }
+    if parts.is_empty() {
+        return;
+    }
+    tracing::info!(
+        secs,
+        frames,
+        all = steps_of(&all, frames, &ms, &mbf),
+        groups = parts.join("; "),
+        "unwatch census steps (VICTORY_UNWATCH_CENSUS): the refreshes' time a frame by step, per group \
+         (memory/place/writers): refreshes, total ms, asking ms (holding+kernel+publishing; the asking's whole), \
+         at_refresh ms, cpu_newer ms with MB compared and MB found differing, take ms with MB taken and MB noted to \
+         go to the card (of it take_landed ms and MB), rest = what is left of the refreshes' time (count x mean us)"
+    );
+}
+
+/// A group's steps, a frame's average.
+fn steps_of(c: &Cost, frames: u64, ms: &impl Fn(u64) -> String, mbf: &impl Fn(u64) -> String) -> String {
+    use step::*;
+    let s = &c.steps;
+    let ask_ns = c.ask_us * 1000;
+    let counted = ask_ns + s[AT_REFRESH_NS] + s[CPU_NEWER_NS] + s[TAKE_NS];
+    let rest_ns = (c.refresh_us * 1000).saturating_sub(counted);
+    format!(
+        "{:.1} refreshes {} ms, asking {} ({}+{}+{}), at_refresh {}, cpu_newer {} ({} MB compared, {} MB differing), \
+         take {} ({} MB, {} MB sent; take_landed {} ms {} MB), rest {} ({:.1} us mean)",
+        c.refreshes as f64 / frames as f64,
+        ms(c.refresh_us * 1000),
+        ms(ask_ns),
+        ms(c.ask_ns[0]),
+        ms(c.ask_ns[1]),
+        ms(c.ask_ns[2]),
+        ms(s[AT_REFRESH_NS]),
+        ms(s[CPU_NEWER_NS]),
+        mbf(s[CPU_NEWER_COMPARED]),
+        mbf(s[CPU_NEWER_DIFFERING]),
+        ms(s[TAKE_NS]),
+        mbf(s[TAKE_BYTES]),
+        mbf(s[SENT_BYTES]),
+        ms(s[TAKE_LANDED_NS]),
+        mbf(s[TAKE_LANDED_BYTES]),
+        ms(rest_ns),
+        rest_ns as f64 / c.refreshes.max(1) as f64 / 1e3,
+    )
+}
+
+/// One line: the copies refreshed or asked about this interval by where
+/// their memory lives ([`home`]): copies, MB, and their refreshes' cost a
+/// frame (refreshes, MB copied, ms in all, of it asking, the card inputs'
+/// look and compare, taking).
+fn say_where(secs: u64, frames: u64, homes: &[(u64, u64, Cost); home::COUNT]) {
+    use step::*;
+    let ms = |ns: u64| format!("{:.2}", ns as f64 / frames as f64 / 1e6);
+    let parts: Vec<String> = homes
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| h.0 != 0)
+        .map(|(k, (copies, bytes, c))| {
+            format!(
+                "{} [{copies} copies {} MB]: {:.1} refreshes {:.2} MB {} ms (asking {}, at_refresh {}, cpu_newer {} over {:.2} MB, {:.3} MB differing, take {})",
+                home::NAMES[k],
+                mb(*bytes),
+                c.refreshes as f64 / frames as f64,
+                c.copied as f64 / frames as f64 / 1e6,
+                ms(c.refresh_us * 1000),
+                ms(c.ask_us * 1000),
+                ms(c.steps[AT_REFRESH_NS]),
+                ms(c.steps[CPU_NEWER_NS]),
+                c.steps[CPU_NEWER_COMPARED] as f64 / frames as f64 / 1e6,
+                c.steps[CPU_NEWER_DIFFERING] as f64 / frames as f64 / 1e6,
+                ms(c.steps[TAKE_NS]),
+            )
+        })
+        .collect();
+    if parts.is_empty() {
+        return;
+    }
+    tracing::info!(
+        secs,
+        frames,
+        homes = parts.join("; "),
+        "unwatch census where (VICTORY_UNWATCH_CENSUS): copies refreshed or asked about since the last line by where \
+         their title memory lives (card_pool, wc_bar, arena_owned, wc_view = write-combined in xmem's views of \
+         physical pages, wc_private = write-combined XMemVirtualAlloc memory, cached, gpu_readonly, other), a frame's \
+         average; copies in place and parted copies are not in the census"
+    );
+}
+
+/// Write-combined title memory no card pool, `VICTORY_WC_BAR` copy or
+/// arena holds ([`home::WC_VIEW`], [`home::WC_PRIVATE`]), by allocation
+/// (or view): its size, what kind of memory it is and how it could be put
+/// in card memory the CPU maps, and what its copies cost since the run
+/// began. The 20 that cost most; with the card memory all of them would
+/// take.
+fn say_wc_regions(c: &Census, secs: u64, frame: u64) {
+    struct Region {
+        view: bool,
+        copies: u64,
+        bytes: u64,
+        cost: Cost,
+        born: u64,
+    }
+    let mut regions: HashMap<usize, Region> = HashMap::new();
+    for (&(_, len), e) in &c.entries {
+        if !matches!(e.facts.home, home::WC_VIEW | home::WC_PRIVATE) {
+            continue;
+        }
+        let r = regions.entry(e.facts.alloc).or_insert(Region {
+            view: e.facts.view,
+            copies: 0,
+            bytes: 0,
+            cost: Cost::default(),
+            born: e.born,
+        });
+        r.copies += 1;
+        r.bytes += len;
+        r.cost.add(&e.cost);
+        r.born = r.born.min(e.born);
+    }
+    let mut all: Vec<(usize, Region, u64)> = regions
+        .into_iter()
+        .map(|(at, r)| {
+            let size = crate::watch::allocation_size(at) as u64;
+            (at, r, size)
+        })
+        .collect();
+    let (views, privates) = all.iter().fold((0u64, 0u64), |(v, p), (_, r, size)| if r.view { (v + size, p) } else { (v, p + size) });
+    all.sort_by_key(|(at, r, _)| (std::cmp::Reverse(r.cost.refresh_us), *at));
+    tracing::info!(
+        secs,
+        regions = all.len(),
+        view_mb = mb(views),
+        private_mb = mb(privates),
+        card_mb_for_all = mb(views + privates),
+        "unwatch census wc regions: write-combined title memory outside card pools, VICTORY_WC_BAR copies and the \
+         arena, by allocation (view of xmem physical pages: MEM_MAPPED, XMemMapPhysicalPages; private: \
+         XMemVirtualAlloc), the {TOP} whose copies' refreshes took most time since the run began; card_mb_for_all = \
+         card memory to back all of them whole"
+    );
+    for (rank, (at, r, size)) in all.into_iter().take(TOP).enumerate() {
+        let frames = frame.saturating_sub(r.born).max(1);
+        tracing::info!(
+            rank = rank + 1,
+            allocation = format_args!("{at:#x}"),
+            allocation_mb = mb(size),
+            memory = if r.view { "view of xmem physical pages (MEM_MAPPED)" } else { "private (XMemVirtualAlloc)" },
+            way_to_card = if r.view {
+                "the section's pages: every view of them would map the same card memory (a GPU_UPLOAD heap mapped at each view's address; D3D12 maps a heap once, so views need the host's own mapping of it)"
+            } else {
+                "a card pool: GPU_UPLOAD heap mapped at the reservation's address (crate::cardpool)"
+            },
+            copies = r.copies,
+            copies_mb = mb(r.bytes),
+            refresh_ms_frame = format!("{:.3}", r.cost.refresh_us as f64 / frames as f64 / 1e3),
+            refresh_mb_frame = format!("{:.3}", r.cost.copied as f64 / frames as f64 / 1e6),
+            refreshes_frame = format!("{:.2}", r.cost.refreshes as f64 / frames as f64),
+            cpu_newer_differing_kb_frame = format!("{:.1}", r.cost.steps[step::CPU_NEWER_DIFFERING] as f64 / frames as f64 / 1e3),
+            frames,
+            "unwatch census wc region"
+        );
+    }
+}
+
+/// The 20 copies whose kept (shader-written) ranges `take_cpu_newer` found
+/// most bytes differing in since the run began: where the CPU rewrites
+/// what shaders write.
+fn say_cpu_newer_top(c: &Census, secs: u64, frame: u64) {
+    use step::*;
+    let mut all: Vec<(&Key, &Entry)> = c.entries.iter().filter(|(_, e)| e.cost.steps[CPU_NEWER_COMPARED] != 0).collect();
+    let total = all.len();
+    let differing: u64 = all.iter().map(|(_, e)| e.cost.steps[CPU_NEWER_DIFFERING]).sum();
+    all.sort_by_key(|(k, e)| (std::cmp::Reverse(e.cost.steps[CPU_NEWER_DIFFERING]), std::cmp::Reverse(e.cost.steps[CPU_NEWER_NS]), k.0));
+    tracing::info!(
+        secs,
+        copies_compared = total,
+        differing_mb_since_start = mb(differing),
+        "unwatch census cpu_newer top: the {TOP} copies take_cpu_newer found most bytes differing in (the CPU \
+         rewrote shader-written ranges), and the compare's cost (a frame: over the frames since each was first seen)"
+    );
+    for (rank, (&(start, len), e)) in all.into_iter().take(TOP).enumerate() {
+        let frames = frame.saturating_sub(e.born).max(1);
+        let s = &e.cost.steps;
+        tracing::info!(
+            rank = rank + 1,
+            address = format_args!("{start:#x}"),
+            size_mb = mb(len),
+            group = group_name(group_of(e)),
+            kind = e.facts.kind,
+            wc = e.facts.wc,
+            left_on_card = e.facts.left,
+            shader_mb = mb(e.shader_bytes()),
+            compared_mb_frame = format!("{:.3}", s[CPU_NEWER_COMPARED] as f64 / frames as f64 / 1e6),
+            differing_kb_frame = format!("{:.1}", s[CPU_NEWER_DIFFERING] as f64 / frames as f64 / 1e3),
+            differing_mb_since_start = mb(s[CPU_NEWER_DIFFERING]),
+            cpu_newer_ms_frame = format!("{:.3}", s[CPU_NEWER_NS] as f64 / frames as f64 / 1e6),
+            frames,
+            "unwatch census cpu_newer top"
+        );
+    }
 }
 
 /// The 20 watched copies shaders write and the CPU does not whose

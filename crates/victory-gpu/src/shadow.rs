@@ -6584,15 +6584,38 @@ impl Shadow {
         // (As `Shadow::gpu_writes` decides it.)
         let left = (self.card.is_some() && wc_no_back_cutoff().is_some_and(|min| self.len >= min) || self.mapped && !self.window)
             && wc == 2;
-        let view = {
+        let (view, alloc) = {
             use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
             // SAFETY: plain data filled in by the query.
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
             // SAFETY: a valid out pointer of the right size.
             let n = unsafe { VirtualQuery(self.start as *const _, &mut info, size_of_val(&info)) };
-            n != 0 && info.Type == MEM_MAPPED
+            (n != 0 && info.Type == MEM_MAPPED, if n != 0 { info.AllocationBase as usize } else { 0 })
+        };
+        let wc_any = wc == 2 || class == mem_class::WRITE_COMBINED;
+        let pool = crate::cardpool::in_front(self.start, self.len);
+        let arena = crate::arena::range().is_some_and(|(lo, hi)| lo <= start && end <= hi);
+        use crate::unwatch::home;
+        let home = if pool {
+            home::CARD_POOL
+        } else if self.mapped && !self.window {
+            home::WC_BAR
+        } else if arena || crate::watch::owned_range(start, end) {
+            home::ARENA_OWNED
+        } else if wc_any && view {
+            home::WC_VIEW
+        } else if wc_any {
+            home::WC_PRIVATE
+        } else if matches!(class, mem_class::COHERENT | mem_class::NONCOHERENT | mem_class::CPU_ONLY) {
+            home::CACHED
+        } else if class == mem_class::GPU_READONLY {
+            home::GPU_READONLY
+        } else {
+            home::OTHER
         };
         crate::unwatch::Facts {
+            home,
+            alloc,
             kind,
             wc: wc == 2,
             class,
@@ -8027,12 +8050,36 @@ impl Shadow {
         let started = std::time::Instant::now();
         #[cfg(windows)]
         crate::copycount::copy_reason("unwatched, whole");
+        #[cfg(feature = "diagnostics")]
+        let timed = census_timer();
         self.copy_around_card_inputs(from, to);
+        #[cfg(feature = "diagnostics")]
+        if timed.is_some() {
+            census_step(timed, crate::unwatch::step::TAKE_NS);
+            crate::unwatch::step(crate::unwatch::step::TAKE_BYTES, (to - from) as u64);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
     }
 
+}
+
+/// The unwatch census's clock for a refresh's step (`crate::unwatch::step`):
+/// running only with the census on.
+#[cfg(feature = "diagnostics")]
+#[inline]
+fn census_timer() -> Option<std::time::Instant> {
+    crate::unwatch::on().then(std::time::Instant::now)
+}
+
+/// A step timed by [`census_timer`], counted as `k`.
+#[cfg(feature = "diagnostics")]
+#[inline]
+fn census_step(timed: Option<std::time::Instant>, k: usize) {
+    if let Some(started) = timed {
+        crate::unwatch::step(k, started.elapsed().as_nanos() as u64);
+    }
 }
 
 /// Diagnostics: what Windows says of memory a copy found not write-watched
@@ -8219,7 +8266,15 @@ impl Shadow {
             if crate::unwatch::on() {
                 crate::unwatch::copied(&runs);
             }
-            self.take_all(runs)
+            #[cfg(feature = "diagnostics")]
+            let timed = census_timer();
+            let taken = self.take_all(runs);
+            #[cfg(feature = "diagnostics")]
+            if timed.is_some() {
+                census_step(timed, crate::unwatch::step::TAKE_NS);
+                crate::unwatch::step(crate::unwatch::step::TAKE_BYTES, taken as u64);
+            }
+            taken
         };
         for i in stamp {
             self.copied[i].store(now, Ordering::Release);
@@ -8280,13 +8335,27 @@ impl Shadow {
         }
         #[cfg(windows)]
         let why = crate::copycount::current_reason();
+        // (The census's steps of the parts, done on other threads too.)
+        #[cfg(feature = "diagnostics")]
+        let steps = Mutex::new([0u64; crate::unwatch::step::STEPS]);
         wide_each_scoped(parts.len(), 1, &|lo, hi| {
             #[cfg(windows)]
             crate::copycount::copy_reason(why);
+            #[cfg(feature = "diagnostics")]
+            let saved = crate::unwatch::steps_take();
             for &(from, to, known) in &parts[lo..hi] {
                 self.take(from, to, known);
             }
+            #[cfg(feature = "diagnostics")]
+            {
+                let mine = crate::unwatch::steps_take();
+                crate::unwatch::steps_add(saved);
+                let mut all = steps.lock().unwrap_or_else(|e| e.into_inner());
+                all.iter_mut().zip(mine).for_each(|(a, m)| *a += m);
+            }
         });
+        #[cfg(feature = "diagnostics")]
+        crate::unwatch::steps_add(steps.into_inner().unwrap_or_else(|e| e.into_inner()));
         bytes
     }
 
@@ -8318,7 +8387,11 @@ impl Shadow {
         let (lo, hi) = runs.iter().fold((usize::MAX, 0), |(a, b), r| (a.min(r.0), b.max(r.1)));
         let stats = crate::rtcard::stats();
         let keep_all = crate::rtcard::all() && self.card.is_some();
+        #[cfg(feature = "diagnostics")]
+        let timed = census_timer();
         let (mut rt, mut other) = self.rtcard.at_refresh(lo, hi, stats || keep_all);
+        #[cfg(feature = "diagnostics")]
+        census_step(timed, crate::unwatch::step::AT_REFRESH_NS);
         if rt.is_empty() && other.is_empty() {
             return runs;
         }
@@ -8356,7 +8429,15 @@ impl Shadow {
                             add(PC_DIFFER, differ as u64);
                         }
                     }
+                    #[cfg(feature = "diagnostics")]
+                    let timed = census_timer();
                     let (same, taken) = self.take_cpu_newer(p, q);
+                    #[cfg(feature = "diagnostics")]
+                    if timed.is_some() {
+                        census_step(timed, crate::unwatch::step::CPU_NEWER_NS);
+                        crate::unwatch::step(crate::unwatch::step::CPU_NEWER_COMPARED, (q - p) as u64);
+                        crate::unwatch::step(crate::unwatch::step::CPU_NEWER_DIFFERING, taken as u64);
+                    }
                     count(KEPT, same as u64);
                     count(CPU_NEWER, taken as u64);
                 } else {
@@ -8450,6 +8531,8 @@ impl Shadow {
     /// 4 KiB that title memory and the CPU's side have alike are left as they
     /// are, and nothing of them is sent ([`land_echo`]).
     fn take_landed(&self, from: usize, to: usize) -> usize {
+        #[cfg(feature = "diagnostics")]
+        let timed = census_timer();
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -8521,6 +8604,12 @@ impl Shadow {
         if !dirty_runs.is_empty() {
             self.changed_runs(dirty_runs.iter().copied());
             self.card_changed_runs(dirty_runs.into_iter());
+        }
+        #[cfg(feature = "diagnostics")]
+        if timed.is_some() {
+            census_step(timed, crate::unwatch::step::TAKE_LANDED_NS);
+            crate::unwatch::step(crate::unwatch::step::TAKE_LANDED_BYTES, (to - from) as u64);
+            crate::unwatch::step(crate::unwatch::step::SENT_BYTES, echo_diff);
         }
         to - from
     }
@@ -8596,6 +8685,10 @@ impl Shadow {
         }
         if send_bytes != 0 {
             SEND[2].fetch_add(send_bytes, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            if crate::unwatch::on() {
+                crate::unwatch::step(crate::unwatch::step::SENT_BYTES, send_bytes);
+            }
         }
         if send_runs != 0 {
             SEND[3].fetch_add(send_runs, Ordering::Relaxed);

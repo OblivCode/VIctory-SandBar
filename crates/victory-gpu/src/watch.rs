@@ -4543,6 +4543,29 @@ fn guard_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
 /// refresh, around its unmapped pages (run 54: 300 such ranges, 570 MB
 /// copied a frame for them, 255 copies a frame reading around holes).
 /// `VICTORY_GUARD_HOLES=0` looks at the first address only, as before.
+/// Diagnostics: the bytes of the allocation (or view) that starts at
+/// `base`, its regions walked while they say that allocation (at most 4096
+/// of them; the unwatch census's wc regions, `crate::unwatch`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn allocation_size(base: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    if base == 0 {
+        return 0;
+    }
+    let mut at = base;
+    for _ in 0..4096 {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        if n == 0 || info.AllocationBase as usize != base || info.RegionSize == 0 {
+            break;
+        }
+        at = info.BaseAddress as usize + info.RegionSize;
+    }
+    at - base
+}
+
 fn is_view(start: usize, end: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery,
