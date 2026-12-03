@@ -22,7 +22,11 @@
 //!   as the PC has them then).
 //! - DirectStorage's writes into physical pages are copied into the homes
 //!   of those pages ([`written`], from `xmem`'s `pages_written`): the home
-//!   stays as new as the PC's copy.
+//!   stays as new as the PC's copy. With `VICTORY_DSTORAGE_HOMES=1`
+//!   ([`ds_homes_on`]) a request over a page with a home is decoded into a
+//!   scratch of DirectStorage's and goes from there into title memory and
+//!   into the homes, a page at a time; nothing reads it back from title
+//!   memory for the homes.
 //! - What the card writes there stays there: title memory does not have it.
 //!   A texture over the same page (detiled from title memory) would not see
 //!   it; textures are not on homes (their raw bytes took the card's budget,
@@ -250,14 +254,16 @@ static DS: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3]
 /// the shadow copies) sees what it saw. Every notice is still given,
 /// without the copy (`super::wrote_by`); the bytes are in the homes, fenced,
 /// before the last of them, so a texture that takes the count finds them.
+///
+/// [`ds_homes_on`] implies it.
 pub(crate) fn direct_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = asked() && std::env::var_os("VICTORY_ARENA_DIRECT_WRITES").is_some_and(|v| v == "1");
+        let on = asked() && std::env::var_os("VICTORY_ARENA_DIRECT_WRITES").is_some_and(|v| v == "1") || ds_homes_on();
         if on {
             tracing::info!(
                 check = direct_check(),
-                "pages on the card: DirectStorage writes into the homes from its own bytes, title memory written too (VICTORY_ARENA_DIRECT_WRITES=1)"
+                "pages on the card: DirectStorage writes into the homes from its own bytes, title memory written too (VICTORY_ARENA_DIRECT_WRITES=1, or implied by VICTORY_DSTORAGE_HOMES=1)"
             );
         }
         on
@@ -301,13 +307,18 @@ pub(crate) fn homes_have_it() -> bool {
 /// Call after the bytes are in title memory and before the notice that
 /// follows them: a home made before this is written here, one made after
 /// is filled from title memory, which has them by then.
-pub(crate) fn direct_plain(at: usize, src: &[u8]) {
+///
+/// `direct`: `src` is the writer's own bytes (a scratch of its, or the
+/// card pool's buffer), not title memory (`VICTORY_DSTORAGE_HOMES=1`'s old
+/// path, where the decoder wrote title memory itself: counted as copied
+/// from title memory).
+pub(crate) fn direct_plain(at: usize, src: &[u8], direct: bool) {
     if !direct_on() || src.is_empty() || HOMES.lock().unwrap_or_else(|e| e.into_inner()).of.is_empty() {
         return;
     }
     for (page, within, from, bytes) in pieces(at, src.len()) {
         if let Some((section, offset)) = crate::inplace::page_at(page) {
-            written(section, offset, within, src[from..].as_ptr(), bytes, DS_PLAIN, true, page as *const u8);
+            written(section, offset, within, src[from..].as_ptr(), bytes, DS_PLAIN, direct, page as *const u8);
         }
     }
     // The stores into the homes (write-combined memory) out before any
@@ -335,6 +346,265 @@ pub(crate) fn direct_fence() {
     if direct_on() {
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     }
+}
+
+/// Whether DirectStorage decodes into a scratch of its own and streams the
+/// bytes from there into the homes of the destination's pages, once
+/// (`VICTORY_DSTORAGE_HOMES=1`, with `VICTORY_PAGES_ON_CARD=1`; off by
+/// default). Implies [`direct_on`]: no notice copies the bytes into the homes
+/// again from title memory (the notices are given inside a [`DsScope`], or,
+/// for page destinations, as `super::wrote_not_homes`).
+///
+/// Why: with the pages on the card, DirectStorage's bytes reached the homes
+/// from title memory, a plain write three times (run bink-B2-ram,
+/// 2026-12-03: 39.6 MB a frame into the homes for 13.2 MB written, plus
+/// 6.8 MB of page writes read back from our view of the section), and with
+/// `VICTORY_ARENA_DIRECT_WRITES=1` once, still read back from title memory
+/// (a plain write's destination, or our view of the pages written in
+/// place). Here the decoder writes a scratch of ours (write-back memory:
+/// decompressors read back what they wrote, which the homes, write-combined
+/// over the bus, must never be read for). The scratch then goes a page at a
+/// time into title memory and, while the piece is still in the cache, into
+/// its home in one sequential pass (`dstorage`'s `put_both`, `xmem`'s
+/// `pages_written_into`); the stores into the homes are fenced before the
+/// notice, so before the request is done and before any list that reads
+/// them is submitted.
+///
+/// Title memory is written too, from the same scratch (the double write):
+/// readers of it remain, so none of it can be left out yet. Textures over
+/// the arena are detiled from title memory (`super::mirror`'s `textures`
+/// off by default, and [`RAM_WHY`] with it on), and which pages a texture
+/// will be made over is not known when the bytes land; every page is also
+/// shown in the title's page pool and often in its CPU placeholder, which
+/// the title's code may read; a page whose home is made later is filled
+/// from it ([`home`]). Only a request that touches a page with a home when it
+/// starts takes the scratch; the rest decode into title memory as before
+/// (counted), and a home made meanwhile is written from title memory once.
+///
+/// The arena's mirror sends nothing for these bytes at a submission: with
+/// the pages on the card nothing of the arena is marked to be sent
+/// (`super::mirror`'s `mark`); its sent MB are the pool mirror's (the
+/// mirror line says how many of them lie in the arena).
+pub(crate) fn ds_homes_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_DSTORAGE_HOMES").is_some_and(|v| v == "1");
+        if on && !asked() {
+            tracing::info!("VICTORY_DSTORAGE_HOMES=1 left off: it needs VICTORY_PAGES_ON_CARD=1");
+        }
+        let on = on && asked();
+        if on {
+            tracing::info!(
+                stats = ds_stats_on(),
+                "pages on the card: DirectStorage decodes into a scratch and streams it into the homes once, title memory written too (VICTORY_DSTORAGE_HOMES=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether any byte of title memory `[at, at + len)` lies on a page with a
+/// home now ([`ds_homes_on`]'s choice for a plain write).
+pub(crate) fn homes_under(at: usize, len: usize) -> bool {
+    if HOMES.lock().unwrap_or_else(|e| e.into_inner()).of.is_empty() {
+        return false;
+    }
+    let keys: Vec<(usize, u64)> = pieces(at, len).into_iter().filter_map(|(page, ..)| crate::inplace::page_at(page)).collect();
+    let homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+    keys.iter().any(|key| homes.of.contains_key(key))
+}
+
+/// Whether the physical page `(section, offset)` has a home now.
+pub(crate) fn has_home(section: usize, offset: u64) -> bool {
+    HOMES.lock().unwrap_or_else(|e| e.into_inner()).of.contains_key(&(section, offset))
+}
+
+/// [`ds_homes_on`]'s requests by way ([`DS_PLAIN`], [`DS_WINDOW`],
+/// [`DS_SCATTERED`]): decoded into a scratch and streamed into the homes,
+/// and their bytes; left to the old path (no page with a home), and their
+/// bytes. Since the last line.
+static DS_HOMES: [[AtomicU64; 4]; 3] = [const { [const { AtomicU64::new(0) }; 4] }; 3];
+const DSH_SCRATCH: usize = 0;
+const DSH_SCRATCH_BYTES: usize = 1;
+const DSH_OLD: usize = 2;
+const DSH_OLD_BYTES: usize = 3;
+
+/// A DirectStorage request of `bytes` bytes by `path` went through a scratch
+/// into the homes (`scratch`), or the old way.
+pub(crate) fn ds_homes_counted(path: usize, scratch: bool, bytes: usize) {
+    if let Some(n) = DS_HOMES.get(path) {
+        let (count, sum) = if scratch { (DSH_SCRATCH, DSH_SCRATCH_BYTES) } else { (DSH_OLD, DSH_OLD_BYTES) };
+        n[count].fetch_add(1, Relaxed);
+        n[sum].fetch_add(bytes as u64, Relaxed);
+    }
+}
+
+/// `VICTORY_DSTORAGE_HOMES_STATS=1` (off by default; a measurement, with
+/// `VICTORY_PAGES_ON_CARD=1`, `VICTORY_DSTORAGE_HOMES` on or off): what
+/// DirectStorage writes, by physical page, each byte once: by what was made
+/// over the page's views in the arena (textures, buffers or views, both,
+/// nothing yet: every one ever made there, `super::mirror`'s `made_over`; or
+/// no view of it there) and whether the page has a home; how much of it was
+/// BCPack (texture blocks); and the decoders' time (zlib, BCPack). For
+/// whether the homes can take the bulk of it: bytes under textures alone
+/// are read from title memory by their detiling whatever the homes hold
+/// (the next step there would be to detile the stream on the card), and
+/// for whether the CPU's decoding is the next wall.
+pub(crate) fn ds_stats_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| asked() && std::env::var_os("VICTORY_DSTORAGE_HOMES_STATS").is_some_and(|v| v == "1"))
+}
+
+/// What was made over a page's views in the arena ([`ds_stats_on`]); or no
+/// view of it there.
+const KIND_TEXTURE: usize = 0;
+const KIND_BUFFER: usize = 1;
+const KIND_BOTH: usize = 2;
+const KIND_NONE: usize = 3;
+const KIND_OUTSIDE: usize = 4;
+const KIND_NAMES: [&str; 5] = ["textures alone", "buffers/views alone", "both", "nothing made", "no view in the arena"];
+/// Bytes by kind, on a page without a home and with one; requests' bytes,
+/// of them BCPack. Since the last line.
+static DS_KINDS: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+static DS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static DS_BCPACK: AtomicU64 = AtomicU64::new(0);
+/// The decoders' work ([`ds_decoded`]): zlib's bytes out and nanoseconds,
+/// BCPack's the same. Since the last line.
+static DS_DECODE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A DirectStorage request wrote `len` bytes, `bcpack` if BCPack
+/// ([`ds_stats_on`]).
+pub(crate) fn ds_request(len: usize, bcpack: bool) {
+    if !ds_stats_on() {
+        return;
+    }
+    DS_TOTAL.fetch_add(len as u64, Relaxed);
+    if bcpack {
+        DS_BCPACK.fetch_add(len as u64, Relaxed);
+    }
+}
+
+/// A decoder (`bcpack`, else zlib) put out `bytes` bytes in `nanos`
+/// nanoseconds of a worker's time ([`ds_stats_on`]).
+pub(crate) fn ds_decoded(bcpack: bool, bytes: usize, nanos: u64) {
+    let i = if bcpack { 2 } else { 0 };
+    DS_DECODE[i].fetch_add(bytes as u64, Relaxed);
+    DS_DECODE[i + 1].fetch_add(nanos, Relaxed);
+}
+
+/// The kind of tile `tile` given the tiles under textures and under buffers
+/// or views (start to end, apart): `(texture, buffer)`.
+fn kind_of(tile: usize, textures: &BTreeMap<usize, usize>, buffers: &BTreeMap<usize, usize>) -> (bool, bool) {
+    let within = |set: &BTreeMap<usize, usize>| set.range(..=tile).next_back().is_some_and(|(_, &end)| end > tile);
+    (within(textures), within(buffers))
+}
+
+/// The kind of a page shown at the title addresses `views` (64 KiB each):
+/// what was ever made over those of them in the arena `[lo, hi)`, together.
+fn kind_of_views(views: &[usize], lo: usize, hi: usize) -> usize {
+    let tiles: Vec<usize> = views.iter().filter(|&&at| (lo..hi).contains(&at)).map(|&at| (at - lo) / PAGE).collect();
+    if tiles.is_empty() {
+        return KIND_OUTSIDE;
+    }
+    let (texture, buffer) = super::mirror::with_tile_kinds(|textures, buffers| {
+        tiles.iter().fold((false, false), |(t, b), &tile| {
+            let (t2, b2) = kind_of(tile, textures, buffers);
+            (t || t2, b || b2)
+        })
+    });
+    kind(texture, buffer)
+}
+
+/// The kind of a page under textures, buffers or views, both or nothing.
+fn kind(texture: bool, buffer: bool) -> usize {
+    match (texture, buffer) {
+        (true, false) => KIND_TEXTURE,
+        (false, true) => KIND_BUFFER,
+        (true, true) => KIND_BOTH,
+        (false, false) => KIND_NONE,
+    }
+}
+
+/// `bytes` DirectStorage bytes on the physical page `key` (none: not a
+/// page of the title's sections), shown at `views`: counted by kind and
+/// home, once whatever the number of views ([`ds_stats_on`]).
+fn ds_counted(key: Option<(usize, u64)>, views: &[usize], bytes: usize) {
+    let kind = super::range().map_or(KIND_OUTSIDE, |(lo, hi)| kind_of_views(views, lo, hi));
+    let home = key.is_some_and(|(section, offset)| has_home(section, offset));
+    DS_KINDS[kind][usize::from(home)].fetch_add(bytes as u64, Relaxed);
+}
+
+/// A DirectStorage plain write put `[at, at + len)` of title memory: by
+/// page, counted by what was made over the page's views in the arena (this
+/// address or any other showing the same physical page) and whether the
+/// page has a home ([`ds_stats_on`]).
+pub(crate) fn ds_wrote(at: usize, len: usize) {
+    if !ds_stats_on() || len == 0 {
+        return;
+    }
+    for (page, _, _, bytes) in pieces(at, len) {
+        let key = crate::inplace::page_at(page);
+        let mut views = if key.is_some() { crate::inplace::pages_of(page) } else { Vec::new() };
+        if !views.contains(&page) {
+            views.push(page);
+        }
+        ds_counted(key, &views, bytes);
+    }
+}
+
+/// DirectStorage wrote `bytes` bytes of the physical page `(section,
+/// offset)` through a view of ours: counted as [`ds_wrote`]'s, by every
+/// title address showing the page.
+pub(crate) fn ds_wrote_page(section: usize, offset: u64, bytes: usize) {
+    if !ds_stats_on() || bytes == 0 {
+        return;
+    }
+    let views: Vec<usize> = crate::inplace::views_of_section(section, offset, PAGE)
+        .into_iter()
+        .flat_map(|(at, n)| (at..at + n).step_by(PAGE))
+        .collect();
+    ds_counted(Some((section, offset)), &views, bytes);
+}
+
+/// [`ds_homes_on`]'s and [`ds_stats_on`]'s part of the line.
+fn ds_homes_line(frames: f64) -> String {
+    let mb = |n: u64| n as f64 / 1e6 / frames.max(1.0);
+    let per = |n: u64| n as f64 / frames.max(1.0);
+    let mut out = String::new();
+    if ds_homes_on() {
+        let parts: Vec<String> = DS_HOMES
+            .iter()
+            .zip(DS_PATHS)
+            .map(|(n, path)| {
+                let [s, sb, o, ob] = std::array::from_fn(|i| n[i].swap(0, Relaxed));
+                format!("{path} {:.1} ({:.2} MB) through a scratch, {:.1} ({:.2} MB) the old way", per(s), mb(sb), per(o), mb(ob))
+            })
+            .collect();
+        out += &format!("; DirectStorage requests a frame (VICTORY_DSTORAGE_HOMES=1; no page with a home: the old way): [{}]", parts.join(", "));
+    }
+    if ds_stats_on() {
+        let parts: Vec<String> = DS_KINDS
+            .iter()
+            .zip(KIND_NAMES)
+            .map(|(n, name)| {
+                let [none, home] = std::array::from_fn(|i| n[i].swap(0, Relaxed));
+                format!("{name} {:.2} no home / {:.2} home", mb(none), mb(home))
+            })
+            .collect();
+        let [zb, zns, bb, bns] = std::array::from_fn(|i| DS_DECODE[i].swap(0, Relaxed));
+        out += &format!(
+            "; DirectStorage, MB a frame (VICTORY_DSTORAGE_HOMES_STATS): {:.2} written ({:.2} BCPack); by page, by what was ever made over its views in the arena \
+             (a texture there is detiled from title memory) and whether it has a home: [{}]; decoding a frame, workers' time: zlib {:.2} MB out in {:.2} ms, BCPack {:.2} MB out in {:.2} ms",
+            mb(DS_TOTAL.swap(0, Relaxed)),
+            mb(DS_BCPACK.swap(0, Relaxed)),
+            parts.join(", "),
+            mb(zb),
+            per(zns) / 1e6,
+            mb(bb),
+            per(bns) / 1e6,
+        );
+    }
+    out
 }
 
 /// `VICTORY_ARENA_DIRECT_CHECK=<N>` (off by default; a measurement, with
@@ -969,7 +1239,7 @@ pub(crate) fn line(frames: f64) -> String {
         d[FILLED_BYTES] / 1e6,
         d[COPIED_BYTES] / 1e6,
         d[REFUSED],
-    ) + &checked + &by_line(frames) + &crate::bink_planes::line(frames) + &ds_line(frames) + &sites_line(frames) + &ram_line(frames)
+    ) + &checked + &by_line(frames) + &crate::bink_planes::line(frames) + &ds_line(frames) + &ds_homes_line(frames) + &sites_line(frames) + &ram_line(frames)
 }
 
 #[cfg(test)]
@@ -994,6 +1264,27 @@ mod tests {
             }
             assert_eq!(next, len);
         }
+    }
+
+    /// A tile is told by what was made over it: textures, buffers or views,
+    /// both, nothing; ranges' ends are not theirs.
+    #[test]
+    fn tiles_are_told_by_what_was_made_over_them() {
+        let textures: BTreeMap<usize, usize> = [(2, 5), (10, 11)].into_iter().collect();
+        let buffers: BTreeMap<usize, usize> = [(4, 8)].into_iter().collect();
+        let kinds: Vec<usize> = (0..12)
+            .map(|t| {
+                let (texture, buffer) = kind_of(t, &textures, &buffers);
+                kind(texture, buffer)
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                KIND_NONE, KIND_NONE, KIND_TEXTURE, KIND_TEXTURE, KIND_BOTH, KIND_BUFFER, KIND_BUFFER, KIND_BUFFER, KIND_NONE, KIND_NONE,
+                KIND_TEXTURE, KIND_NONE
+            ]
+        );
     }
 
     /// The check's two parts: bytes differing inside the written range and

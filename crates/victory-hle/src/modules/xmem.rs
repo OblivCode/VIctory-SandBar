@@ -1934,17 +1934,57 @@ fn page_pieces(offset: usize, len: usize) -> Vec<(usize, usize, usize, usize)> {
         .collect()
 }
 
+/// Whether any page of bytes `[offset, offset + len)` of a page list has a
+/// home on the card now (`VICTORY_PAGES_ON_CARD=1`).
+#[cfg(windows)]
+pub(crate) fn pages_have_home(pages: &[usize], offset: usize, len: usize) -> bool {
+    let end = offset.saturating_add(len);
+    let keys: Vec<(usize, u64)> = {
+        let table = page_table();
+        pages
+            .get(offset / PAGE..end.div_ceil(PAGE))
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|page| table.pages.get(page).map(|slice| (slice.section.handle as usize, (slice.index * PAGE) as u64)))
+            .collect()
+    };
+    keys.into_iter().any(|(section, offset)| victory_gpu::physical_page_has_home(section, offset))
+}
+
 /// [`pages_written`], with the writer's own bytes and its way.
 pub(crate) fn pages_written_from(pages: &[usize], offset: usize, len: usize, source: Option<&[u8]>, path: usize) {
+    pages_written_with(pages, offset, len, source, None, path);
+}
+
+/// [`pages_written_from`] for bytes still to be put into the pages: `into`
+/// is our view of bytes `[offset, offset + len)` of them (a
+/// [`PageWindow`]'s), `source` the writer's `len` bytes. Each page's piece
+/// goes into the view, then into the page's home on the card from `source`
+/// while it is still in the cache (`VICTORY_DSTORAGE_HOMES=1`): the view
+/// first, so a home made in between is filled with it.
+#[cfg(windows)]
+pub(crate) fn pages_written_into(pages: &[usize], offset: usize, source: &[u8], into: &mut [u8], path: usize) {
+    pages_written_with(pages, offset, source.len(), Some(source), Some(into), path);
+}
+
+fn pages_written_with(pages: &[usize], offset: usize, len: usize, source: Option<&[u8]>, mut into: Option<&mut [u8]>, path: usize) {
     #[cfg(not(windows))]
-    let _ = (source, path);
+    let _ = path;
     #[cfg(windows)]
     front_pages_touched("a DirectStorage write", pages, len, offset);
     if len == 0 {
         return;
     }
+    // The bytes of piece `[at, at + n)` of the write into the view, if they
+    // are still to go there.
+    let mut put = |at: usize, n: usize| {
+        if let (Some(into), Some(source)) = (into.as_deref_mut(), source) {
+            into[at..at + n].copy_from_slice(&source[at..at + n]);
+        }
+    };
     // `VICTORY_PAGES_ON_CARD=1`: what was written goes into the pages' homes
-    // on the card too, read through our view of their section.
+    // on the card too, from the writer's bytes or read through our view of
+    // their section.
     #[cfg(windows)]
     if victory_gpu::pages_on_card() {
         let end = offset.saturating_add(len);
@@ -1953,9 +1993,14 @@ pub(crate) fn pages_written_from(pages: &[usize], offset: usize, len: usize, sou
             let table = page_table();
             pages.get(first..end.div_ceil(PAGE)).unwrap_or(&[]).iter().map(|page| table.pages.get(page).cloned()).collect()
         };
+        let stats = victory_gpu::dstorage_stats();
         let source = source.filter(|s| s.len() >= len && victory_gpu::direct_writes());
         for (i, lo, hi, at) in page_pieces(offset, len) {
+            put(at, hi - lo);
             let Some(Some(slice)) = slices.get(i) else { continue };
+            if stats {
+                victory_gpu::dstorage_wrote_page(slice.section.handle as usize, (slice.index * PAGE) as u64, hi - lo);
+            }
             let view = slice.section.window(slice.index, 1);
             // The writer's bytes for this page, from where they start in
             // `source`; else our view of the page.
@@ -1976,7 +2021,11 @@ pub(crate) fn pages_written_from(pages: &[usize], offset: usize, len: usize, sou
             );
         }
         victory_gpu::direct_fence();
+    } else {
+        put(0, len);
     }
+    #[cfg(not(windows))]
+    put(0, len);
     for (at, bytes) in shown_at(pages, offset, len) {
         if stream_notice() {
             victory_gpu::stream_memory_written(at, bytes, true);
