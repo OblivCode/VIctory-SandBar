@@ -616,6 +616,15 @@ fn census_write() {
     }
 }
 
+/// Whether the card reads title address `at` of the arena through the
+/// mirror: it lies in a tile that has memory (with the pages at home on the
+/// card, the home of the page the title shows there). For the homes' check.
+pub(crate) fn card_sees(at: usize) -> bool {
+    MADE.get()
+        .and_then(Option::as_ref)
+        .is_some_and(|made| (made.at..made.at + made.len).contains(&at) && made.is_committed((at - made.at) / TILE))
+}
+
 /// A region's mirror by its index.
 fn made_by(idx: u8) -> Option<&'static Made> {
     match idx {
@@ -1419,6 +1428,16 @@ pub(crate) fn due(blocks: &[usize]) {
     for &block in blocks {
         if let Some(made) = made {
             mark(made, block * BLOCK, BLOCK);
+        }
+        // With the pages at home on the card, `mark` sends nothing: what was
+        // written through another view of the page (the title's CPU writes
+        // there, which no writer tells of) goes into its home from title
+        // memory, the whole block, before the count goes up. Without it the
+        // home kept what it had (run direct2-B-check, 2026-12-03: pages
+        // with homes that the title also shows outside the arena differed
+        // from title memory by 1-2 KB of its data structures, 100 ms after).
+        if pages() {
+            super::homes::copy_in(block * BLOCK, BLOCK, std::panic::Location::caller());
         }
         crate::cardpool::card_written((block * BLOCK) as u64, BLOCK as u64);
     }
