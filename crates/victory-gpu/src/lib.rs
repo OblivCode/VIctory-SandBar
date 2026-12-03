@@ -229,6 +229,8 @@ mod shaderonly;
 mod unwatch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod cpunewer;
+#[cfg(windows)]
+mod cpujournal;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod writers;
 #[cfg(windows)]
