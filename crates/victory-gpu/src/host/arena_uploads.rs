@@ -105,6 +105,7 @@ pub(super) fn send(host: &Host, first: &HostList) -> Option<ID3D12CommandList> {
             // there too): pages it does not show read as zeros.
             crate::host::copy_mapped(data, (at + done) as *const u8, n, false);
             copies.push((buffer, from, window.clone(), offset + done as u64, n as u64, at + done));
+            crate::arena::mirror::sent_at(at + done, n as u64);
             done += n;
             bytes += n as u64;
         }

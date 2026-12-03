@@ -1114,7 +1114,7 @@ pub(crate) fn made_over(texture: bool, start: u64, len: u64) {
     if !texture {
         crate::bink_planes::buffer_made(start, len);
     }
-    if !kinds_on() || len == 0 {
+    if !(kinds_on() || super::homes::ds_stats_on()) || len == 0 {
         return;
     }
     let Some((lo, hi)) = super::range() else {
@@ -1129,6 +1129,14 @@ pub(crate) fn made_over(texture: bool, start: u64, len: u64) {
     if kinds_file().is_some() {
         MADE_OVER.lock().unwrap_or_else(|e| e.into_inner()).insert((start - lo, end - start, texture));
     }
+}
+
+/// `f` given the arena's tiles under textures and under buffers or views
+/// ([`made_over`]; noted with [`kinds_on`] or `VICTORY_DSTORAGE_HOMES_STATS=1`).
+pub(crate) fn with_tile_kinds<R>(f: impl FnOnce(&BTreeMap<usize, usize>, &BTreeMap<usize, usize>) -> R) -> R {
+    let textures = ARENA_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let buffers = ARENA_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+    f(&textures, &buffers)
 }
 
 /// `VICTORY_TILE_KINDS_FILE=<path>` (with [`kinds_on`]): every buffer, view
@@ -3181,6 +3189,18 @@ pub(crate) fn again(ranges: &[(usize, usize)]) {
     }
 }
 
+/// Bytes submissions sent into the arena's mirror (the rest of [`sent`]'s
+/// are the pool's), since the last line.
+static SENT_ARENA: AtomicU64 = AtomicU64::new(0);
+
+/// `bytes` of what a submission sent lay at title address `at`: counted as
+/// the arena's if they lie there.
+pub(crate) fn sent_at(at: usize, bytes: u64) {
+    if MADE.get().and_then(Option::as_ref).is_some_and(|m| (m.at..m.at + m.len).contains(&at)) {
+        SENT_ARENA.fetch_add(bytes, Relaxed);
+    }
+}
+
 /// A submission sent `ranges` ranges, `bytes` bytes, read in `us`.
 pub(crate) fn sent(ranges: u64, bytes: u64, us: u64) {
     COUNTS[SENT].fetch_add(ranges, Relaxed);
@@ -3247,10 +3267,11 @@ pub(crate) fn line(frames: f64) {
     let windows = WINDOWS.load(Relaxed);
     let committed_mb = (HEAPS.lock().unwrap_or_else(|e| e.into_inner()).tiles * TILE as u64) as f64 / f64::from(1 << 20);
     tracing::info!(
-        "mirror (arena VICTORY_ARENA_MIRROR, pool VICTORY_POOL_MIRROR): {committed_mb:.0} MB of tiles in {windows} reserved windows; a frame: {:.1} ranges sent ({:.2} MB, {:.2} ms reading, \
+        "mirror (arena VICTORY_ARENA_MIRROR, pool VICTORY_POOL_MIRROR): {committed_mb:.0} MB of tiles in {windows} reserved windows; a frame: {:.1} ranges sent ({:.2} MB, {:.2} MB of them in the arena, {:.2} ms reading, \
          {:.1} submissions), {:.1} buffers/views and {:.1} textures made over it, {:.1} textures detiled from it, {:.1} tile mappings; refused a frame: [{}]",
         per(sent),
         per(bytes) / 1e6,
+        per(SENT_ARENA.swap(0, Relaxed)) / 1e6,
         per(us) / 1e3,
         per(submissions),
         per(buffers),

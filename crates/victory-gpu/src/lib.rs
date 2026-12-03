@@ -397,11 +397,70 @@ pub fn direct_writes() -> bool {
     arena::homes::direct_on()
 }
 /// A DirectStorage plain write put `src` at title address `at`: into the
-/// homes of its pages from `src` (`VICTORY_ARENA_DIRECT_WRITES=1`; nothing
-/// without it). Inside a [`DsScope`], after the bytes, before their notice.
+/// homes of its pages from `src` (`VICTORY_ARENA_DIRECT_WRITES=1` or
+/// `VICTORY_DSTORAGE_HOMES=1`; nothing without them). `direct`: `src` is the
+/// writer's own buffer, not title memory (for the counts). Inside a
+/// [`DsScope`], after the bytes are in title memory, before their notice.
 #[cfg(windows)]
-pub fn dstorage_plain_written(at: usize, src: &[u8]) {
-    arena::homes::direct_plain(at, src);
+pub fn dstorage_plain_written(at: usize, src: &[u8], direct: bool) {
+    arena::homes::direct_plain(at, src, direct);
+}
+/// Whether DirectStorage decodes into a scratch and streams it into the
+/// homes of the destination's pages (`VICTORY_DSTORAGE_HOMES=1`, with
+/// `VICTORY_PAGES_ON_CARD=1`).
+#[cfg(windows)]
+pub fn dstorage_homes() -> bool {
+    arena::homes::ds_homes_on()
+}
+/// Whether any byte of title memory `[at, at + len)` lies on a physical page
+/// with a home on the card now.
+#[cfg(windows)]
+pub fn homes_under(at: usize, len: usize) -> bool {
+    arena::homes::homes_under(at, len)
+}
+/// Whether the physical page of `section` at byte `offset` has a home on the
+/// card now.
+#[cfg(windows)]
+pub fn physical_page_has_home(section: usize, offset: u64) -> bool {
+    arena::homes::has_home(section, offset)
+}
+/// A DirectStorage request of `bytes` bytes by way `path` went through a
+/// scratch into the homes (`scratch`), or the old way
+/// (`VICTORY_DSTORAGE_HOMES=1`'s counts).
+#[cfg(windows)]
+pub fn dstorage_homes_counted(path: usize, scratch: bool, bytes: usize) {
+    arena::homes::ds_homes_counted(path, scratch, bytes);
+}
+/// Whether [`dstorage_wrote`] is wanted (`VICTORY_DSTORAGE_HOMES_STATS=1`).
+#[cfg(windows)]
+pub fn dstorage_stats() -> bool {
+    arena::homes::ds_stats_on()
+}
+/// A DirectStorage request wrote `len` bytes, `bcpack` if BCPack
+/// (`VICTORY_DSTORAGE_HOMES_STATS=1`).
+#[cfg(windows)]
+pub fn dstorage_request(len: usize, bcpack: bool) {
+    arena::homes::ds_request(len, bcpack);
+}
+/// A DirectStorage plain write put `[at, at + len)` of title memory:
+/// counted by what was made over its pages' views in the arena and whether
+/// they have a home (`VICTORY_DSTORAGE_HOMES_STATS=1`).
+#[cfg(windows)]
+pub fn dstorage_wrote(at: usize, len: usize) {
+    arena::homes::ds_wrote(at, len);
+}
+/// DirectStorage wrote `bytes` bytes of the physical page of `section` at
+/// byte `offset` through a view of the runtime's: counted as
+/// [`dstorage_wrote`]'s.
+#[cfg(windows)]
+pub fn dstorage_wrote_page(section: usize, offset: u64, bytes: usize) {
+    arena::homes::ds_wrote_page(section, offset, bytes);
+}
+/// A DirectStorage decoder (`bcpack`, else zlib) put out `bytes` bytes in
+/// `nanos` nanoseconds (`VICTORY_DSTORAGE_HOMES_STATS=1`).
+#[cfg(windows)]
+pub fn dstorage_decoded(bcpack: bool, bytes: usize, nanos: u64) {
+    arena::homes::ds_decoded(bcpack, bytes, nanos);
 }
 /// After a writer's [`physical_page_written`]s, before its notices: their
 /// stores into the homes are out (`VICTORY_ARENA_DIRECT_WRITES=1`).
