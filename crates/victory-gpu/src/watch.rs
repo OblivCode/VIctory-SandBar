@@ -59,6 +59,10 @@ impl Journal {
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.written.insert(page, now).unwrap_or(0);
+        #[cfg(feature = "diagnostics")]
+        if crate::unwatch::on() {
+            self.source.insert(page, NOTING.get());
+        }
         if self.sync_epochs {
             WRITTEN_EPOCHS.set(page, now);
         }
@@ -115,6 +119,100 @@ pub(crate) fn part_runs(parts: u16) -> impl Iterator<Item = (usize, usize)> {
         };
         Some((first as usize, end as usize))
     })
+}
+
+/// Who noted a page in the journal (diagnostics, [`noting`]).
+pub(crate) mod source {
+    pub(crate) const KERNEL: u8 = 1;
+    pub(crate) const GUARDS: u8 = 2;
+    pub(crate) const LANDED_BESIDE: u8 = 3;
+    pub(crate) const OWNER: u8 = 4;
+    pub(crate) const OURS: u8 = 5;
+    pub(crate) const ARENA: u8 = 6;
+    pub(crate) const HEAP_HOOKS: u8 = 7;
+    /// By number, for the log.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) const NAMES: [&str; 8] = ["unknown", "kernel", "guards", "landed_beside", "owner", "ours", "arena", "heap_hooks"];
+}
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// Diagnostics, with the unwatch census (`crate::unwatch`): who notes
+    /// pages in the journal on this thread now ([`noting`]).
+    static NOTING: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Who notes what this thread notes in the journal from here on (a
+/// `crate::unwatch::SOURCE_*`; diagnostics builds).
+#[cfg(feature = "diagnostics")]
+#[inline]
+fn noting(source: u8) {
+    NOTING.set(source);
+}
+#[cfg(not(feature = "diagnostics"))]
+#[inline]
+fn noting(_: u8) {}
+
+/// Who noted `page` in the journal last (diagnostics builds, with the
+/// unwatch census; 0 not known).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn noted_by(pages: &[usize]) -> Vec<u8> {
+    let j = journal();
+    pages.iter().map(|page| j.source.get(page).copied().unwrap_or(0)).collect()
+}
+
+/// How an asking ([`writes`]) was answered (diagnostics, with the unwatch
+/// census: [`asked_how`]).
+pub(crate) mod path {
+    pub(crate) const AHEAD: u8 = 1;
+    pub(crate) const OWNED: u8 = 2;
+    pub(crate) const PUBLISHED: u8 = 3;
+    pub(crate) const REFUSED: u8 = 4;
+    pub(crate) const KERNEL: u8 = 5;
+    /// Not write-watched, known so ahead: the guards asked.
+    pub(crate) const GUARDS_KNOWN: u8 = 6;
+    /// The kernel refused: the guards asked.
+    pub(crate) const GUARDS: u8 = 7;
+    /// The guards asked, and `VICTORY_NO_GUARDS` left the memory unguarded:
+    /// nothing found written by them.
+    pub(crate) const NO_GUARDS: u8 = 8;
+    #[cfg(feature = "diagnostics")]
+    pub(crate) const NAMES: [&str; 9] =
+        ["none", "ahead", "owned", "published", "refused", "kernel", "guards_known_view", "guards_after_kernel_refused", "no_guards"];
+}
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// This thread's last asking: how it was answered, and nanoseconds
+    /// waiting to hold its range, in the kernel's asking, publishing.
+    static ASKED_HOW: std::cell::Cell<(u8, [u64; 3])> = const { std::cell::Cell::new((0, [0; 3])) };
+}
+
+#[inline]
+fn asked_by(_how: u8) {
+    #[cfg(feature = "diagnostics")]
+    ASKED_HOW.with(|a| {
+        let (_, ns) = a.get();
+        a.set((_how, ns));
+    });
+}
+
+#[cfg(feature = "diagnostics")]
+fn asking_timed(what: usize, since: std::time::Instant) {
+    let ns = since.elapsed().as_nanos() as u64;
+    ASKED_HOW.with(|a| {
+        let (how, mut all) = a.get();
+        all[what] += ns;
+        a.set((how, all));
+    });
+}
+
+/// How this thread's askings since the last call were answered (the last
+/// one's way) and their nanoseconds holding, in the kernel, publishing
+/// (diagnostics); cleared.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn asked_how() -> (u8, [u64; 3]) {
+    ASKED_HOW.with(|a| a.replace((0, [0; 3])))
 }
 
 /// Numbers the askings; 0 is "never". Counted up with the journal held
@@ -213,6 +311,7 @@ pub(crate) fn owner_wrote(at: usize, len: usize) {
     if j.kept {
         j.ahead_asked = now;
     }
+    noting(source::OWNER);
     for page in first..last {
         let (from, to) = (at.max(page * PAGE) - page * PAGE, (at + len).min((page + 1) * PAGE) - page * PAGE);
         let (a, b) = (from / KERNEL_PAGE, to.div_ceil(KERNEL_PAGE));
@@ -260,6 +359,10 @@ struct Journal {
     kept: bool,
     /// Mirror writes into lock-free [`WRITTEN_EPOCHS`] (true for global `JOURNAL`, false for isolated unit tests).
     sync_epochs: bool,
+    /// With the unwatch census (`crate::unwatch`, diagnostics builds): who
+    /// noted each page last ([`noting`]).
+    #[cfg(feature = "diagnostics")]
+    source: BTreeMap<usize, u8>,
 }
 
 /// Lock-free mirror of [`Journal::kept`] so callers can skip redundant `ask_ahead`/`ask_ahead_done` locks.
@@ -527,6 +630,8 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     ahead_asked: 0,
     kept: false,
     sync_epochs: true,
+    #[cfg(feature = "diagnostics")]
+    source: BTreeMap::new(),
 });
 
 fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
@@ -1012,6 +1117,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     j.ahead_asked = next_asking();
     j.ahead = merged(asked);
     let now = j.ahead_asked;
+    noting(source::KERNEL);
     for (page, parts) in written {
         j.note(page, parts, now);
     }
@@ -1235,6 +1341,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let mut j = journal_mut();
     let now = next_asking();
     j.ahead_asked = now;
+    noting(source::KERNEL);
     for (page, parts) in written {
         j.note(page, parts, now);
     }
@@ -1419,6 +1526,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // part's number that write was older than the copy, and never copied.
     let now = next_asking();
     j.ahead_asked = now;
+    noting(source::KERNEL);
     for (page, parts) in written {
         j.note(page, parts, now);
     }
@@ -1459,6 +1567,7 @@ pub(crate) fn wrote(at: usize, len: usize) {
     // PR 410): answers older than the writes in them made every refresh
     // until the next asking copy the pages again.
     j.ahead_asked = now;
+    noting(source::OURS);
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
         j.note(page, WHOLE, now);
     }
@@ -1654,16 +1763,19 @@ fn writes_with<T>(
     // Asked ahead with the submission's other ranges: the journal has it.
     let ahead = |j: &Journal| ahead_contains(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
+        asked_by(path::AHEAD);
         return Some(known);
     }
     // Memory of ours whose owner tells its writes: the journal has them.
     // (And the arena uploaded on write, whose writers tell theirs.)
     if owned(first, last) {
+        asked_by(path::OWNED);
         let j = journal();
         return Some((next_asking(), of(&j)));
     }
     // Read-only since an asking noted it: the bits first, then the journal.
     if guarded && published(start, end) {
+        asked_by(path::PUBLISHED);
         #[cfg(feature = "diagnostics")]
         {
             tally(2, 1);
@@ -1677,22 +1789,38 @@ fn writes_with<T>(
     // it. Textures in view memory ask so before asking guarded: 361 refused
     // askings a frame in a Linux run's gameplay (2026-11-29).
     if !guarded && light() && view_protected(first, last) {
+        asked_by(path::REFUSED);
         return None;
     }
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
+    #[cfg(feature = "diagnostics")]
+    let holding = std::time::Instant::now();
     let _range = Asking::hold(first, last);
+    #[cfg(feature = "diagnostics")]
+    asking_timed(0, holding);
     if let Some(known) = ahead(&journal()) {
+        asked_by(path::AHEAD);
         return Some(known);
     }
+    asked_by(path::KERNEL);
+    #[cfg(feature = "diagnostics")]
+    let kernel = std::time::Instant::now();
     let mut guards_asked = false;
     // (View memory read-only by our hand, or known view/placeholder memory:
     // the kernel `GetWriteWatch` would refuse.)
     let refused = guarded && not_write_watched(first, last);
     let pages = match if refused { None } else { kernel_written(first, last) } {
-        Some(pages) => pages,
+        Some(pages) => {
+            #[cfg(feature = "diagnostics")]
+            asking_timed(1, kernel);
+            pages
+        }
         None => {
+            #[cfg(feature = "diagnostics")]
+            asking_timed(1, kernel);
             guards_asked = true;
+            asked_by(if refused { path::GUARDS_KNOWN } else { path::GUARDS });
             if !guarded {
                 return None;
             }
@@ -1720,7 +1848,11 @@ fn writes_with<T>(
         // and known-hole blocks so subsequent refreshes take the lock-free
         // `published()` fast path instead of re-entering `guard()`.
         if guards_asked && light() {
+            #[cfg(feature = "diagnostics")]
+            let publishing = std::time::Instant::now();
             publish_range(first, last);
+            #[cfg(feature = "diagnostics")]
+            asking_timed(2, publishing);
         }
         let j = journal();
         return Some((next_asking(), of(&j)));
@@ -1728,6 +1860,7 @@ fn writes_with<T>(
     let answer = {
         let mut j = journal_mut();
         let now = next_asking();
+        noting(if guards_asked { source::GUARDS } else { source::KERNEL });
         for &(page, parts) in &pages {
             j.note(page, parts, now);
         }
@@ -2265,6 +2398,7 @@ fn arena_due_noted(first: usize, last: usize) {
     if j.kept {
         j.ahead_asked = now;
     }
+    noting(source::ARENA);
     for block in noted {
         j.note(block, WHOLE, now);
     }
@@ -3054,6 +3188,7 @@ pub(crate) fn written_beside_parts(at: usize, parts: u16) {
     {
         let mut j = journal_mut();
         let now = next_asking();
+        noting(source::HEAP_HOOKS);
         for &view in &views {
             j.note(view / BLOCK, parts, now);
         }
@@ -3372,6 +3507,19 @@ pub(crate) fn view_guarded(start: usize, end: usize) -> bool {
     view_protected(start / BLOCK, end.div_ceil(BLOCK))
 }
 
+/// Why a trip-wire over `[start, end)` was refused (diagnostics builds,
+/// the first 20 refusals).
+#[allow(unused_variables)]
+fn trip_refused(start: usize, end: usize, why: &str) {
+    #[cfg(feature = "diagnostics")]
+    {
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+            tracing::info!(start = format_args!("{start:#x}"), bytes = end - start, why, "unwatch shader-only: trip-wire refused");
+        }
+    }
+}
+
 /// Whether all of `[start, end)` (whole blocks) is committed private
 /// memory, read-write (or read-only as a standing trip-wire's).
 fn private_read_write(start: usize, end: usize) -> bool {
@@ -3394,6 +3542,10 @@ fn private_read_write(start: usize, end: usize) -> bool {
             || info.Type != MEM_PRIVATE
             || info.Protect != PAGE_READWRITE && !(info.Protect == PAGE_READONLY && ours(at, next))
         {
+            trip_refused(start, end, &format!(
+                "memory at {at:#x}: state {:#x} type {:#x} protect {:#x} (region {:#x}+{:#x})",
+                info.State, info.Type, info.Protect, info.BaseAddress as usize, info.RegionSize
+            ));
             return false;
         }
         if next <= at {
@@ -3420,15 +3572,29 @@ pub(crate) fn trip_arm(start: usize, end: usize) -> bool {
     let mut g = guards();
     // (A block another copy's trip-wire holds, standing, may be shared: the
     // first of them taken away opens it, and the other is sprung by that.)
-    if view_protected(first, last)
-        || TRIPPED.any(first, last)
-        || BESIDE.any(first, last)
-        || PARTLY.any(first, last)
-        || OPENING.any(first, last)
-        || (first..last).any(|b| {
-            g.protected.contains(b) && !TRIP.any(b, b + 1) || g.absent.contains(b) || g.foreign.contains(&b) || g.left_alone(b)
-        })
-    {
+    let why = if view_protected(first, last) {
+        Some("view-protected")
+    } else if TRIPPED.any(first, last) {
+        Some("tripped")
+    } else if BESIDE.any(first, last) {
+        Some("beside")
+    } else if PARTLY.any(first, last) {
+        Some("partly")
+    } else if OPENING.any(first, last) {
+        Some("opening")
+    } else if (first..last).any(|b| g.protected.contains(b) && !TRIP.any(b, b + 1)) {
+        Some("protected (not a trip-wire's)")
+    } else if (first..last).any(|b| g.absent.contains(b)) {
+        Some("absent")
+    } else if (first..last).any(|b| g.foreign.contains(&b)) {
+        Some("foreign")
+    } else if (first..last).any(|b| g.left_alone(b)) {
+        Some("left alone (kernel writing / unmapping)")
+    } else {
+        None
+    };
+    if let Some(why) = why {
+        trip_refused(start, end, why);
         return false;
     }
     // Ahead of the protection: no moment in which the blocks are read-only
@@ -3438,6 +3604,7 @@ pub(crate) fn trip_arm(start: usize, end: usize) -> bool {
     if PROTECTED.all(first, last) {
         return true;
     }
+    trip_refused(start, end, "protect left blocks writable");
     open(&mut g, first * BLOCK, last * BLOCK);
     TRIP.clear_all(first, last);
     TRIPPED.clear_all(first, last);
@@ -4016,6 +4183,7 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
         let mut j = journal_mut();
         let now = next_asking();
         noted = now;
+        noting(source::LANDED_BESIDE);
         let mut blocks: Vec<(usize, u16)> = Vec::with_capacity(spans.len());
         for &page in pages {
             let (block, part) = (page / PARTS, 1u16 << (page % PARTS));
@@ -4088,6 +4256,7 @@ fn guard_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
     // keep theirs: their records are found by them (without, the frame
     // broke and the heaps' sweep took 1.4 s a frame).
     if left_unguarded(no_guards(), || in_heaps(start, end), || in_card_pools(start, end)) {
+        asked_by(path::NO_GUARDS);
         return Some(Vec::new());
     }
     // (Blocks written through our view by the heap hooks are told first.)
@@ -5959,6 +6128,8 @@ mod parts_tests {
             ahead_asked: 0,
             kept: false,
             sync_epochs: false,
+            #[cfg(feature = "diagnostics")]
+            source: BTreeMap::new(),
         };
         assert_eq!(j.parts_since(7, 0), WHOLE);
         assert_eq!(j.note(7, WHOLE, 3), 0);
