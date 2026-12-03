@@ -13260,7 +13260,7 @@ impl<'a> Lower<'a> {
             // With `VICTORY_NAN_SCRUB_FLOAT_ONLY=1`: whether the view is of an
             // integer format (its words are integers: the scrub leaves them).
             let integer = if nan_scrub_float_only() && (super::hw_rt_live() || nan_scrub()) {
-                self.integer_view(&src).ok().flatten().map(|(int, _)| int)
+                self.integer_view(src).ok().flatten().map(|(int, _)| int)
             } else {
                 None
             };
