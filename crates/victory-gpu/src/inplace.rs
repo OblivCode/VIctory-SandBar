@@ -943,6 +943,9 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
         }
         sync_view_bounds(&v);
     }
+    // When these pages were mapped here, for the ages of the title's writes
+    // `crate::arena::homes::outside_write` names (with it on only).
+    crate::arena::homes::view_mapped(at, len);
     // `VICTORY_PAGES_ON_CARD=1`: the mirror's tiles there show these pages'
     // homes. (Outside the views' lock: the mirror's commit takes its own lock,
     // then that one.)
