@@ -33,6 +33,15 @@
 //! said ([`over_mirror`]). The heaps go at `BinkClose`, and with the last
 //! list that holds them.
 //!
+//! While a plane is read from the PC's memory its pages are out of the write
+//! guards (`crate::watch`'s `unwatch_pages`, by physical page, so at every
+//! view of them, one mapped later too): the decoder's stores through the
+//! title's pool view or the arena's fault no more, and nothing is noted for
+//! them. The arena's textures over them are told of each frame by
+//! [`decoded`] (the card's write counts) instead. A copy of ours over them
+//! (a shadow) takes them as written at every asking then. At `BinkClose`, or
+//! when the plane goes back to the copy, they are guarded again.
+//!
 //! `VICTORY_BINK_READS=1` (off by default; a diagnostic): how the card reads
 //! each plane, logged the first times: the textures made over its pages
 //! (format, size, levels, flags, pitch, how they are uploaded), the buffers
@@ -88,6 +97,9 @@ pub(crate) struct Plane {
     ram: Option<Ram>,
     /// Read by the card through the arena's mirror after all: copied.
     spoiled: AtomicBool,
+    /// Whether its pages are out of the write guards (`crate::watch`'s
+    /// `unwatch_pages`): while it is read from the PC's memory.
+    unwatched: AtomicBool,
     /// Its frame's number ([`STAMP`], new at each [`decoded`]).
     generation: AtomicU64,
     /// Said in the diagnostic already: textures, buffers, root views.
@@ -171,6 +183,7 @@ pub fn registered(movie: usize, planes: &[(usize, usize)]) {
             pages,
             ram,
             spoiled: AtomicBool::new(false),
+            unwatched: AtomicBool::new(false),
             generation: AtomicU64::new(stamp()),
             said: [const { AtomicU64::new(0) }; 3],
         }));
@@ -185,7 +198,22 @@ pub fn registered(movie: usize, planes: &[(usize, usize)]) {
             "Bink planes: read by the card from the PC's memory where the decoder writes them, no copy into the homes (VICTORY_BINK_FROM_RAM=0: copied)"
         );
     }
+    // Their pages out of the write guards, at every view of them (the
+    // decoder's stores fault no more): nothing but the card reads them, from
+    // where they are written.
+    for p in made.iter().filter(|p| p.ram.is_some()) {
+        crate::watch::unwatch_pages(&p.pages);
+        p.unwatched.store(true, Relaxed);
+    }
     PLANES.lock().unwrap_or_else(|e| e.into_inner()).extend(made);
+}
+
+/// `plane`'s pages guarded again as before (it is copied into its homes from
+/// now on, or let go), if they were left out.
+fn guard_again(plane: &Plane) {
+    if plane.unwatched.swap(false, Relaxed) {
+        crate::watch::watch_pages_again(&plane.pages);
+    }
 }
 
 /// Our own view of the plane `[at, at + len)` (one run of a section the host
@@ -216,9 +244,18 @@ fn open(at: usize, len: usize) -> Result<Ram, String> {
 }
 
 /// The title closed `movie` (`BinkClose`): its planes are let go (their heaps
-/// go with the last list or copy that holds them).
+/// go with the last list or copy that holds them) and their pages guarded
+/// again.
 pub fn closed(movie: usize) {
-    PLANES.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p.movie != movie);
+    let gone: Vec<Arc<Plane>> = {
+        let mut all = PLANES.lock().unwrap_or_else(|e| e.into_inner());
+        let (gone, kept) = std::mem::take(&mut *all).into_iter().partition(|p| p.movie == movie);
+        *all = kept;
+        gone
+    };
+    for p in &gone {
+        guard_again(p);
+    }
 }
 
 /// A frame of `movie` was decoded into its plane at `at`: whether the card
@@ -231,6 +268,14 @@ pub fn decoded(movie: usize, at: usize, len: usize) -> bool {
         Some(p) if p.ram.is_some() && !p.spoiled.load(Relaxed) => {
             p.generation.store(stamp(), Relaxed);
             COUNTS[FROM_RAM].fetch_add(p.len as u64, Relaxed);
+            // The arena's textures over its pages go by the card's write
+            // counts (`crate::arena::homes`' `noticed_print`), which the
+            // guards' faults raised: raised here instead, at every view.
+            for &(section, offset) in &p.pages {
+                for (view, n) in crate::inplace::views_of_section(section, offset, PAGE) {
+                    crate::cardpool::card_written(view as u64, n as u64);
+                }
+            }
             true
         }
         _ => {
@@ -414,6 +459,8 @@ pub(crate) fn over_mirror(start: usize, len: usize, what: &'static str) {
             len,
             "Bink planes: a plane read from the PC's memory is read by the card over the arena's mirror too: copied into its homes from now on"
         );
+        // The copy goes by the guards' notices.
+        guard_again(&plane);
     }
 }
 
@@ -470,6 +517,7 @@ pub(crate) fn line(frames: f64) -> String {
     let c: [u64; 8] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     let per = |n: u64| n as f64 / frames.max(1.0);
     let mb = |n: u64| n as f64 / 1e6 / frames.max(1.0);
+    let [unguarded, faults, refused, skipped, opened] = crate::watch::unwatched_counts();
     let (open, spoiled) = {
         let planes = PLANES.lock().unwrap_or_else(|e| e.into_inner());
         (planes.iter().filter(|p| p.ram.is_some()).count(), planes.iter().filter(|p| p.spoiled.load(Relaxed)).count())
@@ -477,7 +525,7 @@ pub(crate) fn line(frames: f64) -> String {
     format!(
         "; Bink planes (VICTORY_BINK_FROM_RAM {}): {open} in the PC's memory now ({spoiled} of them read over the mirror too, copied), {} opened and {} refused since; \
          a frame {:.2} MB decoded read from the PC's memory, {:.2} MB decoded told for the copy into the homes; {:.1} uploads from the PC's memory ({:.2} MB the card read), \
-         {:.1} left out (no frame since), {:.1} movie textures filled from title memory after all",
+         {:.1} left out (no frame since), {:.1} movie textures filled from title memory after all;          {unguarded} plane pages out of the write guards, {faults} guard faults at them, {refused} guards asked over them and not put,          {skipped} arena blocks of them left out of the cover and due notes, {opened} blocks opened when they were left out",
         if on() { "on" } else { "off" },
         c[OPENED],
         c[REFUSED],
