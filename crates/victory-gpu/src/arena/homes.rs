@@ -1132,15 +1132,15 @@ pub(crate) fn outside_writes_on() -> bool {
 
 /// The title's code at `rip` faulted writing `at`, a guarded view that
 /// shares its page with another: counted if `at` is outside the arena and a
-/// view of the page in the arena is read by the card at home.
-pub(crate) fn outside_write(rip: usize, at: usize) {
+/// view of the page in the arena is read by the card at home; whether it was.
+pub(crate) fn outside_write(rip: usize, at: usize) -> bool {
     let Some((lo, hi)) = super::range() else {
-        return;
+        return false;
     };
     if (lo..hi).contains(&at)
         || !crate::inplace::pages_of(at & !(PAGE - 1)).iter().any(|&a| (lo..hi).contains(&a) && super::mirror::card_sees(a))
     {
-        return;
+        return false;
     }
     SITE_FAULTS[0].fetch_add(1, Relaxed);
     ages(at & !(PAGE - 1), lo, hi);
@@ -1160,9 +1160,10 @@ pub(crate) fn outside_write(rip: usize, at: usize) {
         let n = SITE_N[i].fetch_add(1, Relaxed);
         SITE_AT[i].store(at, Relaxed);
         SITE_RECENT[i][n as usize % RECENT].store(at, Relaxed);
-        return;
+        return true;
     }
     SITE_FAULTS[1].fetch_add(1, Relaxed);
+    true
 }
 
 /// When each 64 KiB page of a title view was last mapped there, in ms since
