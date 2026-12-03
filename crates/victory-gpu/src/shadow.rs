@@ -6014,6 +6014,33 @@ impl Shadow {
     /// `VICTORY_HWRT_CARD_INPUTS` (or its counts) what of it a shader of
     /// another list wrote lately is noted, and refreshes leave it as the
     /// card holds it ([`crate::rtcard`], [`Shadow::card_inputs`]).
+    /// `VICTORY_HWRT_STALE_STATS` ([`crate::rtcard::stale`]): of title memory
+    /// `[address, address + len)`, which the CPU reads now, the bytes a
+    /// shader wrote in this frame or the last, and of its first
+    /// [`crate::rtcard::stale::SAMPLE`] bytes (in each part) those sampled
+    /// and those where title memory differs from the copy (its CPU side in
+    /// the card's memory, the copy itself in the PC's). Nothing of a copy in
+    /// place (title memory is the copy).
+    pub(crate) fn stale_probe(&self, address: u64, len: u64) -> (usize, usize, usize) {
+        if !self.parts.is_empty() {
+            let mut sum = (0, 0, 0);
+            for (part, at, n) in self.in_parts(address, len) {
+                let (w, s, d) = part.stale_probe(at, n);
+                sum = (sum.0 + w, sum.1 + s, sum.2 + d);
+            }
+            return sum;
+        }
+        let to = address.saturating_add(len).min(self.start + self.len);
+        if self.place.is_some() || self.data.is_null() || address < self.start || address >= to {
+            return (0, 0, 0);
+        }
+        let (from, to) = (address as usize, to as usize);
+        let wrote = self.rtcard.wrote_lately(from, to);
+        let end = to.min(from + crate::rtcard::stale::SAMPLE);
+        let differ = self.with_title(from, end, |title, held| crate::rtcard::stale::differing(title, held));
+        (wrote, end - from, differ)
+    }
+
     pub(crate) fn refresh_rt(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         if crate::rtcard::tracking() {
             let who = std::ptr::from_ref(list) as usize;
@@ -7818,6 +7845,19 @@ impl Shadow {
                 }
                 at = q;
                 if keep {
+                    if crate::rtcard::stale::on() {
+                        use crate::rtcard::stale::{KEPT_CARD, KEPT_PC, PC_DIFFER, PC_SAMPLED, SAMPLE, add, differing};
+                        if self.card.is_some() {
+                            add(KEPT_CARD, (q - p) as u64);
+                        } else {
+                            add(KEPT_PC, (q - p) as u64);
+                            // What the CPU wrote that the copy will not take.
+                            let end = q.min(p + SAMPLE);
+                            let differ = self.with_title(p, end, |title, held| differing(title, held));
+                            add(PC_SAMPLED, (end - p) as u64);
+                            add(PC_DIFFER, differ as u64);
+                        }
+                    }
                     let (same, taken) = self.take_cpu_newer(p, q);
                     count(KEPT, same as u64);
                     count(CPU_NEWER, taken as u64);

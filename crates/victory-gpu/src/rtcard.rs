@@ -236,6 +236,17 @@ impl Marks {
         marked
     }
 
+    /// Of `[from, to)`: the bytes a shader of any list wrote in this frame or
+    /// the last ([`stale`]'s counts).
+    pub(crate) fn wrote_lately(&self, from: usize, to: usize) -> usize {
+        if !self.any.load(Ordering::Acquire) || from >= to {
+            return 0;
+        }
+        let now = now();
+        let sets = self.sets.lock().unwrap_or_else(|e| e.into_inner());
+        sets.wrote.within(from, to).filter(|&(_, _, w)| w.frame + WROTE_FRAMES >= now).map(|(a, b, _)| b - a).sum()
+    }
+
     /// Of `[from, to)`, at a refresh: the pieces kept for RT, and (with
     /// `all`) those a shader of any list wrote lately that are not kept for
     /// RT. Both empty when there is nothing.
@@ -353,6 +364,159 @@ fn say() {
          taken from title memory over RT inputs a shader wrote, title memory unchanged since last taken (0 with the switch \
          off: refreshes do not write over them), stale_other = the same over other shader-written ranges"
     );
+}
+
+/// `VICTORY_HWRT_STALE_STATS=1` (diagnostics builds, off by default): where
+/// hardware RT may see data a frame old, counted, a line every 60 frames.
+/// - What the CPU reads of title memory when a build is recorded (not at its
+///   submission): quant24 vertices decoded, transforms not 16-byte aligned
+///   copied, meshlet indices decoded (and cache hits, decoded earlier); how
+///   much of it a shader wrote in this frame or the last (title memory then
+///   holds an older value, or none with `VICTORY_WC_NO_BACK`), and of a
+///   sample, the bytes where title memory differs from the copy (its CPU side
+///   in the card's memory, the copy itself in the PC's).
+/// - At each fill of the TLAS's BLAS table: the structures it names whose
+///   address in `as_map` (as recorded) is not the one shown (as submitted).
+/// - Refreshes kept for RT and card inputs, copies in the card's memory and
+///   in the PC's apart; of the latter, a sample where title memory differs.
+/// - BLAS builds deferred past the frame's budget, and the most waiting.
+pub(crate) mod stale {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Whether the counts are on.
+    pub(crate) fn on() -> bool {
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::asked_for!("VICTORY_HWRT_STALE_STATS")
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            false
+        }
+    }
+
+    /// Bytes compared of each probe, at most (from its start).
+    pub(crate) const SAMPLE: usize = 4096;
+
+    /// What the CPU reads at the record: quant24 vertices, transforms,
+    /// meshlet indices decoded, meshlet indices found decoded.
+    pub(crate) const Q24: usize = 0;
+    pub(crate) const TX: usize = 1;
+    pub(crate) const MIB: usize = 2;
+    pub(crate) const MIB_HIT: usize = 3;
+    #[cfg(feature = "diagnostics")]
+    const KINDS: [&str; 4] = ["q24", "tx", "mib", "mib_hit"];
+    /// Per kind: reads, bytes, reads with no copy found, bytes a shader wrote
+    /// lately, bytes sampled, bytes sampled that differ.
+    const FIELDS: usize = 6;
+    pub(crate) const N: usize = 0;
+    pub(crate) const BYTES: usize = 1;
+    pub(crate) const NO_COPY: usize = 2;
+    pub(crate) const WROTE: usize = 3;
+    pub(crate) const SAMPLED: usize = 4;
+    pub(crate) const DIFFER: usize = 5;
+    const READS: usize = 4 * FIELDS;
+    /// Table fills, structures named, named with `as_map` elsewhere, named
+    /// and not in `as_map`.
+    pub(crate) const FILLS: usize = READS;
+    pub(crate) const NAMED: usize = READS + 1;
+    pub(crate) const AHEAD: usize = READS + 2;
+    pub(crate) const GONE: usize = READS + 3;
+    /// Bytes kept from refreshes in copies in the card's memory, in the PC's;
+    /// of the latter, bytes sampled and those that differ.
+    pub(crate) const KEPT_CARD: usize = READS + 4;
+    pub(crate) const KEPT_PC: usize = READS + 5;
+    pub(crate) const PC_SAMPLED: usize = READS + 6;
+    pub(crate) const PC_DIFFER: usize = READS + 7;
+    /// BLAS requests deferred; the most waiting (a maximum, not a sum).
+    pub(crate) const DEFERRED: usize = READS + 8;
+    pub(crate) const WAITING: usize = READS + 9;
+    const ALL: usize = READS + 10;
+
+    static COUNTS: [AtomicU64; ALL] = [const { AtomicU64::new(0) }; ALL];
+
+    /// The index of `field` of reads of `kind`.
+    pub(crate) const fn read(kind: usize, field: usize) -> usize {
+        kind * FIELDS + field
+    }
+
+    /// Adds `n` to `which` (with the counts on).
+    pub(crate) fn add(which: usize, n: u64) {
+        if on() {
+            if n != 0 {
+                COUNTS[which].fetch_add(n, Ordering::Relaxed);
+            }
+            say();
+        }
+    }
+
+    /// `which` is at least `n`.
+    pub(crate) fn most(which: usize, n: u64) {
+        if on() {
+            COUNTS[which].fetch_max(n, Ordering::Relaxed);
+            say();
+        }
+    }
+
+    /// Of `title` and `copy` (the same range): the bytes that differ.
+    pub(crate) fn differing(title: &[u8], copy: &[u8]) -> usize {
+        title.iter().zip(copy).filter(|(a, b)| a != b).count()
+    }
+
+    /// Every 60 frames: each count's average a frame.
+    fn say() {
+        #[cfg(feature = "diagnostics")]
+        {
+            const EVERY: u64 = 60;
+            static SINCE: AtomicU64 = AtomicU64::new(u64::MAX);
+            let now = super::now();
+            let since = SINCE.load(Ordering::Relaxed);
+            if since == u64::MAX {
+                let _ = SINCE.compare_exchange(since, now, Ordering::Relaxed, Ordering::Relaxed);
+                return;
+            }
+            let frames = now.saturating_sub(since);
+            if frames < EVERY || SINCE.compare_exchange(since, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+                return;
+            }
+            let c: [u64; ALL] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+            let f = frames as f64;
+            let per = |i: usize| format!("{:.1}", c[i] as f64 / f);
+            let kb = |i: usize| format!("{:.1}", c[i] as f64 / f / 1024.0);
+            let reads: Vec<String> = KINDS
+                .iter()
+                .enumerate()
+                .map(|(k, name)| {
+                    format!(
+                        "{name} {} reads {} KB (no copy {}), shader-written {} KB, sampled {} KB of which differ {} KB",
+                        per(read(k, N)),
+                        kb(read(k, BYTES)),
+                        per(read(k, NO_COPY)),
+                        kb(read(k, WROTE)),
+                        kb(read(k, SAMPLED)),
+                        kb(read(k, DIFFER)),
+                    )
+                })
+                .collect();
+            tracing::info!(
+                frames,
+                "hardware RT stale stats (VICTORY_HWRT_STALE_STATS), a frame's average: record-time reads of title memory: \
+                 {}; BLAS table: fills {}, named {}, as_map ahead of shown {}, named not in as_map {}; kept from refreshes: \
+                 card {} KB, PC {} KB (sampled {} KB, title differs {} KB); BLAS deferred {}, most waiting {}",
+                reads.join("; "),
+                per(FILLS),
+                per(NAMED),
+                per(AHEAD),
+                per(GONE),
+                kb(KEPT_CARD),
+                kb(KEPT_PC),
+                kb(PC_SAMPLED),
+                kb(PC_DIFFER),
+                per(DEFERRED),
+                c[WAITING],
+            );
+        }
+    }
 }
 
 #[cfg(test)]

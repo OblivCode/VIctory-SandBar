@@ -451,6 +451,42 @@ fn align_stage(stage: &mut Vec<u8>) -> u64 {
     stage.len() as u64
 }
 
+/// `VICTORY_HWRT_STALE_STATS` ([`crate::rtcard::stale`]): the CPU reads `len`
+/// bytes of title memory at `addr` as a build is recorded (`kind`): whether a
+/// shader wrote them lately, and if title memory differs from the copy there.
+fn stale_read(kind: usize, addr: u64, len: u64) {
+    use crate::rtcard::stale::{BYTES, DIFFER, N, NO_COPY, SAMPLED, WROTE, add, on, read};
+    if !on() || addr == 0 || len == 0 {
+        return;
+    }
+    add(read(kind, N), 1);
+    add(read(kind, BYTES), len);
+    match crate::shadow::find(addr, len) {
+        Some(sh) => {
+            let (wrote, sampled, differ) = sh.stale_probe(addr, len);
+            add(read(kind, WROTE), wrote as u64);
+            add(read(kind, SAMPLED), sampled as u64);
+            add(read(kind, DIFFER), differ as u64);
+        }
+        None => add(read(kind, NO_COPY), 1),
+    }
+}
+
+/// The bytes of a meshlet index buffer up to its vertex indices (header,
+/// meshlets, packed triangles; [`decode_title_meshlet_ib`]), 0 if unreadable.
+fn meshlet_extent(ib_va: u64) -> u64 {
+    let ib = ib_va & !3;
+    if ib == 0 || !title_readable(ib, 12) {
+        return 0;
+    }
+    // SAFETY: `title_readable(ib, 12)` verified.
+    let (w0, w1) = unsafe {
+        let p = ib as *const u32;
+        (p.read_unaligned(), p.add(1).read_unaligned())
+    };
+    12 + u64::from(w0 & 0x1_FFFF) * 16 + u64::from(w1) * 4
+}
+
 /// Decodes the title's meshlet-compressed index buffer (`IndexFormat == 53`,
 /// `DXGI_FORMAT_R16_TYPELESS`) into standard `DXGI_FORMAT_R16_UINT` indices
 /// appended into `stage`.
@@ -2670,6 +2706,9 @@ impl HwRtManager {
     /// changes, then issues one sequential write-only `memcpy` into WC memory.
     /// The BLASes the table names ([`BlasRefs`]).
     fn fill_blas_table(&self, cap: u32, dst_ptr: *mut [u64; 2]) -> Arc<BlasRefs> {
+        if crate::rtcard::stale::on() {
+            self.stale_table();
+        }
         let ver = self.as_map_version.load(Ordering::Acquire);
         let mut cached = self.blas_table.lock().unwrap_or_else(|e| e.into_inner());
         if cached.version != ver
@@ -2719,6 +2758,38 @@ impl HwRtManager {
             std::ptr::copy_nonoverlapping(cached.entries.as_ptr(), dst_ptr, cap as usize);
         }
         cached.refs.clone().unwrap_or_default()
+    }
+
+    /// `VICTORY_HWRT_STALE_STATS` ([`crate::rtcard::stale`]): of the BLASes a
+    /// table filled now names (shown, as submitted; not waiting nor evicted),
+    /// those whose structure in `as_map` (as recorded) is another, and those
+    /// not in it.
+    fn stale_table(&self) {
+        use crate::rtcard::stale::{AHEAD, FILLS, GONE, NAMED, add};
+        let mut masked: std::collections::HashSet<u64> = {
+            let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            queue.waiting.keys().collect()
+        };
+        masked.extend(self.lru.lock().unwrap_or_else(|e| e.into_inner()).evicted.keys().copied());
+        let shown: Vec<(u64, u64)> = {
+            let shown = self.shown.read().unwrap_or_else(|e| e.into_inner());
+            shown.iter().filter(|(k, _)| **k != 0 && !masked.contains(k)).map(|(&k, s)| (k, s.gpu_va)).collect()
+        };
+        let (mut ahead, mut gone) = (0u64, 0u64);
+        {
+            let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+            for &(k, gpu_va) in &shown {
+                match map.get(&k) {
+                    Some(e) if e.gpu_va != gpu_va => ahead += 1,
+                    Some(_) => {}
+                    None => gone += 1,
+                }
+            }
+        }
+        add(FILLS, 1);
+        add(NAMED, shown.len() as u64);
+        add(AHEAD, ahead);
+        add(GONE, gone);
     }
 
     /// What top levels submitted from `list` on may name at these console addresses: from when
@@ -2797,10 +2868,12 @@ impl HwRtManager {
             let cache = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = cache.get(&key, frame) {
                 list.keep(&entry.buffer);
+                stale_read(crate::rtcard::stale::MIB_HIT, ib_va, meshlet_extent(ib_va));
                 return Some((entry.gpu_va, entry.icount));
             }
             cache.generation
         };
+        stale_read(crate::rtcard::stale::MIB, ib_va, meshlet_extent(ib_va));
         let mut bytes = Vec::new();
         let (_, decoded_icount) =
             decode_title_meshlet_ib(ib_va, icount, vertex_count, flip_winding, &mut bytes)?;
@@ -3316,11 +3389,13 @@ impl HwRtManager {
                         BlasJob::Refit => 2,
                     };
                     BUDGET[i].fetch_add(1, Ordering::Relaxed);
+                    crate::rtcard::stale::add(crate::rtcard::stale::DEFERRED, 1);
                     budget.deferred += 1;
                     moved |= waiting.push(key, b, job, bytes);
                 }
             }
             BUDGET[8].fetch_max(waiting.len() as u64, Ordering::Relaxed);
+            crate::rtcard::stale::most(crate::rtcard::stale::WAITING, waiting.len() as u64);
             {
                 let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
                 if !lru.rebuilding.is_empty() {
@@ -3591,6 +3666,11 @@ impl HwRtManager {
                 return None;
             };
             STATS[15].fetch_add(u64::from(vertex_count) * 12, Ordering::Relaxed);
+            stale_read(
+                crate::rtcard::stale::Q24,
+                vertex_buffer,
+                u64::from(vertex_count.saturating_sub(1)) * actual_stride.max(8) + 8,
+            );
             let qn = STATS[8].fetch_add(1, Ordering::Relaxed);
             if qn < 6 {
                 tracing::debug!(
@@ -3653,6 +3733,7 @@ impl HwRtManager {
                 // shared batch upload chunk without allocating per-mesh buffers.
                 decode_title_meshlet_ib(index_buffer, index_count, vertex_count, flip_winding, stage).map(
                     |(off, n)| {
+                        stale_read(crate::rtcard::stale::MIB, index_buffer, meshlet_extent(index_buffer));
                         STATS[9].fetch_add(1, Ordering::Relaxed);
                         STATS[15].fetch_add(u64::from(n) * 2, Ordering::Relaxed);
                         staged |= 2;
@@ -3815,6 +3896,7 @@ impl HwRtManager {
                     list.read_by_us(&sh.buffer);
                     tx
                 } else if title_readable(transform3x4, 48) {
+                    stale_read(crate::rtcard::stale::TX, transform3x4, 48);
                     let tx_off = align_stage(stage);
                     // SAFETY: `title_readable(transform3x4, 48)` verified.
                     let slice = unsafe { std::slice::from_raw_parts(transform3x4 as *const u8, 48) };
