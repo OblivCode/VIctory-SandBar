@@ -363,10 +363,46 @@ pub fn pages_on_card() -> bool {
 }
 /// A writer wrote `bytes` bytes at `within` of the physical page of
 /// `section` at byte `offset`, read from `from`: into its home on the card,
-/// if it has one (`VICTORY_PAGES_ON_CARD=1`).
+/// if it has one (`VICTORY_PAGES_ON_CARD=1`). `path`: DirectStorage's way
+/// ([`DS_PLAIN`], [`DS_WINDOW`], [`DS_SCATTERED`]); `direct`: `from` is the
+/// writer's own bytes, not our view of the section; `ram`: the whole page
+/// in title memory or our view (null: unknown), for
+/// `VICTORY_ARENA_DIRECT_CHECK`. Call [`direct_fence`] after the last, before
+/// the notices.
 #[cfg(windows)]
-pub fn physical_page_written(section: usize, offset: u64, within: usize, from: *const u8, bytes: usize) {
-    arena::homes::written(section, offset, within, from, bytes);
+#[allow(clippy::too_many_arguments)]
+pub fn physical_page_written(
+    section: usize,
+    offset: u64,
+    within: usize,
+    from: *const u8,
+    bytes: usize,
+    path: usize,
+    direct: bool,
+    ram: *const u8,
+) {
+    arena::homes::written(section, offset, within, from, bytes, path, direct, ram);
+}
+#[cfg(windows)]
+pub use arena::homes::{DS_PLAIN, DS_SCATTERED, DS_WINDOW, DsScope};
+/// Whether DirectStorage puts its bytes into the pages' homes itself
+/// (`VICTORY_ARENA_DIRECT_WRITES=1`, with `VICTORY_PAGES_ON_CARD=1`).
+#[cfg(windows)]
+pub fn direct_writes() -> bool {
+    arena::homes::direct_on()
+}
+/// A DirectStorage plain write put `src` at title address `at`: into the
+/// homes of its pages from `src` (`VICTORY_ARENA_DIRECT_WRITES=1`; nothing
+/// without it). Inside a [`DsScope`], after the bytes, before their notice.
+#[cfg(windows)]
+pub fn dstorage_plain_written(at: usize, src: &[u8]) {
+    arena::homes::direct_plain(at, src);
+}
+/// After a writer's [`physical_page_written`]s, before its notices: their
+/// stores into the homes are out (`VICTORY_ARENA_DIRECT_WRITES=1`).
+#[cfg(windows)]
+pub fn direct_fence() {
+    arena::homes::direct_fence();
 }
 
 /// The title asks Windows about `[at, at + len)` (`XMemVirtualQuery`): the
