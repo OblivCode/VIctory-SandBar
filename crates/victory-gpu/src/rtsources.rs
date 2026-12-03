@@ -87,8 +87,15 @@ const IN_PLACE: usize = 3;
 const CPU_PC: usize = 4;
 const CPU_CARD: usize = 5;
 const NONE: usize = 6;
-const SOURCES: usize = 7;
-const SOURCE_NAMES: [&str; SOURCES] = ["shadow", "card pool", "mirror", "in place", "CPU of PC memory", "CPU of card memory", "none"];
+/// The host copy shaders write ([`crate::hwrt`]'s direct inputs): the
+/// card's bytes, read where the writer left them.
+pub(crate) const WRITER: usize = 7;
+/// A copy of exactly the bytes read, from title memory in the PC's memory,
+/// made at submission ([`crate::hwrt`]'s direct inputs).
+pub(crate) const SMALL_COPY: usize = 8;
+const SOURCES: usize = 9;
+const SOURCE_NAMES: [&str; SOURCES] =
+    ["shadow", "card pool", "mirror", "in place", "CPU of PC memory", "CPU of card memory", "none", "writer's copy", "small copy"];
 
 /// Where the address lies.
 const AT_ARENA: usize = 0;
@@ -177,6 +184,16 @@ pub(crate) fn read(kind: usize, found: Option<&crate::shadow::Shadow>, va: u64, 
         Writers { same: true, .. } => fresh(SAME_COPY, len),
         _ => {}
     }
+}
+
+/// A read of `[va, va + len)` by kind `kind` from a source the caller
+/// names ([`WRITER`], [`SMALL_COPY`]).
+pub(crate) fn from(kind: usize, source: usize, va: u64, len: u64) {
+    if !on() {
+        return;
+    }
+    PLACE_BYTES[place_of(va, len)].fetch_add(len, Relaxed);
+    add(kind, source, len);
 }
 
 /// A read of `[va, va + len)` of title memory by the CPU, of kind `kind`.

@@ -5964,6 +5964,13 @@ impl Shadow {
         !self.parts.is_empty()
     }
 
+    /// Whether shaders were ever declared to write the copy: its card side
+    /// may hold bytes title memory has not (yet, or with what stays on the
+    /// card, ever).
+    pub(crate) fn was_written(&self) -> bool {
+        self.written.load(Ordering::Relaxed)
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)

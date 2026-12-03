@@ -42,6 +42,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, s};
 
 use crate::host::{HostList, host, retire, retire_resource};
+
+mod inputs;
 use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
 /// `VICTORY_HW_RT=1` (off by default; being measured): hardware ray tracing.
@@ -3512,12 +3514,7 @@ impl HwRtManager {
             return None;
         }
         let bytes = count.saturating_mul(stride);
-        let sh = crate::shadow::find(start_address, bytes);
-        crate::rtsources::read(crate::rtsources::BOXES, sh.as_deref(), start_address, bytes);
-        let sh = sh?;
-        sh.refresh(list, start_address, bytes);
-        list.keep(&sh.buffer);
-        let host_aabb = sh.gpu(start_address);
+        let host_aabb = inputs::resolve(list, crate::rtsources::BOXES, start_address, bytes)?;
         if host_aabb == 0 || !host_aabb.is_multiple_of(8) {
             return None;
         }
@@ -3639,12 +3636,7 @@ impl HwRtManager {
                 .saturating_mul(vstride)
                 .saturating_add(fmt_sz.max(vstride))
                 .max(16);
-            let sh = crate::shadow::find(vertex_buffer, vbytes);
-            crate::rtsources::read(crate::rtsources::VERTICES, sh.as_deref(), vertex_buffer, vbytes);
-            let sh = sh?;
-            sh.refresh(list, vertex_buffer, vbytes);
-            list.keep(&sh.buffer);
-            let host_vb = sh.gpu(vertex_buffer);
+            let host_vb = inputs::resolve(list, crate::rtsources::VERTICES, vertex_buffer, vbytes)?;
             if host_vb == 0 || !host_vb.is_multiple_of(valign) || !vstride.is_multiple_of(valign) {
                 return None;
             }
@@ -3701,12 +3693,7 @@ impl HwRtManager {
                 let icount = (index_count / 3) * 3;
                 let isize = if ifmt == DXGI_FORMAT_R16_UINT { 2u64 } else { 4u64 };
                 let ibytes = u64::from(icount).saturating_mul(isize).max(4);
-                let sh = crate::shadow::find(index_buffer, ibytes);
-                crate::rtsources::read(crate::rtsources::INDICES, sh.as_deref(), index_buffer, ibytes);
-                let sh = sh?;
-                sh.refresh(list, index_buffer, ibytes);
-                list.keep(&sh.buffer);
-                let host_ib = sh.gpu(index_buffer);
+                let host_ib = inputs::resolve(list, crate::rtsources::INDICES, index_buffer, ibytes)?;
                 if host_ib == 0 || !host_ib.is_multiple_of(isize) {
                     return None;
                 }
@@ -3756,13 +3743,14 @@ impl HwRtManager {
                     let exp_bytes = u64::from(max_idx)
                         .saturating_mul(vstride)
                         .saturating_add(format_bytes(vfmt).max(vstride));
+                    // The vertices up to the largest index, from where they
+                    // are (for a small copy, a longer one in place of the
+                    // first).
                     if !vb_staged
-                        && let Some(sh_exp) = crate::shadow::find(vertex_buffer, exp_bytes)
-                        && sh_exp.gpu(vertex_buffer) == host_vb
+                        && let Some(wider) = inputs::resolve(list, crate::rtsources::VERTICES, vertex_buffer, exp_bytes)
+                        && wider.is_multiple_of(4)
                     {
-                        crate::rtsources::read(crate::rtsources::VERTICES, Some(&sh_exp), vertex_buffer, exp_bytes);
-                        sh_exp.refresh(list, vertex_buffer, exp_bytes);
-                        list.keep(&sh_exp.buffer);
+                        host_vb = wider;
                         eff_vc = exp_vc;
                     } else {
                         // Before, the whole geometry was left out (and those
@@ -3823,18 +3811,13 @@ impl HwRtManager {
         }
 
         let host_tx = if transform3x4 != 0 {
-            let found = crate::shadow::find(transform3x4, 48);
-            crate::rtsources::read(crate::rtsources::TRANSFORM, found.as_deref(), transform3x4, 48);
-            if let Some(sh) = found {
-                sh.refresh(list, transform3x4, 48);
-                list.keep(&sh.buffer);
-                let tx = sh.gpu(transform3x4);
+            if let Some(tx) = inputs::resolve(list, crate::rtsources::TRANSFORM, transform3x4, 48) {
                 if tx.is_multiple_of(16) {
                     tx
                 } else if title_readable(transform3x4, 48) {
                     let tx_off = align_stage(stage);
-                    // SAFETY: `title_readable(transform3x4, 48)` verified.
                     crate::rtsources::cpu(crate::rtsources::CPU_TRANSFORM, transform3x4, 48);
+                    // SAFETY: `title_readable(transform3x4, 48)` verified.
                     let slice = unsafe { std::slice::from_raw_parts(transform3x4 as *const u8, 48) };
                     stage.extend_from_slice(slice);
                     staged |= 4;
@@ -3906,19 +3889,14 @@ impl HwRtManager {
             let mut dst_inst_used: Option<ID3D12Resource> = None;
             if n > 0 && b.instance_descs_va != 0 {
                 let ibytes = u64::from(n) * 64;
-                let src_shadow = crate::shadow::find(b.instance_descs_va, ibytes);
-                crate::rtsources::read(crate::rtsources::INSTANCES, src_shadow.as_deref(), b.instance_descs_va, ibytes);
-                let Some(src_shadow) = src_shadow else {
+                let Some(src_gpu) = inputs::resolve(list, crate::rtsources::INSTANCES, b.instance_descs_va, ibytes) else {
                     tracing::warn!(
                         va = format_args!("{:#x}", b.instance_descs_va),
                         n,
-                        "hwrt: TLAS InstanceDescs shadow not found"
+                        "hwrt: TLAS InstanceDescs: no card address for them"
                     );
                     return;
                 };
-                src_shadow.refresh(list, b.instance_descs_va, ibytes);
-                list.keep(&src_shadow.buffer);
-                let src_gpu = src_shadow.gpu(b.instance_descs_va);
                 let src_bias = (src_gpu & 15) as u32;
                 let src_aligned = src_gpu & !15;
 
