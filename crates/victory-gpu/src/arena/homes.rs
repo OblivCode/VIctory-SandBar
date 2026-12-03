@@ -214,7 +214,7 @@ pub fn written(section: usize, offset: u64, within: usize, from: *const u8, byte
     DS[path][if direct { DS_DIRECT } else { DS_VIA_RAM }].fetch_add(bytes as u64, Relaxed);
     // Under the lock: the home cannot be given to another page meanwhile.
     if !ram.is_null() && direct_check_due() {
-        direct_compare(section, offset, home, ram as usize);
+        direct_compare(section, offset, home, ram as usize, within, bytes, path);
     }
 }
 
@@ -305,18 +305,28 @@ pub(crate) fn direct_plain(at: usize, src: &[u8]) {
     if !direct_on() || src.is_empty() || HOMES.lock().unwrap_or_else(|e| e.into_inner()).of.is_empty() {
         return;
     }
-    let (from, to) = (at, at.saturating_add(src.len()));
-    let mut page = from & !(PAGE - 1);
-    while page < to {
-        let (a, b) = (from.max(page), to.min(page + PAGE));
+    for (page, within, from, bytes) in pieces(at, src.len()) {
         if let Some((section, offset)) = crate::inplace::page_at(page) {
-            written(section, offset, a - page, src[a - at..].as_ptr(), b - a, DS_PLAIN, true, page as *const u8);
+            written(section, offset, within, src[from..].as_ptr(), bytes, DS_PLAIN, true, page as *const u8);
         }
-        page += PAGE;
     }
     // The stores into the homes (write-combined memory) out before any
     // notice: a submission that takes the count reads them.
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Title memory `[at, at + len)` by 64 KiB page: the page's address, where
+/// in it the bytes start, where among the `len` they start, how many.
+fn pieces(at: usize, len: usize) -> Vec<(usize, usize, usize, usize)> {
+    let to = at.saturating_add(len);
+    let mut page = at & !(PAGE - 1);
+    let mut out = Vec::new();
+    while page < to {
+        let (a, b) = (at.max(page), to.min(page + PAGE));
+        out.push((page, a - page, a - at, b - a));
+        page += PAGE;
+    }
+    out
 }
 
 /// The fence [`direct_plain`] ends with, for the writers that call
@@ -331,10 +341,19 @@ pub(crate) fn direct_fence() {
 /// `VICTORY_ARENA_DIRECT_WRITES=1`): one in `N` of DirectStorage's copies
 /// into a home has the whole home compared with the page in title memory
 /// right after, pages the card has written left out (only the home has what
-/// it wrote). Counted on the homes' line. Reads the home back from the
-/// card's memory: slow, a measurement only. (Another DirectStorage write
-/// into the same page at the same moment, title memory written and its home
-/// not yet, would count as a difference.)
+/// it wrote). Counted on the homes' line, in two parts: the bytes this write
+/// wrote (they must be the same: that is the copy itself), and the rest of
+/// the page. A page that differs only in the rest is looked at again a
+/// moment later ([`recheck`]): another worker's write into the same page
+/// (the title packs several small textures into one page, each a request of
+/// its own) is in title memory before it is in the home, and is in the home
+/// by then; what differs still is a real difference. The first few of each
+/// are written to the log with their bytes. Reads the home back from the
+/// card's memory: slow, a measurement only.
+///
+/// (Run direct-B-check, 2026-12-03, one in 64: 15-30% of the pages compared
+/// differed, by 1-10 KB, the size of one of those small requests, in a
+/// check that did not tell the two parts apart.)
 fn direct_check() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| std::env::var("VICTORY_ARENA_DIRECT_CHECK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
@@ -346,9 +365,26 @@ fn direct_check_due() -> bool {
     n != 0 && direct_on() && SEEN.fetch_add(1, Relaxed).is_multiple_of(n)
 }
 
-/// [`direct_check`]'s pages: the same, differing, their differing bytes,
-/// left out as written by the card.
-static DIRECT_CHECKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// [`direct_check`]'s counts, since the last line.
+static DIRECT_CHECKED: [AtomicU64; CHECK_FIELDS] = [const { AtomicU64::new(0) }; CHECK_FIELDS];
+/// Pages the same.
+const CHECK_SAME: usize = 0;
+/// Pages whose written bytes differ, and those bytes.
+const CHECK_WRITTEN: usize = 1;
+const CHECK_WRITTEN_BYTES: usize = 2;
+/// Pages that differ only outside the written bytes, and those bytes.
+const CHECK_ELSEWHERE: usize = 3;
+const CHECK_ELSEWHERE_BYTES: usize = 4;
+/// Left out: the card wrote the page.
+const CHECK_CARD: usize = 5;
+/// Looked at again ([`recheck`]): the same by then; still differing, and
+/// their bytes; not comparable (title memory shows another page there now,
+/// or the home was given back, or title memory could not be read).
+const CHECK_SETTLED: usize = 6;
+const CHECK_STILL: usize = 7;
+const CHECK_STILL_BYTES: usize = 8;
+const CHECK_GONE: usize = 9;
+const CHECK_FIELDS: usize = 10;
 
 /// Pages the card wrote (section, offset), with [`direct_check`] on: the
 /// check leaves them out.
@@ -371,25 +407,158 @@ pub(crate) fn card_wrote(at: usize, len: usize) {
     }
 }
 
-/// Compares the home at `home` with the page at `ram` ([`direct_check`]).
-fn direct_compare(section: usize, offset: u64, home: usize, ram: usize) {
-    if CARD_PAGES.lock().unwrap_or_else(|e| e.into_inner()).contains(&(section, offset)) {
-        DIRECT_CHECKED[3].fetch_add(1, Relaxed);
-        return;
+/// A page whose home differed from title memory outside the bytes written,
+/// to be looked at again ([`recheck`]): its key, where title memory shows
+/// it (a title address, or our view of its section), the way, when.
+struct Later {
+    key: (usize, u64),
+    ram: usize,
+    path: usize,
+    at: std::time::Instant,
+}
+
+static LATER: Mutex<Vec<Later>> = Mutex::new(Vec::new());
+
+/// Differing bytes of `a` and `b` inside `[lo, hi)` and outside it, and the
+/// first differing byte inside and outside.
+fn differ(a: &[u8], b: &[u8], lo: usize, hi: usize) -> (usize, usize, Option<usize>, Option<usize>) {
+    let (mut inside, mut outside, mut first_in, mut first_out) = (0, 0, None, None);
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        if x == y {
+            continue;
+        }
+        if (lo..hi).contains(&i) {
+            inside += 1;
+            first_in.get_or_insert(i);
+        } else {
+            outside += 1;
+            first_out.get_or_insert(i);
+        }
     }
+    (inside, outside, first_in, first_out)
+}
+
+/// Up to 16 bytes from `i` on, in hex.
+fn hex(bytes: &[u8], i: usize) -> String {
+    bytes[i.min(bytes.len())..(i + 16).min(bytes.len())].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The page at home at `home` and in title memory at `ram`, a page each;
+/// `None` if title memory could not be read.
+fn both(home: usize, ram: usize) -> Option<(Vec<u8>, Vec<u8>)> {
     let mut title = vec![0u8; PAGE];
     if !crate::host::read_into(ram as *const u8, &mut title) {
-        return;
+        return None;
     }
     let mut ours = vec![0u8; PAGE];
     // SAFETY: a home of ours, mapped for the CPU, a page long.
     unsafe { std::ptr::copy_nonoverlapping(home as *const u8, ours.as_mut_ptr(), PAGE) };
-    let differ = title.iter().zip(&ours).filter(|(a, b)| a != b).count();
-    if differ == 0 {
-        DIRECT_CHECKED[0].fetch_add(1, Relaxed);
+    Some((ours, title))
+}
+
+/// Compares the home at `home` with the page at `ram` ([`direct_check`]),
+/// just after `bytes` bytes at `within` were written to both. Under the
+/// homes' lock.
+#[allow(clippy::too_many_arguments)]
+fn direct_compare(section: usize, offset: u64, home: usize, ram: usize, within: usize, bytes: usize, path: usize) {
+    if CARD_PAGES.lock().unwrap_or_else(|e| e.into_inner()).contains(&(section, offset)) {
+        DIRECT_CHECKED[CHECK_CARD].fetch_add(1, Relaxed);
+        return;
+    }
+    let Some((ours, title)) = both(home, ram) else {
+        return;
+    };
+    let (inside, outside, first_in, first_out) = differ(&ours, &title, within, within + bytes);
+    if inside == 0 && outside == 0 {
+        DIRECT_CHECKED[CHECK_SAME].fetch_add(1, Relaxed);
+        return;
+    }
+    if inside != 0 {
+        DIRECT_CHECKED[CHECK_WRITTEN].fetch_add(1, Relaxed);
+        DIRECT_CHECKED[CHECK_WRITTEN_BYTES].fetch_add(inside as u64, Relaxed);
     } else {
-        DIRECT_CHECKED[1].fetch_add(1, Relaxed);
-        DIRECT_CHECKED[2].fetch_add(differ as u64, Relaxed);
+        DIRECT_CHECKED[CHECK_ELSEWHERE].fetch_add(1, Relaxed);
+        DIRECT_CHECKED[CHECK_ELSEWHERE_BYTES].fetch_add(outside as u64, Relaxed);
+        let mut later = LATER.lock().unwrap_or_else(|e| e.into_inner());
+        if later.len() < 256 {
+            later.push(Later { key: (section, offset), ram, path, at: std::time::Instant::now() });
+        }
+    }
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Relaxed) < 24 {
+        let first = first_in.or(first_out).unwrap_or(0);
+        tracing::info!(
+            way = DS_PATHS[path],
+            section = format_args!("{section:#x}"),
+            offset = format_args!("{offset:#x}"),
+            ram = format_args!("{ram:#x}"),
+            within,
+            bytes,
+            differing_in_written = inside,
+            differing_elsewhere = outside,
+            first_in_written = ?first_in,
+            first_elsewhere = ?first_out,
+            home = %hex(&ours, first),
+            title = %hex(&title, first),
+            "direct check (VICTORY_ARENA_DIRECT_CHECK): a home differs from title memory right after a DirectStorage write"
+        );
+    }
+}
+
+/// [`direct_check`]: the pages that differed only outside the bytes
+/// written are compared again once they are 100 ms old. Called without the
+/// homes' lock held.
+fn recheck() {
+    let due: Vec<Later> = {
+        let mut later = LATER.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        let (due, wait): (Vec<Later>, Vec<Later>) =
+            std::mem::take(&mut *later).into_iter().partition(|l| now - l.at >= std::time::Duration::from_millis(100));
+        *later = wait;
+        due
+    };
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    for l in due {
+        let homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+        // Still this page's home, and title memory still shows the page
+        // there (a plain write's title address may show another by now).
+        let Some(&(h, p)) = homes.of.get(&l.key) else {
+            DIRECT_CHECKED[CHECK_GONE].fetch_add(1, Relaxed);
+            continue;
+        };
+        if l.path == DS_PLAIN && crate::inplace::page_at(l.ram) != Some(l.key) {
+            DIRECT_CHECKED[CHECK_GONE].fetch_add(1, Relaxed);
+            continue;
+        }
+        let home = homes.heaps[h as usize].cpu + p as usize * PAGE;
+        let Some((ours, title)) = both(home, l.ram) else {
+            DIRECT_CHECKED[CHECK_GONE].fetch_add(1, Relaxed);
+            continue;
+        };
+        drop(homes);
+        let (_, n, _, first) = differ(&ours, &title, 0, 0);
+        if n == 0 {
+            DIRECT_CHECKED[CHECK_SETTLED].fetch_add(1, Relaxed);
+            continue;
+        }
+        DIRECT_CHECKED[CHECK_STILL].fetch_add(1, Relaxed);
+        DIRECT_CHECKED[CHECK_STILL_BYTES].fetch_add(n as u64, Relaxed);
+        if SAID.fetch_add(1, Relaxed) < 24 {
+            let first = first.unwrap_or(0);
+            let last = (0..PAGE).rev().find(|&i| ours[i] != title[i]).unwrap_or(first);
+            tracing::info!(
+                way = DS_PATHS[l.path],
+                section = format_args!("{:#x}", l.key.0),
+                offset = format_args!("{:#x}", l.key.1),
+                ram = format_args!("{:#x}", l.ram),
+                differing = n,
+                first,
+                last,
+                home = %hex(&ours, first),
+                title = %hex(&title, first),
+                "direct check (VICTORY_ARENA_DIRECT_CHECK): a home still differs from title memory 100 ms after a DirectStorage write, outside its bytes"
+            );
+        }
     }
 }
 
@@ -405,13 +574,23 @@ fn ds_line(frames: f64) -> String {
         })
         .collect();
     let checked = if direct_check() != 0 {
-        let [same, differ, bytes, card] = std::array::from_fn(|i| DIRECT_CHECKED[i].swap(0, Relaxed));
+        let c: [u64; CHECK_FIELDS] = std::array::from_fn(|i| DIRECT_CHECKED[i].swap(0, Relaxed));
+        let per = |n: u64| n as f64 / frames.max(1.0);
+        let each = |bytes: u64, n: u64| bytes as f64 / n.max(1) as f64;
         format!(
-            "; direct check (VICTORY_ARENA_DIRECT_CHECK) a frame: {:.1} pages home == title memory, {:.1} differing ({:.0} bytes each), {:.1} left out (the card wrote them)",
-            same as f64 / frames.max(1.0),
-            differ as f64 / frames.max(1.0),
-            bytes as f64 / differ.max(1) as f64,
-            card as f64 / frames.max(1.0),
+            "; direct check (VICTORY_ARENA_DIRECT_CHECK) a frame: {:.1} pages home == title memory, {:.1} differing in the bytes written ({:.0} bytes each), \
+             {:.1} differing elsewhere only ({:.0} bytes each), {:.1} left out (the card wrote them); looked at again 100 ms later: {:.1} the same, \
+             {:.1} still differing ({:.0} bytes each), {:.1} not comparable",
+            per(c[CHECK_SAME]),
+            per(c[CHECK_WRITTEN]),
+            each(c[CHECK_WRITTEN_BYTES], c[CHECK_WRITTEN]),
+            per(c[CHECK_ELSEWHERE]),
+            each(c[CHECK_ELSEWHERE_BYTES], c[CHECK_ELSEWHERE]),
+            per(c[CHECK_CARD]),
+            per(c[CHECK_SETTLED]),
+            per(c[CHECK_STILL]),
+            each(c[CHECK_STILL_BYTES], c[CHECK_STILL]),
+            per(c[CHECK_GONE]),
         )
     } else {
         String::new()
@@ -617,6 +796,10 @@ fn by_line(frames: f64) -> String {
 /// made, given back, remaps served by a tile mapping, DirectStorage's MB
 /// copied in, MB filled from title memory, refused.
 pub(crate) fn line(frames: f64) -> String {
+    // (Before the homes' lock is taken below: it takes it.)
+    if direct_check() != 0 {
+        recheck();
+    }
     static BEFORE: Mutex<[u64; 7]> = Mutex::new([0; 7]);
     let now: [u64; 7] = std::array::from_fn(|i| COUNTS[i].load(Relaxed));
     let mut before = BEFORE.lock().unwrap_or_else(|e| e.into_inner());
@@ -648,4 +831,42 @@ pub(crate) fn line(frames: f64) -> String {
         d[COPIED_BYTES] / 1e6,
         d[REFUSED],
     ) + &checked + &by_line(frames) + &ds_line(frames) + &ram_line(frames)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plain write at an address partway into a page, across pages: each
+    /// page's piece starts where the write does in it, and takes the
+    /// write's bytes from the right place ([`direct_plain`]).
+    #[test]
+    fn pieces_of_a_write_across_pages() {
+        let base = 0x5_0000_0000usize;
+        for (at, len) in [(base + 0x3000, 2 * PAGE + 5), (base, PAGE), (base + PAGE - 1, 2), (base + 0x1234, 0x100)] {
+            let pieces = pieces(at, len);
+            let mut next = 0;
+            for &(page, within, from, bytes) in &pieces {
+                assert_eq!(page % PAGE, 0);
+                assert!(bytes != 0 && within + bytes <= PAGE);
+                assert_eq!(page + within, at + from);
+                assert_eq!(from, next);
+                next += bytes;
+            }
+            assert_eq!(next, len);
+        }
+    }
+
+    /// The check's two parts: bytes differing inside the written range and
+    /// outside it are told apart.
+    #[test]
+    fn differences_inside_and_outside_the_written_bytes() {
+        let a = vec![0u8; 64];
+        let mut b = a.clone();
+        b[3] = 1;
+        b[20] = 1;
+        b[21] = 1;
+        assert_eq!(differ(&a, &b, 16, 32), (2, 1, Some(20), Some(3)));
+        assert_eq!(differ(&a, &a, 0, 64), (0, 0, None, None));
+    }
 }
