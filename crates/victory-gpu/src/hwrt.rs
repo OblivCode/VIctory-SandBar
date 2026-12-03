@@ -3402,6 +3402,17 @@ impl HwRtManager {
             return;
         };
         let started = std::time::Instant::now();
+        // `VICTORY_HWRT_PRE_BARRIER=1` (trial, off by default): the skinning
+        // and other writes ahead in this list made visible before our own
+        // passes over the inputs (copy_vb, clamp_ib in `prepare_triangles`),
+        // not only before the builds (`flush_blas_waves`). The title's
+        // barrier names the build stage, which does not order our compute
+        // passes, so they could read the copy before this frame's writes.
+        if crate::asked_for!("VICTORY_HWRT_PRE_BARRIER") {
+            let uav_barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+            // SAFETY: open list.
+            unsafe { list4.ResourceBarrier(&[uav_barrier]) };
+        }
         let mut stage: Vec<u8> = Vec::new();
         let mut work = Work::default();
         let mut prepared: Vec<PreparedBlas<'_>> = Vec::with_capacity(builds.len().min(64));
