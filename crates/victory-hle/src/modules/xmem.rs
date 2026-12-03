@@ -2207,6 +2207,14 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    // A count whose bytes overflow, or run past the address space, maps
+    // nothing (from the nvictory fork, after upstream PR #2552): `n * PAGE`
+    // below wrapped (a panic in a debug build), and `pages` was read as a
+    // slice of `n` entries.
+    if n.checked_mul(PAGE).and_then(|bytes| (address as usize).checked_add(bytes)).is_none() {
+        tracing::warn!(n, address = format_args!("{address:p}"), "XMemMapPhysicalPages: a range past the address space, nothing mapped");
+        return std::ptr::null_mut();
+    }
     // A mapped run, as an allocation of its own for the copy counter.
     #[cfg(windows)]
     if victory_gpu::copycount::copies_on() && !address.is_null() {
@@ -5159,6 +5167,15 @@ mod tests {
     /// buffer goes on showing what it showed, readable. A page-mapping copy
     /// whose source is not all mapped leaves its destination as it was too,
     /// and one whose source overlaps its destination keeps the source's pages.
+    /// A range whose bytes overflow, or that runs past the address space,
+    /// maps nothing and reads no page number (from the nvictory fork).
+    #[test]
+    fn a_map_past_the_address_space_maps_nothing() {
+        let page = [0x10usize];
+        assert!(XMemMapPhysicalPages(usize::MAX as *mut c_void, 1, page.as_ptr()).is_null());
+        assert!(XMemMapPhysicalPages(PAGE as *mut c_void, usize::MAX / 2, page.as_ptr()).is_null());
+    }
+
     #[test]
     fn a_remap_that_cannot_be_served_changes_nothing() {
         let mut pages = [0usize; 3];
