@@ -5259,6 +5259,10 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
+            #[cfg(feature = "diagnostics")]
+            if crate::cpunewer::on() {
+                crate::cpunewer::placed_gone(self.start as usize);
+            }
             // Never counted with the copies (`Shadow::placed`); counted as directly backed.
             crate::inplace::gone(self.window, self.len);
             crate::residency::direct_freed(self.window, self.len);
@@ -6016,6 +6020,10 @@ impl Shadow {
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
         shadow.place_keep = placed.keep;
+        #[cfg(feature = "diagnostics")]
+        if crate::cpunewer::on() {
+            crate::cpunewer::placed(start as usize, (start + len) as usize);
+        }
         crate::residency::direct_add(window, len);
         shadow
     }
@@ -8547,7 +8555,14 @@ impl Shadow {
             return (to - from, 0);
         }
         let base = from - self.start as usize;
-        let runs = self.with_title(from, to, |title, held| word_runs_and_update(from, title, held));
+        let runs = self.with_title(from, to, |title, held| {
+            let runs = word_runs_and_update(from, title, held);
+            #[cfg(feature = "diagnostics")]
+            if crate::cpunewer::on() {
+                crate::cpunewer::compared(self.id, (self.start, self.len), from, title, &runs, || self.census_facts().home);
+            }
+            runs
+        });
         let taken: usize = runs.iter().map(|r| r.1).sum();
         #[cfg(feature = "diagnostics")]
         if crate::writers::on() {
@@ -8835,6 +8850,11 @@ impl Shadow {
     /// [`put_changed`] of what a landing `path` merged, counted
     /// ([`crate::copycount::noted_landed`]).
     fn put_landed(&self, path: &'static str, at: usize, was: &[u8], now: &[u8]) -> usize {
+        #[cfg(feature = "diagnostics")]
+        if crate::cpunewer::on() {
+            let who = if path.starts_with("card") { crate::cpunewer::who::LANDED_CARD } else { crate::cpunewer::who::LANDED_PC };
+            crate::cpunewer::landed(at, now, who);
+        }
         if crate::copycount::copies_on() {
             let (changed, pages) = crate::copycount::changed_of(at as u64, was, now);
             crate::copycount::noted_landed(path, self.landing_class(), at as u64, now.len() as u64, changed, pages);

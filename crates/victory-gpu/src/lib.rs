@@ -228,6 +228,8 @@ mod shaderonly;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod unwatch;
 #[cfg(all(windows, feature = "diagnostics"))]
+mod cpunewer;
+#[cfg(all(windows, feature = "diagnostics"))]
 mod writers;
 #[cfg(windows)]
 mod tiles;
