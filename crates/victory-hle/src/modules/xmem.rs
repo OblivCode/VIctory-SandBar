@@ -1883,6 +1883,20 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
     pages_written_from(pages, offset, len, None, 1);
 }
 
+/// The pieces of bytes `[offset, offset + len)` of a page list, a page
+/// each: the page's place in the list from `offset / PAGE` on, the bytes
+/// `[lo, hi)` of it, and where they start among the `len` bytes written.
+fn page_pieces(offset: usize, len: usize) -> Vec<(usize, usize, usize, usize)> {
+    let (first, end) = (offset / PAGE, offset.saturating_add(len));
+    (first..end.div_ceil(PAGE))
+        .map(|page| {
+            let lo = offset.max(page * PAGE) - page * PAGE;
+            let hi = (end - page * PAGE).min(PAGE);
+            (page - first, lo, hi, page * PAGE + lo - offset)
+        })
+        .collect()
+}
+
 /// [`pages_written`], with the writer's own bytes and its way.
 pub(crate) fn pages_written_from(pages: &[usize], offset: usize, len: usize, source: Option<&[u8]>, path: usize) {
     #[cfg(not(windows))]
@@ -1903,15 +1917,13 @@ pub(crate) fn pages_written_from(pages: &[usize], offset: usize, len: usize, sou
             pages.get(first..end.div_ceil(PAGE)).unwrap_or(&[]).iter().map(|page| table.pages.get(page).cloned()).collect()
         };
         let source = source.filter(|s| s.len() >= len && victory_gpu::direct_writes());
-        for (i, slice) in slices.iter().enumerate() {
-            let Some(slice) = slice else { continue };
-            let lo = if i == 0 { offset % PAGE } else { 0 };
-            let hi = (end - (first + i) * PAGE).min(PAGE);
+        for (i, lo, hi, at) in page_pieces(offset, len) {
+            let Some(Some(slice)) = slices.get(i) else { continue };
             let view = slice.section.window(slice.index, 1);
             // The writer's bytes for this page, from where they start in
             // `source`; else our view of the page.
             let from = match (source, view) {
-                (Some(source), _) => source[(first + i) * PAGE + lo - offset..].as_ptr(),
+                (Some(source), _) => source[at..].as_ptr(),
                 (None, Some(view)) => (view + lo) as *const u8,
                 (None, None) => continue,
             };
@@ -4588,6 +4600,27 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+    /// A write from partway into its first page across two more: each page
+    /// gets its own bytes, from the right place among the written ones
+    /// (`pages_written_from` copying a scattered write into the homes).
+    #[test]
+    fn page_pieces_cover_the_write_once_in_order() {
+        for (offset, len) in [(0x3000, 2 * PAGE + 5), (0, PAGE), (PAGE - 1, 2), (0x1234, 0x100), (PAGE + 0x10, PAGE)] {
+            let pieces = page_pieces(offset, len);
+            let mut next = 0;
+            for &(i, lo, hi, at) in &pieces {
+                assert!(lo < hi && hi <= PAGE, "{offset:#x} {len:#x}: {lo:#x}..{hi:#x}");
+                assert_eq!(at, next, "{offset:#x} {len:#x}: page {i}");
+                // The page's bytes are the write's bytes `at..`.
+                assert_eq!((offset / PAGE + i) * PAGE + lo, offset + at);
+                next += hi - lo;
+            }
+            assert_eq!(next, len);
+            assert_eq!(pieces.first().map(|p| p.1), Some(offset % PAGE));
+            assert!(pieces[1..].iter().all(|p| p.1 == 0));
+        }
+    }
+
     use super::*;
 
     /// Held by the tests that make page-mapping copies (which hold the whole
