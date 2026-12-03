@@ -149,7 +149,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
     SLOT_LIVE, LIVE_FLAGS, LIVE_MIN_T, LIVE_SYNTH_UP, LIVE_SCRUB_IMAGES, LIVE_SCRUB_BUFFERS, LIVE_INF_CLAMP, LIVE_COLOUR, LIVE_IMAGE,
-    LIVE_TYPED, LIVE_RAW, LIVE_GLOBAL, LIVE_DWORDS,
+    LIVE_TYPED, LIVE_RAW, LIVE_GLOBAL, LIVE_DWORDS, LIVE_DWORDS_SITES, LIVE_SITES, LIVE_SITES_FIRST, LIVE_SITE_DWORDS, live_site_slot,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
@@ -362,6 +362,7 @@ pub fn hw_rt_min_t() -> bool {
 thread_local! {
     /// A test's choice for [`hw_rt_live`], for its thread only.
     pub(crate) static TEST_LIVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_LIVE_SITES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_HWRT_LIVE=1` (off by default): every ray-tracing experiment is
@@ -388,6 +389,22 @@ pub fn hw_rt_live() -> bool {
 /// crate's diagnostics feature): part of their cache key.
 pub fn hw_rt_live_counts() -> bool {
     cfg!(feature = "diagnostics")
+}
+
+/// `VICTORY_HWRT_LIVE_SITES=1` (diagnostics builds, with [`hw_rt_live`]; off
+/// by default): image stores also note, by program and site, the non-finite
+/// channels they store, the heap slot of the view and a sample of the bits
+/// ([`LIVE_SITES_FIRST`]), so the host can say which programs and views the
+/// counts come from. Part of the cache key while on.
+pub fn hw_rt_live_sites() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LIVE_SITES.get() {
+        return on && hw_rt_live();
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(feature = "diagnostics")
+        && hw_rt_live()
+        && *ON.get_or_init(|| std::env::var_os("VICTORY_HWRT_LIVE_SITES").is_some_and(|v| v == "1"))
 }
 
 /// `VICTORY_HWRT_SYNTH_UP=1` (diagnostic, off by default): a lifted query's
@@ -3304,6 +3321,91 @@ mod tests {
                 patches: vec![],
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// `VICTORY_HWRT_LIVE_SITES=1` (diagnostics builds): an image store of
+    /// floats notes its site in `SLOT_LIVE`'s site table (wave sums, a store
+    /// of who and a sample) and still validates; without the switch the same
+    /// program has the live buffer only for its counts and is smaller.
+    #[test]
+    #[cfg(all(windows, feature = "diagnostics"))]
+    fn with_live_sites_an_image_store_notes_its_site_and_validates() {
+        let words = [
+            0xBE82_0300u32, // s_mov_b32 s2, s0
+            0xBE83_0380,    // s_mov_b32 s3, 0
+            0xF40C_0201,    // s_load_dwordx8 s[8:15], s[2:3], 0
+            0xFA00_0000,
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0xF000_3F88, // image_load v[2:5], v[0:1], s[8:15] dmask:0xf 2D glc dlc
+            0x0002_0200,
+            0x0604_04F2, // v_add_f32 v2, 1.0, v2
+            0xF020_3F08, // image_store v[2:5], v[0:1], s[8:15] dmask:0xf 2D glc
+            0x0002_0200,
+            0xF800_180F, // exp mrt0 v2, v2, v2, v2 done vm
+            0x0202_0202,
+            0xBF81_0000, // s_endpgm
+        ];
+        let lowered = |sites: bool| {
+            let was = TEST_LIVE.replace(Some(true));
+            let was_sites = TEST_LIVE_SITES.replace(Some(sites));
+            let native = NativeProgram {
+                stage: HwStage::Ps,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![crate::native::RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                }],
+                used: vec![crate::native::UsedResource {
+                    kind: crate::native::ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 4,
+                    dwords: 8,
+                    user_data: 0,
+                    slot: 0,
+                }],
+                io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![] },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let target = SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            };
+            let osg1 = container::signature(&[target], false);
+            let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+            let c = Container::parse(&bytes).unwrap();
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let out = emit(&c, &native, &p, &st, &io, &res);
+            TEST_LIVE.set(was);
+            TEST_LIVE_SITES.set(was_sites);
+            out.unwrap()
+        };
+        let plain = lowered(false);
+        let noted = lowered(true);
+        assert!(noted.root_uavs.contains(&SLOT_LIVE));
+        assert!(noted.dxil.len() > plain.dxil.len(), "the site's notes are in");
+        if let Some(path) = super::validator::Validator::default_path() {
+            let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+            v.validate(&mut noted.dxil.clone()).unwrap();
         }
     }
 

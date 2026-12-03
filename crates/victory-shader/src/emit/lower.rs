@@ -4498,6 +4498,88 @@ impl<'a> Lower<'a> {
         self.end_guarded(at, &[]);
     }
 
+    /// Diagnostics builds, `VICTORY_HWRT_LIVE_SITES=1`: notes in the site
+    /// table of `SLOT_LIVE` (`LIVE_SITES_FIRST`) an image store at `site`
+    /// whose channels `vals` hold a NaN or an infinity, for the lanes in
+    /// `guard`: once a wave, its sums of such stores and channels (atomics
+    /// at the site's entry), and every 1024th time the program's key, the
+    /// site, the view's heap slot (`index`; `u32::MAX` if not from the heap)
+    /// and the bits of the first such lane's channels. Branches round it all:
+    /// nothing is written while every value is finite.
+    #[cfg(feature = "diagnostics")]
+    fn live_site(&mut self, site: Site, vals: &[V], index: Option<V>, guard: Option<V>) {
+        use super::shader::{LIVE_SITE_DWORDS, LIVE_SITES_FIRST, SLOT_LIVE};
+        let h = self.s.root_uav_handle(SLOT_LIVE);
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let (mask, inf, zero, one) = (self.s.m.i32(0x7FFF_FFFF), self.s.m.i32(0x7F80_0000), self.s.m.i32(0), self.s.m.i32(1));
+        let (mut nans, mut infs, mut bits) = (zero, zero, Vec::new());
+        for &v in vals {
+            let b = self.as_int(v);
+            let c = self.cur;
+            let abs = self.s.m.bin(c, Bin::And, b, mask);
+            let nan = self.s.m.cmp(c, pred::IUGT, abs, inf);
+            let is_inf = self.s.m.cmp(c, pred::EQ, abs, inf);
+            let n = self.s.m.select(c, nan, one, zero);
+            let k = self.s.m.select(c, is_inf, one, zero);
+            nans = self.s.m.bin(c, Bin::Add, nans, n);
+            infs = self.s.m.bin(c, Bin::Add, infs, k);
+            bits.push(b);
+        }
+        let _ = c;
+        let c = self.cur;
+        let any = self.s.m.bin(c, Bin::Or, nans, infs);
+        let mut bad = self.s.m.cmp(c, pred::NE, any, zero);
+        if let Some(g) = guard {
+            bad = self.s.m.bin(c, Bin::And, bad, g);
+        }
+        let key = pair::PROGRAM_KEY.get();
+        let slot = super::shader::live_site_slot(key, site);
+        let base = (LIVE_SITES_FIRST + slot * LIVE_SITE_DWORDS) * 4;
+        let index = index.unwrap_or_else(|| self.s.m.i32(u32::MAX));
+        let at = self.begin_guarded(Some(bad));
+        // The bad lanes alone are here: a wave's sums, added by its first lane.
+        self.s.flags |= flags::WAVE_OPS;
+        let c = self.cur;
+        let (sum, unsigned) = (self.s.m.i8(0), self.s.m.i8(1));
+        let stores = self.s.op(c, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[one, sum, unsigned]);
+        let nans = self.s.op(c, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[nans, sum, unsigned]);
+        let infs = self.s.op(c, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[infs, sum, unsigned]);
+        let first = self.s.op(c, "waveIsFirstLane", Attr::NoUnwind, self.s.t.i1, 110, &[]);
+        let wave = self.begin_guarded(Some(first));
+        let c = self.cur;
+        let (iu, add) = (self.s.m.undef(i32t), self.s.m.i32(0));
+        let at_of = |l: &mut Self, dword: u32| l.s.m.i32(base + dword * 4);
+        let w3 = at_of(self, 3);
+        let old = self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, add, w3, iu, iu, stores]);
+        let w4 = at_of(self, 4);
+        self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, add, w4, iu, iu, nans]);
+        let w5 = at_of(self, 5);
+        self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, add, w5, iu, iu, infs]);
+        // Every 1024th wave (and the first): who, which view, and a sample.
+        let k = self.s.m.i32(0x3FF);
+        let low = self.s.m.bin(c, Bin::And, old, k);
+        let note = self.s.m.cmp(c, pred::EQ, low, zero);
+        let noting = self.begin_guarded(Some(note));
+        let c = self.cur;
+        let rq = if self.rq.is_active() { 1u32 << 31 } else { 0 };
+        let who = self.s.m.i32(key);
+        let where_ = self.s.m.i32(rq | ((site.0 as u32 & 0x7FFF) << 16) | (site.1 as u32 & 0xFFFF));
+        let void = self.s.t.void;
+        let align = self.s.m.i32(4);
+        let w0 = at_of(self, 0);
+        let m3 = self.s.m.i8(0x7);
+        self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, w0, iu, who, where_, index, iu, m3, align]);
+        let mut sample = bits.clone();
+        sample.resize(4, zero);
+        let w6 = at_of(self, 6);
+        let m4 = self.s.m.i8(0xF);
+        self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, w6, iu, sample[0], sample[1], sample[2], sample[3], m4, align]);
+        self.end_guarded(noting, &[]);
+        self.end_guarded(wave, &[]);
+        self.end_guarded(at, &[]);
+    }
+
     /// `VICTORY_HWRT_LIVE=1`: of the words a buffer or global store writes
     /// (`args[first..]`, as i32 or, `typed`, f32), those the program
     /// computed as floats (`known`) scrubbed as [`Self::live_scrub`] says for
@@ -13151,6 +13233,15 @@ impl<'a> Lower<'a> {
                 } else {
                     self.float_of(v)?
                 });
+            }
+            // `VICTORY_HWRT_LIVE_SITES=1`: where the non-finite channels come from.
+            #[cfg(feature = "diagnostics")]
+            if super::hw_rt_live_sites() {
+                let index = match src {
+                    Source::Loaded { load, first } => self.heap_index(*load, *first, false).ok(),
+                    _ => None,
+                };
+                self.live_site(site, &vals, index, guard);
             }
             // `VICTORY_NAN_SCRUB=1` (see `scrub_nan`).
             for v in &mut vals {

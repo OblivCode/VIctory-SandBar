@@ -79,6 +79,9 @@ fn initial(get: impl Fn(&str) -> Option<String>) -> u32 {
     of(&SWITCHES)
 }
 
+#[cfg(feature = "diagnostics")]
+pub(crate) use sites::{note_program, note_view};
+
 /// The flags now.
 pub(crate) fn flags() -> u32 {
     let f = FLAGS.load(Ordering::Relaxed);
@@ -126,7 +129,9 @@ static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 pub(crate) fn address() -> Option<u64> {
     let mut guard = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
-        let bytes = u64::from(LIVE_DWORDS) * 4;
+        // With the image stores' site table (`VICTORY_HWRT_LIVE_SITES=1`).
+        let dwords = if victory_shader::emit::hw_rt_live_sites() { victory_shader::emit::LIVE_DWORDS_SITES } else { LIVE_DWORDS };
+        let bytes = u64::from(dwords) * 4;
         let h = host()?;
         let (buffer, data) = h.mapped_card_buffer(bytes, true).or_else(|| h.shared_buffer(bytes))?;
         crate::host::name(&buffer, || "ray-tracing experiments' flags and counts (VICTORY_HWRT_LIVE)".to_owned());
@@ -183,6 +188,8 @@ struct Counts {
     sum: [u64; 10],
     read_at: u64,
     said_at: Option<std::time::Instant>,
+    /// The site table's stores, NaN and infinite channels as last read.
+    sites_seen: Vec<[u32; 3]>,
 }
 
 #[cfg(feature = "diagnostics")]
@@ -208,6 +215,231 @@ impl Counts {
         self.said_at = Some(at);
         tracing::info!("{}", line(flags(), &self.sum, secs));
         self.sum = [0; 10];
+        if victory_shader::emit::hw_rt_live_sites() {
+            sites::look(data, &mut self.sites_seen, secs);
+        }
+    }
+}
+
+/// `VICTORY_HWRT_LIVE_SITES=1` (diagnostics builds, with `VICTORY_HWRT_LIVE=1`):
+/// the image stores that stored NaNs and infinities, by program, site and
+/// view, from the table the shaders keep after the counts
+/// (`victory_shader::emit::LIVE_SITES_FIRST`): the top 20 every 5 seconds.
+///
+/// A float store into a view of an integer format (`R32_UINT` and the like)
+/// stores bit patterns, which the counts take for NaNs and infinities when
+/// they are 0x7F800000 and above: the view's format says which they are,
+/// and the sample's bits help (a NaN the card computes is 0x7FFFFFFF or
+/// 0xFFFFFFFF on NVIDIA, 0x7FC00000 elsewhere; packed data is anything).
+#[cfg(feature = "diagnostics")]
+pub(crate) mod sites {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use victory_shader::emit::{LIVE_SITE_DWORDS, LIVE_SITES, LIVE_SITES_FIRST};
+
+    use crate::descriptor::View;
+
+    /// Programs by key ([`victory_shader::emit::program_key`]): their hash
+    /// as logged and their stage.
+    static PROGRAMS: Mutex<Option<HashMap<u32, (String, &'static str)>>> = Mutex::new(None);
+    /// What each view-heap slot holds now, if an unordered access view.
+    static VIEWS: Mutex<Option<HashMap<u32, ViewInfo>>> = Mutex::new(None);
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct ViewInfo {
+        /// The view's DXGI format (the resource's when it has none) and dimension.
+        pub(crate) format: u32,
+        pub(crate) dimension: u32,
+        /// The host resource's: DXGI format, dimension, size, levels, flags.
+        pub(crate) resource_format: u32,
+        pub(crate) resource_dimension: u32,
+        pub(crate) width: u64,
+        pub(crate) height: u32,
+        pub(crate) depth: u16,
+        pub(crate) levels: u16,
+        pub(crate) flags: u32,
+        /// The title's resource object.
+        pub(crate) resource: usize,
+    }
+
+    fn on() -> bool {
+        victory_shader::emit::hw_rt_live_sites()
+    }
+
+    /// A shader container was first seen: `hash` as logged, `stage`.
+    pub(crate) fn note_program(bytes: &[u8], hash: &str, stage: &'static str) {
+        if !on() {
+            return;
+        }
+        let key = victory_shader::emit::program_key(bytes);
+        PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, (hash.to_owned(), stage));
+    }
+
+    /// View-heap slot `index` now holds `view`.
+    pub(crate) fn note_view(index: u32, view: &View) {
+        if !on() {
+            return;
+        }
+        let info = match view {
+            View::Unordered(resource, _, desc) => info(*resource as crate::object::This, desc.as_ref()),
+            _ => None,
+        };
+        let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        let views = views.get_or_insert_with(HashMap::new);
+        match info {
+            Some(i) => views.insert(index, i),
+            None => views.remove(&index),
+        };
+    }
+
+    fn info(resource: crate::object::This, desc: Option<&[u32; 10]>) -> Option<ViewInfo> {
+        let mut i = ViewInfo { resource: resource as usize, ..ViewInfo::default() };
+        if let Some(d) = desc {
+            i.format = crate::resource::pc_format(d[0]);
+            i.dimension = d[1];
+        }
+        if let Some(r) = crate::resource::host_resource(resource) {
+            // SAFETY: a plain query of a live resource.
+            let d = unsafe { r.GetDesc() };
+            i.resource_format = d.Format.0 as u32;
+            i.resource_dimension = d.Dimension.0 as u32;
+            i.width = d.Width;
+            i.height = d.Height;
+            i.depth = d.DepthOrArraySize;
+            i.levels = d.MipLevels;
+            i.flags = d.Flags.0 as u32;
+        } else if let Some((_, len)) = crate::resource::buffer_bytes(resource) {
+            i.resource_dimension = 1;
+            i.width = len;
+        } else {
+            return None;
+        }
+        if desc.is_none() {
+            i.format = i.resource_format;
+        }
+        Some(i)
+    }
+
+    /// The kind of a DXGI format's channels.
+    pub(crate) fn class(format: u32) -> &'static str {
+        match format {
+            3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => "uint",
+            4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => "sint",
+            2 | 6 | 10 | 16 | 26 | 34 | 40 | 41 | 54 | 67 => "float",
+            1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 => "typeless",
+            0 => "unknown",
+            _ => "unorm/snorm",
+        }
+    }
+
+    fn canonical(b: u32) -> bool {
+        b == 0x7FFF_FFFF || b == 0xFFFF_FFFF || b == 0x7FC0_0000 || b == 0xFFC0_0000
+    }
+
+    /// A channel's bits as the line says them.
+    pub(crate) fn bits(b: u32) -> String {
+        let abs = b & 0x7FFF_FFFF;
+        let what = if abs == 0x7F80_0000 {
+            "inf"
+        } else if abs > 0x7F80_0000 {
+            if canonical(b) { "NaN canonical" } else { "NaN other" }
+        } else {
+            "finite"
+        };
+        format!("{b:#010x} {what}")
+    }
+
+    /// What one entry is, from its view's format and sample: packed
+    /// integers through a float store, a computed NaN, or not known.
+    pub(crate) fn verdict(view: Option<&ViewInfo>, sample: [u32; 4]) -> &'static str {
+        if matches!(view.map(|v| class(v.format)), Some("uint" | "sint")) {
+            return "packed integers through a float store (an integer view)";
+        }
+        let bad: Vec<u32> = sample.into_iter().filter(|b| b & 0x7FFF_FFFF >= 0x7F80_0000).collect();
+        if bad.is_empty() {
+            return "no sample yet";
+        }
+        if bad.iter().all(|&b| canonical(b) || b & 0x7FFF_FFFF == 0x7F80_0000) {
+            "computed (canonical NaN or infinity bits)"
+        } else {
+            "NaN bits not canonical: likely packed data in a float view"
+        }
+    }
+
+    /// Reads the table at `data` and logs its top 20 since the last look.
+    pub(super) fn look(data: *mut u32, seen: &mut Vec<[u32; 3]>, secs: f64) {
+        seen.resize(LIVE_SITES as usize, [0; 3]);
+        let word = |slot: u32, k: u32| {
+            // SAFETY: inside the mapping (with the site table); the card may be writing it.
+            unsafe { data.add((LIVE_SITES_FIRST + slot * LIVE_SITE_DWORDS + k) as usize).read_volatile() }
+        };
+        let mut rows = Vec::new();
+        let (mut nan_all, mut inf_all, mut sites) = (0u64, 0u64, 0u32);
+        for slot in 0..LIVE_SITES {
+            let now = [word(slot, 3), word(slot, 4), word(slot, 5)];
+            let was = std::mem::replace(&mut seen[slot as usize], now);
+            let d = [0, 1, 2].map(|k| now[k].wrapping_sub(was[k]));
+            if d[0] == 0 {
+                continue;
+            }
+            sites += 1;
+            nan_all += u64::from(d[1]);
+            inf_all += u64::from(d[2]);
+            rows.push((slot, d));
+        }
+        if rows.is_empty() {
+            return;
+        }
+        rows.sort_by_key(|&(_, d)| std::cmp::Reverse(u64::from(d[1]) + u64::from(d[2])));
+        tracing::info!(
+            "hardware RT live sites (VICTORY_HWRT_LIVE_SITES) in {secs:.1} s: {sites} image-store sites stored non-finite channels, \
+             {nan_all} NaN and {inf_all} infinite channels; the top {}:",
+            rows.len().min(20)
+        );
+        let programs = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
+        let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        for (rank, &(slot, d)) in rows.iter().take(20).enumerate() {
+            let key = word(slot, 0);
+            let site = word(slot, 1);
+            let index = word(slot, 2);
+            let sample = [word(slot, 6), word(slot, 7), word(slot, 8), word(slot, 9)];
+            let program = programs.as_ref().and_then(|p| p.get(&key));
+            let view = views.as_ref().and_then(|v| v.get(&index));
+            let view_text = match view {
+                Some(v) => format!(
+                    "view format {} ({}) dim {}, resource format {} ({}) dim {} {}x{}x{} levels {} flags {:#x} object {:#x}",
+                    v.format,
+                    class(v.format),
+                    v.dimension,
+                    v.resource_format,
+                    class(v.resource_format),
+                    v.resource_dimension,
+                    v.width,
+                    v.height,
+                    v.depth,
+                    v.levels,
+                    v.flags,
+                    v.resource
+                ),
+                None if index == u32::MAX => "view not from the heap".to_owned(),
+                None => "view not known (not an unordered access view now)".to_owned(),
+            };
+            tracing::info!(
+                "  #{}: shader {} ({}) site {}:{}{}; {} stores, {} NaN / {} Inf channels; heap slot {index}: {view_text}; sample [{}]; {}",
+                rank + 1,
+                program.map_or_else(|| format!("key {key:#010x}"), |p| p.0.clone()),
+                program.map_or("?", |p| p.1),
+                (site >> 16) & 0x7FFF,
+                site & 0xFFFF,
+                if site & (1 << 31) != 0 { ", ray queries" } else { "" },
+                d[0],
+                d[1],
+                d[2],
+                sample.map(bits).join(", "),
+                verdict(view, sample),
+            );
+        }
     }
 }
 
@@ -250,6 +482,25 @@ mod tests {
         );
         // A value that is not hex: as if unset.
         assert_eq!(initial(env(&[("VICTORY_HWRT_LIVE_FLAGS", "x"), ("VICTORY_NAN_SCRUB", "1")])), LIVE_SCRUB_IMAGES);
+    }
+
+    /// `VICTORY_HWRT_LIVE_SITES=1`: an entry is packed data when its view is
+    /// of an integer format, computed when its NaNs are the card's own, and
+    /// likely packed when they are any other bits.
+    #[test]
+    #[cfg(feature = "diagnostics")]
+    fn a_site_is_called_packed_or_computed_by_its_view_and_bits() {
+        use super::sites::{ViewInfo, bits, class, verdict};
+        assert_eq!(class(42), "uint");
+        assert_eq!(class(10), "float");
+        let uint = ViewInfo { format: 42, ..ViewInfo::default() };
+        let float = ViewInfo { format: 10, ..ViewInfo::default() };
+        assert!(verdict(Some(&uint), [0x7F9A_3C12, 0, 0, 0]).starts_with("packed integers"));
+        assert!(verdict(Some(&float), [0x7FFF_FFFF, 0x3F80_0000, 0x7F80_0000, 0]).starts_with("computed"));
+        assert!(verdict(Some(&float), [0x7F9A_3C12, 0, 0, 0]).starts_with("NaN bits not canonical"));
+        assert_eq!(verdict(None, [0; 4]), "no sample yet");
+        assert_eq!(bits(0xFF80_0000), "0xff800000 inf");
+        assert_eq!(bits(0x7FC0_0000), "0x7fc00000 NaN canonical");
     }
 
     #[test]

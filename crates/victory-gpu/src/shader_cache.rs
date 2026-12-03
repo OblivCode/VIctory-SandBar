@@ -189,6 +189,7 @@ fn build() -> [u8; 32] {
         bytes.extend_from_slice(&experiments_key(Experiments {
             live,
             counts: victory_shader::emit::hw_rt_live_counts(),
+            sites: victory_shader::emit::hw_rt_live_sites(),
             nan_scrub: on("VICTORY_NAN_SCRUB"),
             inf_clamp: on("VICTORY_NAN_SCRUB_INF_CLAMP"),
             min_t: victory_shader::emit::hw_rt_min_t(),
@@ -257,6 +258,8 @@ struct Experiments {
     /// translator's diagnostics feature).
     live: bool,
     counts: bool,
+    /// `VICTORY_HWRT_LIVE_SITES=1` with it (diagnostics builds).
+    sites: bool,
     nan_scrub: bool,
     inf_clamp: bool,
     min_t: bool,
@@ -276,6 +279,10 @@ fn experiments_key(e: Experiments) -> Vec<u8> {
     };
     if e.live {
         add(if e.counts { b"VICTORY_HWRT_LIVE=1 counted" } else { b"VICTORY_HWRT_LIVE=1" });
+        // Image stores' sites noted too (`VICTORY_HWRT_LIVE_SITES=1`).
+        if e.sites {
+            add(b"VICTORY_HWRT_LIVE_SITES=1");
+        }
         return bytes;
     }
     // The NaN scrub (`VICTORY_NAN_SCRUB=1`), and infinities held to ±65504
@@ -1143,6 +1150,8 @@ mod tests {
             assert_eq!(live(f), keys[3], "with VICTORY_HWRT_LIVE=1 the others pick nothing");
         }
         assert_ne!(live(|e| e.counts = true), keys[3], "counted translations apart");
+        assert_ne!(live(|e| { e.counts = true; e.sites = true }), live(|e| e.counts = true), "sites noted apart");
+        assert!(one(|e| e.sites = true).is_empty(), "the sites without VICTORY_HWRT_LIVE change nothing");
     }
 
     /// Every switch the translator reads (`victory_shader::emit::SWITCHES`,
@@ -1175,6 +1184,8 @@ mod tests {
             "VICTORY_HWRT_SYNTH_UP",
             // Keyed only when on (`experiments_key`).
             "VICTORY_HWRT_LIVE",
+            // Keyed only when on with VICTORY_HWRT_LIVE=1 (`experiments_key`).
+            "VICTORY_HWRT_LIVE_SITES",
             // Keyed only when on with VICTORY_NAN_SCRUB=1 (it changes nothing without).
             "VICTORY_NAN_SCRUB_INF_CLAMP",
         ];

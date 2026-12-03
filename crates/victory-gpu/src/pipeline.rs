@@ -119,6 +119,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            // `VICTORY_HWRT_LIVE_SITES=1`: its key, for the site table's lines.
+            #[cfg(all(windows, feature = "diagnostics"))]
+            crate::rtlive::note_program(bytes, &full.to_hex()[..16], stage);
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),

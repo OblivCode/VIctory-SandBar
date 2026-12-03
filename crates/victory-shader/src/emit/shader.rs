@@ -120,6 +120,32 @@ pub const LIVE_RAW: u32 = 3;
 pub const LIVE_GLOBAL: u32 = 4;
 /// Dwords of the [`SLOT_LIVE`] buffer.
 pub const LIVE_DWORDS: u32 = 1 + 2 * 5;
+/// `VICTORY_HWRT_LIVE_SITES=1` (diagnostics builds, with `VICTORY_HWRT_LIVE=1`):
+/// the dword of [`SLOT_LIVE`] where a table of image-store sites starts, one
+/// entry of [`LIVE_SITE_DWORDS`] for each site a program's non-finite stores
+/// reached, picked by a hash of the program and the site
+/// ([`live_site_slot`]): the program's key ([`program_key`]), the site
+/// (IR block << 16 | instruction, bit 31: the program lifts ray queries),
+/// the heap slot of the view a store last named, then (by atomics) the
+/// stores, NaN and infinite channels, and the four channels' bits of a store
+/// that had one.
+pub const LIVE_SITES_FIRST: u32 = 16;
+/// Entries of the site table.
+pub const LIVE_SITES: u32 = 8192;
+/// Dwords of a site entry: key, site, heap slot, stores, NaN channels,
+/// infinite channels, then the four channels' bits of a sample.
+pub const LIVE_SITE_DWORDS: u32 = 16;
+/// Dwords of [`SLOT_LIVE`] with the site table.
+pub const LIVE_DWORDS_SITES: u32 = LIVE_SITES_FIRST + LIVE_SITES * LIVE_SITE_DWORDS;
+/// The entry of the site table for `site` (IR block, instruction) of the
+/// program with key `key`.
+pub fn live_site_slot(key: u32, site: (usize, usize)) -> u32 {
+    let mut h = key ^ (site.0 as u32).wrapping_mul(0x9E37_79B1) ^ (site.1 as u32).wrapping_mul(0x85EB_CA6B);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    h & (LIVE_SITES - 1)
+}
 
 /// First root SRV `t<n>` in [`ROOT_CBV_SPACE`] of the hardware ray-tracing
 /// acceleration structures (`VICTORY_HW_RT=1`, `rayquery.rs`): a console

@@ -5493,6 +5493,10 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
+        #[cfg(feature = "diagnostics")]
+        if !self.sampler {
+            crate::rtlive::note_view(index, view);
+        }
         let kept = make_twinned(view, self.at(index), self.twin(index));
         let stand_in = if kept.is_none() {
             neutral_for(view, self.at(index))
@@ -6102,6 +6106,11 @@ impl HostHeap {
         };
         let mut already_tabled = false;
         if shown != key {
+            // `VICTORY_HWRT_LIVE_SITES=1`: what the slot holds, for the site table's lines.
+            #[cfg(feature = "diagnostics")]
+            if !self.sampler {
+                crate::rtlive::note_view(index, &view);
+            }
             let frame = crate::frame::current();
             if tabled_read {
                 self.stamp_tabled_atomic(index, is_texture_view(&view), frame);
