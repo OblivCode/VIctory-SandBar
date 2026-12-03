@@ -3900,7 +3900,108 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// The runs of bytes where `now` differs from `was` (of one length), as
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
+///
+/// On a processor with AVX2, 32 bytes at a time as one mask of the bytes
+/// that differ, whose edges are the runs' starts and ends
+/// ([`changed_runs_avx2`]; from the nvictory fork, where it took 3.8 ms a
+/// frame off its submitting thread at equal draws). The walk below goes a
+/// byte at a time through every run and every short gap between runs, which
+/// is most of a page that changed in many places. The same runs either way
+/// (`changed_runs_by_masks_are_the_walks`). `VICTORY_CHANGED_RUNS_SIMD=0`:
+/// the walk, as before.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    if changed_runs_simd() {
+        // SAFETY: the processor has AVX2 (`changed_runs_simd`).
+        return unsafe { changed_runs_avx2(now, was) };
+    }
+    changed_runs_walk(now, was)
+}
+
+/// Whether [`changed_runs`] takes 32 bytes at a time: the processor has AVX2
+/// and `VICTORY_CHANGED_RUNS_SIMD` is not `0`.
+#[cfg(target_arch = "x86_64")]
+fn changed_runs_simd() -> bool {
+    static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2")) && crate::toggled!("VICTORY_CHANGED_RUNS_SIMD")
+}
+
+/// [`changed_runs`] by masks of 32 bytes.
+///
+/// # Safety
+/// The processor has AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::{_mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256, _mm256_testz_si256, _mm256_xor_si256};
+    let n = now.len().min(was.len());
+    let (pa, pb) = (now.as_ptr(), was.as_ptr());
+    // Bit k set where byte k of the 32 at `at` differs.
+    let differ = |at: usize| -> u32 {
+        // SAFETY: the callers' 32 bytes at `at` lie inside the first `n` of
+        // both.
+        unsafe {
+            let x = _mm256_loadu_si256(pa.add(at).cast());
+            let y = _mm256_loadu_si256(pb.add(at).cast());
+            !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(x, y)) as u32)
+        }
+    };
+    // Whether the 128 bytes at `at` are equal.
+    let same128 = |at: usize| -> bool {
+        // SAFETY: as `differ`, for 128 bytes.
+        unsafe {
+            let x = |k: usize| _mm256_xor_si256(_mm256_loadu_si256(pa.add(at + k).cast()), _mm256_loadu_si256(pb.add(at + k).cast()));
+            let any = _mm256_or_si256(_mm256_or_si256(x(0), x(32)), _mm256_or_si256(x(64), x(96)));
+            _mm256_testz_si256(any, any) != 0
+        }
+    };
+    let mut runs = Vec::new();
+    // The start of the run being walked, if in one.
+    let mut open: Option<usize> = None;
+    let mut i = 0;
+    while i + 32 <= n {
+        if open.is_none() {
+            // Equal bytes, 128 at a time while they last.
+            while i + 128 <= n && same128(i) {
+                i += 128;
+            }
+            if i + 32 > n {
+                break;
+            }
+        }
+        let m = differ(i);
+        // Bit k is set where byte k starts a run (differs, and the byte
+        // before does not) or ends one (equal, and the byte before differs).
+        let mut edges = m ^ ((m << 1) | u32::from(open.is_some()));
+        while edges != 0 {
+            let k = i + edges.trailing_zeros() as usize;
+            edges &= edges - 1;
+            match open.take() {
+                None => open = Some(k),
+                Some(s) => runs.push((s, k - s)),
+            }
+        }
+        i += 32;
+    }
+    for k in i..n {
+        match (now[k] != was[k], open) {
+            (true, None) => open = Some(k),
+            (false, Some(s)) => {
+                runs.push((s, k - s));
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = open {
+        runs.push((s, n - s));
+    }
+    runs
+}
+
+/// [`changed_runs`] a byte at a time through the runs (equal stretches
+/// many at a time), as it was before the masks.
+fn changed_runs_walk(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let n = now.len().min(was.len());
     let mut runs = Vec::new();
     let mut i = 0;
@@ -4989,7 +5090,9 @@ pub(crate) fn land_as_before(start: usize, now: usize, held: usize, n: usize, ti
 
 #[cfg(test)]
 mod merge_tests {
-    use super::{PIECE, back_piece, changed_runs, dword_runs, put_changed, word_runs};
+    use super::{PIECE, back_piece, changed_runs, changed_runs_walk, dword_runs, put_changed, word_runs};
+    #[cfg(target_arch = "x86_64")]
+    use super::changed_runs_avx2;
 
     /// A piece put back takes the GPU's bytes where the copy changed and
     /// the title's everywhere else, reads and writes title memory only from
@@ -5252,6 +5355,85 @@ mod merge_tests {
             assert!(runs.windows(2).all(|w| w[0].0 + w[0].1 < w[1].0), "{changes:?}");
         }
         assert!(changed_runs(&[], &[]).is_empty());
+    }
+
+    /// The runs by masks of 32 bytes are the walk's, at every start and
+    /// length about the 32- and 128-byte steps, with changes sparse, dense
+    /// and in long runs, and with runs across the steps' edges.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn changed_runs_by_masks_are_the_walks() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut seed = 0x2545_f491u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        let was: Vec<u8> = (0..1200u32).map(|i| (i * 31 + 7) as u8).collect();
+        for round in 0..3000 {
+            let start = (random() % 40) as usize;
+            let len = (random() as usize) % (was.len() - start);
+            let mut now = was.clone();
+            match round % 4 {
+                // Sparse single bytes.
+                0 => {
+                    for _ in 0..random() % 8 {
+                        let at = (random() as usize) % was.len();
+                        now[at] ^= 0x10;
+                    }
+                }
+                // Dense: about every other byte.
+                1 => now.iter_mut().for_each(|b| *b ^= u8::from(random() % 2 == 0)),
+                // Long runs, across the steps' edges.
+                2 => {
+                    for _ in 0..random() % 4 {
+                        let from = (random() as usize) % now.len();
+                        let to = (from + (random() as usize) % 300).min(now.len());
+                        now[from..to].iter_mut().for_each(|b| *b ^= 0xff);
+                    }
+                }
+                // None at all.
+                _ => {}
+            }
+            let (now, was) = (&now[start..start + len], &was[start..start + len]);
+            // SAFETY: the processor has AVX2 (above).
+            let masks = unsafe { changed_runs_avx2(now, was) };
+            assert_eq!(masks, changed_runs_walk(now, was), "round {round} start {start} len {len}");
+        }
+    }
+
+    /// What finding the runs costs, by masks and by the walk, on a page of
+    /// 64 KiB with sparse and with dense changes. Run with `--release
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    #[cfg(target_arch = "x86_64")]
+    fn changed_runs_costs() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let was = vec![7u8; 64 << 10];
+        let best = |f: &dyn Fn()| {
+            (0..300)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    f();
+                    t.elapsed().as_secs_f64() * 1e6
+                })
+                .fold(f64::MAX, f64::min)
+        };
+        for (what, every) in [("none", 0usize), ("a byte in 4 KiB", 4096), ("a byte in 256", 256), ("a dword in 16", 16), ("every other byte", 2)] {
+            let mut now = was.clone();
+            if every > 0 {
+                (0..now.len()).step_by(every).for_each(|i| now[i] ^= 1);
+            }
+            let walk = || drop(std::hint::black_box(changed_runs_walk(std::hint::black_box(&now), std::hint::black_box(&was))));
+            // SAFETY: the processor has AVX2 (above).
+            let masks = || drop(std::hint::black_box(unsafe { changed_runs_avx2(std::hint::black_box(&now), std::hint::black_box(&was)) }));
+            println!("64 KiB, {what}: walk {:.1} us, masks {:.1} us", best(&walk), best(&masks));
+        }
     }
 }
 
