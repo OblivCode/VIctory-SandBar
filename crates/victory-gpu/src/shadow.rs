@@ -68,6 +68,10 @@ pub(crate) struct Shadow {
     /// whether it is let go (no longer asked about or refreshed) behind a
     /// trip-wire ([`crate::shaderonly`]).
     unwatch: crate::shaderonly::Track,
+    /// Its state for targeted copy-back (`crate::readback`), made at its
+    /// first declared write when that is on.
+    #[cfg(windows)]
+    readback: std::sync::OnceLock<Arc<std::sync::atomic::AtomicU8>>,
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
     /// each, that what shaders wrote was put into since a refresh last looked
     /// at them ([`Shadow::take_landed`]); empty until then.
@@ -6277,6 +6281,8 @@ impl Shadow {
             class_armed: AtomicU64::new(0),
             class_misses: Default::default(),
             unwatch: Default::default(),
+            #[cfg(windows)]
+            readback: std::sync::OnceLock::new(),
         }
     }
 
@@ -6400,8 +6406,15 @@ impl Shadow {
         if self.class_keeps_back(list, address, len) {
             return;
         }
-        self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        // Never seen read by the title: left on the card (`crate::readback`).
+        #[cfg(windows)]
+        if self.back_left(len) {
+            list.note_batch_write(address, len);
+            self.written.store(true, Ordering::Relaxed);
+            return;
+        }
+        self.written.store(true, Ordering::Relaxed);
         if unified_stats() {
             unified_pieces(address, len, false, false, None);
         }
@@ -6503,6 +6516,13 @@ impl Shadow {
             return;
         }
         if self.class_keeps_back(list, address, len) {
+            return;
+        }
+        // Never seen read by the title: left on the card (`crate::readback`).
+        #[cfg(windows)]
+        if self.back_left(len) {
+            list.note_batch_write(address, len);
+            self.written.store(true, Ordering::Relaxed);
             return;
         }
         if unified_stats() {
@@ -6773,6 +6793,45 @@ impl Shadow {
         crate::shaderonly::armed(self.start, self.len, false);
     }
 
+    /// The copy as a copy-back destination (`crate::readback`): its range.
+    #[cfg(windows)]
+    pub(crate) fn readback_key(&self) -> crate::readback::Key {
+        (self.start, self.len)
+    }
+
+    /// What `crate::readback` keeps of the copy, found when it first sees it.
+    #[cfg(windows)]
+    pub(crate) fn readback_facts(&self) -> crate::readback::Facts {
+        use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(self.start as *const _, &mut info, size_of_val(&info)) };
+        crate::readback::Facts {
+            wc: self.write_combined(),
+            view: n != 0 && info.Type == MEM_MAPPED,
+            card: self.card.is_some(),
+            // A copy of its own on the card, not mapped, not in place or
+            // parted, not over a card pool's front.
+            may_leave: self.card.is_some()
+                && !self.mapped
+                && self.place.is_none()
+                && self.parts.is_empty()
+                && !crate::cardpool::in_front(self.start, self.len),
+        }
+    }
+
+    /// `VICTORY_BACK_TARGETED` (`crate::readback`): whether what shaders
+    /// write here (`len` bytes declared) stays on the card.
+    #[cfg(windows)]
+    fn back_left(&self, len: u64) -> bool {
+        if !crate::readback::targeted_on() {
+            return false;
+        }
+        let cell = self.readback.get_or_init(|| crate::readback::state_cell(self.readback_key(), || self.readback_facts()));
+        crate::readback::leaves(self.readback_key(), cell, len)
+    }
+
     /// Whether all of the copy's title memory was asked for write-combined
     /// ([`title_memory_write_combined`]); found once.
     fn write_combined(&self) -> bool {
@@ -6817,6 +6876,10 @@ impl Shadow {
         // Dispatches declare the same ranges thousands of times.
         if pending.contains(&range) {
             return;
+        }
+        #[cfg(windows)]
+        if crate::readback::census_on() {
+            crate::readback::declared(self.readback_key(), || self.readback_facts(), len as u64);
         }
         // In the card's memory: no snapshot. What shaders wrote is found on
         // the card (`Host::card_before` reads the declared ranges from the

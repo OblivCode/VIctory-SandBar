@@ -1549,6 +1549,21 @@ pub(crate) fn ask_once_end() {
     }
 }
 
+/// The title's CPU wrote `[at, at + len)` where nothing else would find it
+/// (a range left on the card, `crate::readback`'s trip-wire): noted, so the
+/// next refreshes take it.
+pub(crate) fn title_wrote(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let mut j = journal_mut();
+    let now = next_asking();
+    noting(source::GUARDS);
+    for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
+        j.note(page, WHOLE, now);
+    }
+}
+
 /// We wrote title memory `[at, at + len)` while a submission's one asking
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
@@ -4711,6 +4726,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     }
     // (Landing on demand: bytes waiting there go in before the guard.)
     crate::land::lazy::settle(block * BLOCK, BLOCK);
+    crate::readback::settle(block * BLOCK, BLOCK, crate::readback::Who::Guards);
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     g.alias(block);
     // (After its `ALIASED` bit: a fault that did not see that one is seen
@@ -4782,6 +4798,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
 fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)]) {
     // (Landing on demand: bytes waiting there go in before the guards.)
     crate::land::lazy::settle(from * BLOCK, (to - from) * BLOCK);
+    crate::readback::settle(from * BLOCK, (to - from) * BLOCK, crate::readback::Who::Guards);
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
@@ -5095,6 +5112,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     // The kernel's write does not fault into the handler.
     materialize(at, len);
     crate::land::lazy::settle(at, len);
+    crate::readback::settle(at, len, crate::readback::Who::Kernel);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
@@ -5765,6 +5783,7 @@ fn allocation_end(at: usize, inside: usize) -> usize {
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static, Guards> {
     crate::land::lazy::drop_range(at, len);
+    crate::readback::settle(at, len, crate::readback::Who::Gone);
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
