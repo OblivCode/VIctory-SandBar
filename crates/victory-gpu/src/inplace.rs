@@ -24,7 +24,12 @@
 //!   makes the title's page pool today). The heap is the section, not a
 //!   view of it: views may be unmapped, mapped elsewhere or made
 //!   read-only, and the section's handle closed, with the heap alive.
-//!   Opening it locks nothing (256 MiB: 0.2 ms, no working set).
+//!   Opening it locks nothing (256 MiB: 0.2 ms, no working set) on the
+//!   software adapter; on the RTX 3080 it pins every page of the section
+//!   (3977 MB: 246 ms, working set and the PC's memory shared with the
+//!   card both +3977 MB; the adapter test
+//!   `a_committed_section_is_the_cards_memory_for_views_at_several_addresses`,
+//!   2026-12-04).
 //! - The heap is a custom heap in the PC's memory (write-back pages, pool
 //!   L0), shared and cross-adapter shared, 64 KiB aligned. A buffer in it
 //!   must have `ALLOW_CROSS_ADAPTER`; unordered access beside it is taken.
@@ -2196,6 +2201,292 @@ pub(crate) fn tick() {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The default adapter, a device of its own and what it is, with the PC's
+    /// memory the card's driver counts as shared with it now (MB).
+    fn own_device() -> Option<(ID3D12Device, String, Box<dyn Fn() -> u64>)> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, IDXGIAdapter3, IDXGIFactory4};
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: the default adapter; the out pointer is ours.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            return None;
+        }
+        let device = device?;
+        // SAFETY: plain queries of the device's own adapter.
+        let adapter: Option<IDXGIAdapter3> = unsafe {
+            CreateDXGIFactory1::<IDXGIFactory4>().ok().and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()).ok())
+        };
+        let name = adapter
+            .as_ref()
+            // SAFETY: a plain query.
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map(|d| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_owned())
+            .unwrap_or_default();
+        let shared = move || {
+            adapter.as_ref().map_or(0, |a| {
+                let mut info = Default::default();
+                // SAFETY: a plain query into our structure.
+                let _ = unsafe { a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut info) };
+                info.CurrentUsage >> 20
+            })
+        };
+        Some((device, name, Box::new(shared)))
+    }
+
+    /// The system's commit charge now, MB.
+    fn commit_mb() -> u64 {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        // SAFETY: a sized structure of ours.
+        unsafe { GlobalMemoryStatusEx(&mut m) };
+        (m.ullTotalPageFile - m.ullAvailPageFile) >> 20
+    }
+
+    /// Whether `xmem`'s physical-page sections, made with `SEC_COMMIT`, can be
+    /// the card's memory for the title's write-combined views: one heap per
+    /// section (`OpenExistingHeapFromFileMapping`), buffers placed in it only
+    /// (tile mappings onto such a heap remove the device), the section's pages
+    /// shown at several addresses as the title shows them, and remapped as
+    /// `XMemMapPhysicalPages` remaps them. A device of its own on the default
+    /// adapter; prints what it finds, asserts nothing the driver decides.
+    /// `VICTORY_TEST_SECTION_MB` (1024): the size of the big section the cost
+    /// is measured on (the title's biggest is 3977 MB).
+    ///
+    /// RTX 3080, 2026-12-04 (no game running): a `SEC_RESERVE` section is
+    /// refused (`E_INVALIDARG`, 0x80070057), as is `SEC_COMMIT | SEC_NOCACHE`;
+    /// `SEC_COMMIT` opens as a custom write-back heap in the PC's memory
+    /// (flags 0x421), `SEC_COMMIT | SEC_WRITECOMBINE` as the same with
+    /// write-combined CPU pages. With the section's pages 4..8 shown at two
+    /// placeholders, a buffer placed over the whole section: the card reads
+    /// what the CPU wrote through either view, the CPU sees at both what a
+    /// copy and a shader (unordered access) wrote. `OpenExistingHeapFromAddress1`
+    /// takes a view (MEM_MAPPED); while it stands the other view unmaps, the
+    /// opened one does not (error 87). With the section's heap the views are
+    /// unmapped and mapped elsewhere and other pages put at the old address,
+    /// as `XMemMapPhysicalPages` does, then all unmapped and the handle closed:
+    /// the placed buffer keeps reading and writing the section's pages, the
+    /// device stands. The cost, at 3977 MB (the title's biggest section): the
+    /// commit charge grows by the whole section when it is made (34924 -> 38909
+    /// MB); opening takes 246 ms and, unlike the software adapter, pins every
+    /// page: working set 85 -> 4062 MB, the PC's memory shared with the card
+    /// 10 -> 3987 MB. A gather of 256 pages of 64 KiB from all over it into
+    /// the card's memory: 0.78-0.86 ms.
+    #[test]
+    #[ignore = "a measurement on the adapter: run alone, never beside the game"]
+    fn a_committed_section_is_the_cards_memory_for_views_at_several_addresses() {
+        const PAGES: usize = 16;
+        const SIZE: usize = PAGES * K64;
+        let Some((device, name, shared)) = own_device() else {
+            println!("no adapter");
+            return;
+        };
+        println!("adapter: {name}");
+        let removed = || {
+            // SAFETY: a plain query.
+            hr(&unsafe { device.GetDeviceRemovedReason() })
+        };
+        let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        // SAFETY: a pseudo handle needs no closing.
+        let process = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
+        // (a) The kinds of section, opened whole.
+        for (what, flags) in [
+            ("SEC_RESERVE (xmem today)", mem::SEC_RESERVE),
+            ("SEC_COMMIT", mem::SEC_COMMIT),
+            ("SEC_COMMIT | SEC_WRITECOMBINE", mem::SEC_COMMIT | mem::SEC_WRITECOMBINE),
+            ("SEC_COMMIT | SEC_NOCACHE", mem::SEC_COMMIT | mem::SEC_NOCACHE),
+        ] {
+            // SAFETY: a pagefile section of our own, closed below.
+            let handle = unsafe { mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | flags, 0, SIZE as u32, std::ptr::null()) };
+            if handle.is_null() {
+                println!("(a) {what}: the section itself refused: {}", std::io::Error::last_os_error());
+                continue;
+            }
+            let opened = open(&device, From::Section(handle as usize));
+            println!("(a) {what}: OpenExistingHeapFromFileMapping {}", hr(&opened));
+            if let Ok(heap) = &opened {
+                println!("      {}", describe(heap));
+                println!("      a buffer placed over it whole: {}", hr(&place(&device, heap, 0, SIZE as u64)));
+            }
+            drop(opened);
+            // SAFETY: our handle.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+        }
+        // SAFETY (the rest of the function): the section, placeholders and
+        // views made here, unmapped and released at the end.
+        unsafe {
+            let handle = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, 0, SIZE as u32, std::ptr::null());
+            assert!(!handle.is_null());
+            // Three placeholders of four pages, as the title's reservations.
+            let hole = || {
+                let at = mem::VirtualAlloc2(process, std::ptr::null(), 4 * K64, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0);
+                assert!(!at.is_null());
+                at.cast::<u8>()
+            };
+            let (a, b, c) = (hole(), hole(), hole());
+            let show = |at: *mut u8, page: usize| {
+                let view = mem::MapViewOfFile3(handle, process, at.cast(), (page * K64) as u64, 4 * K64, mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
+                std::ptr::eq(view.Value.cast::<u8>(), at)
+            };
+            let hide = |at: *mut u8| mem::UnmapViewOfFile2(process, mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: at.cast() }, mem::MEM_PRESERVE_PLACEHOLDER) != 0;
+            // The section's pages 4..8 at `a` and at `b`.
+            assert!(show(a, 4) && show(b, 4), "views mapped into placeholders");
+            let opened = open(&device, From::Section(handle as usize));
+            println!("(b) the section, with views of pages 4..8 at {a:p} and {b:p}: OpenExistingHeapFromFileMapping {}", hr(&opened));
+            let Ok(heap) = opened else {
+                windows_sys::Win32::Foundation::CloseHandle(handle);
+                return;
+            };
+            println!("      {}", describe(&heap));
+            let placed = place(&device, &heap, 0, SIZE as u64);
+            println!("      a buffer placed over the whole section (cross-adapter, unordered access): {}", hr(&placed));
+            let Ok(buffer) = placed else { return };
+            let mut rig = Rig::new(&device).expect("a rig");
+            let pattern = |seed: u8| -> Vec<u8> { (0..K64).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect() };
+            let gpu_reads = |rig: &mut Rig, page: usize, want: &[u8]| rig.fetch(&buffer, (page * K64) as u64, K64).map(|got| got == want);
+            // (c) CPU writes through each view; the GPU reads the section.
+            let one = pattern(1);
+            std::ptr::copy_nonoverlapping(one.as_ptr(), a, K64);
+            println!("(c) the CPU writes page 4 through the view at a; a copy on the card reads it from the placed buffer: {:?}", gpu_reads(&mut rig, 4, &one));
+            let two = pattern(2);
+            std::ptr::copy_nonoverlapping(two.as_ptr(), b.add(K64), K64);
+            println!("    the CPU writes page 5 through the view at b; the card reads it: {:?}", gpu_reads(&mut rig, 5, &two));
+            let three = pattern(3);
+            let stored = rig.store(&buffer, (6 * K64) as u64, &three);
+            println!(
+                "    the card writes page 6 (a copy); the CPU sees it at a: {}, at b: {} ({})",
+                same(a.add(2 * K64), &three),
+                same(b.add(2 * K64), &three),
+                hr(&stored)
+            );
+            // A shader through unordered access: word 2 = word 0 + word 1, page 7.
+            let words: [u32; 2] = [0x1111_0000, 0x0000_2222];
+            std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), a.add(3 * K64), 8);
+            let shaded = rig.shade(buffer.GetGPUVirtualAddress() + (7 * K64) as u64);
+            let sum = b.add(3 * K64 + 8).cast::<u32>().read_volatile();
+            println!("    a shader writes page 7 through unordered access; the CPU reads at b {sum:#x} (want 0x11112222) ({})", hr(&shaded));
+            println!("    the device: {}", removed());
+            // (d) A view's address, opened as a part.
+            let part = open(&device, From::Part(a as usize, 4 * K64));
+            println!("(d) OpenExistingHeapFromAddress1 on the view at a (MEM_MAPPED): {}", hr(&part));
+            if let Ok(part) = &part {
+                println!("      {}", describe(part));
+                if let Ok(over) = place(&device, part, 0, 4 * K64 as u64) {
+                    println!("      a buffer placed in it reads page 5 as the section's: {:?}", rig.fetch(&over, K64 as u64, K64).map(|got| got == two));
+                }
+                let b_gone = hide(b);
+                let why = std::io::Error::last_os_error();
+                println!("      with it standing, the view at b unmapped: {b_gone}{}", if b_gone { String::new() } else { format!(" ({why})") });
+                if b_gone {
+                    assert!(show(b, 4));
+                }
+                let a_gone = hide(a);
+                let why = std::io::Error::last_os_error();
+                println!("      with it standing, the view at a itself unmapped: {a_gone}{}", if a_gone { String::new() } else { format!(" ({why})") });
+                if a_gone {
+                    assert!(show(a, 4));
+                }
+            }
+            drop(part);
+            // (e) Views go and come elsewhere, as XMemMapPhysicalPages remaps.
+            let a_gone = hide(a);
+            let c_shown = show(c, 4);
+            let a_other = a_gone && show(a, 8);
+            println!("(e) the view at a unmapped {a_gone}; pages 4..8 mapped at a new address c {c_shown}; pages 8..12 mapped at a {a_other}");
+            let four = pattern(4);
+            std::ptr::copy_nonoverlapping(four.as_ptr(), c, K64);
+            println!("    the CPU writes page 4 through c; the card reads it from the same placed buffer: {:?}", gpu_reads(&mut rig, 4, &four));
+            let five = pattern(5);
+            std::ptr::copy_nonoverlapping(five.as_ptr(), a, K64);
+            println!("    the CPU writes page 8 through a (now page 8); the card reads it: {:?}", gpu_reads(&mut rig, 8, &five));
+            let six = pattern(6);
+            let stored = rig.store(&buffer, (9 * K64) as u64, &six);
+            println!("    the card writes page 9; the CPU sees it at a + 64 KiB: {} ({})", same(a.add(K64), &six), hr(&stored));
+            // Every view gone, the section's handle closed: the heap stands.
+            let all_gone = hide(a) && hide(b) && hide(c);
+            windows_sys::Win32::Foundation::CloseHandle(handle);
+            let seven = pattern(7);
+            let stored = rig.store(&buffer, (10 * K64) as u64, &seven);
+            println!(
+                "    every view unmapped {all_gone} and the handle closed: the card writes page 10 {}, reads it back {:?}",
+                hr(&stored),
+                gpu_reads(&mut rig, 10, &seven)
+            );
+            println!("    the device: {}", removed());
+            drop(buffer);
+            drop(heap);
+            for at in [a, b, c] {
+                mem::VirtualFree(at.cast(), 0, mem::MEM_RELEASE);
+            }
+        }
+        // The cost, on a section of the title's size.
+        let mb: usize = std::env::var("VICTORY_TEST_SECTION_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024);
+        let bytes = mb << 20;
+        let (commit0, set0, shared0) = (commit_mb(), working_set_mb(), shared());
+        let started = std::time::Instant::now();
+        // SAFETY: a pagefile section of our own, closed below.
+        let handle = unsafe {
+            mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, (bytes as u64 >> 32) as u32, bytes as u32, std::ptr::null())
+        };
+        let made_ms = started.elapsed().as_secs_f64() * 1000.0;
+        if handle.is_null() {
+            println!("(cost) a committed section of {mb} MB refused: {}", std::io::Error::last_os_error());
+            return;
+        }
+        let commit1 = commit_mb();
+        let started = std::time::Instant::now();
+        let opened = open(&device, From::Section(handle as usize));
+        let open_ms = started.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "(cost) a committed section of {mb} MB: made in {made_ms:.1} ms, commit charge {commit0} -> {commit1} MB; opened {} in {open_ms:.1} ms; working set {set0} -> {} MB; shared with the card {shared0} -> {} MB",
+            hr(&opened),
+            working_set_mb(),
+            shared()
+        );
+        if let Ok(heap) = &opened {
+            let placed = place(&device, heap, 0, bytes as u64);
+            println!("(cost) a buffer placed over all of it: {}", hr(&placed));
+            if let (Ok(buffer), Ok(mut rig)) = (placed, Rig::new(&device)) {
+                // A gather as a merge would make it: 64 KiB pages from all over
+                // the section into a buffer on the card, 16 MB a frame.
+                let n = 256usize;
+                let pages = bytes / K64;
+                let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let mut to: Option<ID3D12Resource> = None;
+                // SAFETY: plain creation.
+                let made = unsafe {
+                    device.CreateCommittedResource(&heap_props, D3D12_HEAP_FLAG_NONE, &buffer_desc((n * K64) as u64, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut to)
+                };
+                if let (Ok(()), Some(to)) = (made, to) {
+                    let mut best = f64::MAX;
+                    for round in 0..4 {
+                        let started = std::time::Instant::now();
+                        let ran = rig.run(|list| {
+                            for i in 0..n {
+                                let page = (i * 7919 + round * 13) % pages;
+                                // SAFETY: two live buffers, each range inside them.
+                                unsafe { list.CopyBufferRegion(&to, (i * K64) as u64, &buffer, (page * K64) as u64, K64 as u64) };
+                            }
+                        });
+                        if ran.is_err() {
+                            println!("(cost) the gather failed: {}", hr(&ran));
+                            break;
+                        }
+                        // The first round touches the pages for the first time.
+                        let ms = started.elapsed().as_secs_f64() * 1000.0;
+                        println!("(cost) round {round}: {n} pages of 64 KiB (16 MB) gathered from the section into the card's memory in {ms:.2} ms");
+                        best = best.min(ms);
+                    }
+                    println!("(cost) the gather's best: {best:.2} ms; working set now {} MB, shared with the card {} MB", working_set_mb(), shared());
+                }
+            }
+        }
+        drop(opened);
+        // SAFETY: our handle.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+        // SAFETY: a plain query.
+        println!("the device at the end: {}", hr(&unsafe { device.GetDeviceRemovedReason() }));
+    }
 
     /// Whether a reserved buffer's tiles can be mapped onto a heap opened on
     /// a section (`OpenExistingHeapFromFileMapping`), so that the arena's
