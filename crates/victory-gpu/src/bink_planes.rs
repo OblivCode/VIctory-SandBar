@@ -14,16 +14,20 @@
 //! frame set), and a load from the card's memory mapped for the CPU costs
 //! ~540 ns (`crate::cardpool`).
 //!
-//! How: at `BinkRegisterFrameBuffers` each plane (one run of a section, as
-//! the title maps them) is mapped once more at an address of ours and opened
-//! there as a heap of the PC's memory (`OpenExistingHeapFromAddress1`, as
+//! How: at `BinkRegisterFrameBuffers` each run of a section a plane is
+//! shown in (one, or many: the title maps some planes from 64 KiB pages of
+//! many places) is mapped once more at an address of ours and opened there
+//! as a heap of the PC's memory (`OpenExistingHeapFromAddress1`, as
 //! `crate::port` does; the title's own views stay free to change), with one
-//! buffer placed over it. The movie pass reads the planes as linear one-level
-//! textures (`crate::texture`'s movie planes, `R8_UNORM`): a texture over a
-//! plane's pages (the arena's view or the decoder's) is not made over the
-//! arena's mirror, and is uploaded by a copy on the card from that buffer
-//! ([`upload`]), not from an upload buffer the CPU filled from title memory,
-//! and only when a frame was decoded since the last one.
+//! buffer placed over it; a run that cannot be opened leaves the whole plane
+//! to the copy. The movie pass reads the planes as linear one-level textures
+//! (`crate::texture`'s movie planes, `R8_UNORM`): a texture over a plane's
+//! pages (the arena's view or the decoder's) is not made over the arena's
+//! mirror, and is uploaded by copies on the card from those buffers
+//! ([`upload`], [`plan`]: the rows wholly in a run straight from it, a row
+//! across two runs gathered first into a few scratch rows on the card), not
+//! from an upload buffer the CPU filled from title memory, and only when a
+//! frame was decoded since the last one.
 //!
 //! A decoded frame then copies nothing: its notice only raises the plane's
 //! count ([`decoded`]), which the next upload goes by. Nothing is ever
@@ -69,15 +73,27 @@ pub(crate) fn reads_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BINK_READS").is_some_and(|v| v == "1"))
 }
 
-/// A plane opened in the PC's memory: the buffer over it, its heap and our
-/// view of its pages (dropped in this order: the heap before the view; the
-/// last two only held).
+/// A plane opened in the PC's memory: one [`RunRam`] for each run of a
+/// section the title shows it in, in order, and the card's scratch rows for
+/// the rows that straddle two runs ([`plan`]).
 struct Ram {
+    runs: Vec<RunRam>,
+    /// Bytes of the plane (to whole 64 KiB pages).
+    bytes: u64,
+    /// A buffer on the card and its bytes, made at the first upload that
+    /// needs it (made anew if one needs more).
+    scratch: Mutex<Option<(ID3D12Resource, u64)>>,
+}
+
+/// One run of a plane opened in the PC's memory: where in the plane it
+/// begins, its bytes, the buffer over it, its heap and our view of its pages
+/// (dropped in this order: the heap before the view; the last two only held).
+struct RunRam {
+    within: usize,
+    bytes: usize,
     buffer: ID3D12Resource,
     _heap: ID3D12Heap,
     _view: Arc<crate::inplace::SectionView>,
-    /// Bytes of the buffer (the plane's, to whole 64 KiB pages).
-    bytes: u64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the view is Send and Sync.
@@ -121,7 +137,7 @@ fn stamp() -> u64 {
 /// memory, bytes told for the copy; uploads from the PC's memory recorded,
 /// their bytes, uploads left out (no frame since); planes opened, refused;
 /// movie textures filled from title memory after all.
-static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 const FROM_RAM: usize = 0;
 const COPIED: usize = 1;
 const UPLOADS: usize = 2;
@@ -130,6 +146,7 @@ const UNCHANGED: usize = 4;
 const OPENED: usize = 5;
 const REFUSED: usize = 6;
 const TEXTURES_OTHERWISE: usize = 7;
+const GATHERED: usize = 8;
 
 /// The title registered `movie`'s frame planes, `(address, bytes)` each,
 /// with `BinkRegisterFrameBuffers` (`victory-hle`'s `bink`).
@@ -140,6 +157,7 @@ pub fn registered(movie: usize, planes: &[(usize, usize)]) {
     }
     let mut made = Vec::with_capacity(planes.len());
     let mut refused: Vec<String> = Vec::new();
+    let mut runs: Vec<String> = Vec::new();
     for &(at, len) in planes {
         if at == 0 || len == 0 || !at.is_multiple_of(PAGE) {
             refused.push(format!("{at:#x}: not page-aligned"));
@@ -154,6 +172,7 @@ pub fn registered(movie: usize, planes: &[(usize, usize)]) {
             match open(at, len) {
                 Ok(ram) => {
                     COUNTS[OPENED].fetch_add(1, Relaxed);
+                    runs.push(ram.runs.len().to_string());
                     Some(ram)
                 }
                 Err(why) => {
@@ -194,6 +213,7 @@ pub fn registered(movie: usize, planes: &[(usize, usize)]) {
             movie = format_args!("{movie:#x}"),
             planes = planes.len(),
             opened,
+            runs = %runs.join(","),
             refused = %refused.join("; "),
             "Bink planes: read by the card from the PC's memory where the decoder writes them, no copy into the homes (VICTORY_BINK_FROM_RAM=0: copied)"
         );
@@ -216,13 +236,32 @@ fn guard_again(plane: &Plane) {
     }
 }
 
-/// Our own view of the plane `[at, at + len)` (one run of a section the host
-/// may open), a heap on it and one buffer over all of it.
+/// Our own views of the plane `[at, at + len)`, one for each run of a
+/// section the title shows it in, a heap on each and one buffer over each.
+/// A run that cannot be opened: none is.
 fn open(at: usize, len: usize) -> Result<Ram, String> {
     let bytes = len.next_multiple_of(PAGE);
     let host = crate::host::host().ok_or("no device")?;
     if !crate::inplace::part_opening(&host.device) {
         return Err("the device cannot open a part of memory (ID3D12Device13)".into());
+    }
+    let shown = crate::inplace::cover_runs(at, bytes).ok_or_else(|| format!("not all shown: {}", crate::inplace::cover_layout(at, bytes)))?;
+    let mut runs = Vec::with_capacity(shown.len());
+    for (i, &(run, n)) in shown.iter().enumerate() {
+        let (buffer, heap, view) = open_run(&host.device, run, n).map_err(|why| format!("run {i} of {} ({run:#x}+{n:#x}): {why}", shown.len()))?;
+        crate::host::name(&buffer, || format!("Bink plane {at:#x}+{len:#x}, run {i} of {}, in the PC's memory", shown.len()));
+        runs.push(RunRam { within: run - at, bytes: n, buffer, _heap: heap, _view: view });
+    }
+    Ok(Ram { runs, bytes: bytes as u64, scratch: Mutex::new(None) })
+}
+
+/// One run of a section at `[at, at + bytes)` (whole 64 KiB pages) mapped
+/// once more at an address of ours, opened there as a heap of the PC's
+/// memory (`OpenExistingHeapFromAddress1`, as `crate::port` does; the
+/// title's own views stay free to change) and a buffer placed over it.
+fn open_run(device: &ID3D12Device, at: usize, bytes: usize) -> Result<(ID3D12Resource, ID3D12Heap, Arc<crate::inplace::SectionView>), String> {
+    if !at.is_multiple_of(PAGE) || !bytes.is_multiple_of(PAGE) {
+        return Err("not whole 64 KiB pages".into());
     }
     let crate::inplace::Cover::Run(_, offset) = crate::inplace::cover(at, bytes) else {
         return Err(format!("not one run of one section: {}", crate::inplace::cover_layout(at, bytes)));
@@ -237,10 +276,9 @@ fn open(at: usize, len: usize) -> Result<Ram, String> {
     if !crate::inplace::committed(view.base(), bytes) {
         return Err("its pages are not committed".into());
     }
-    let heap = crate::inplace::open(&host.device, crate::inplace::From::Part(view.base(), bytes)).map_err(|e| format!("not opened: {e}"))?;
-    let buffer = crate::inplace::place(&host.device, &heap, 0, bytes as u64).map_err(|e| format!("no buffer placed: {e}"))?;
-    crate::host::name(&buffer, || format!("Bink plane {at:#x}+{len:#x} in the PC's memory"));
-    Ok(Ram { buffer, _heap: heap, _view: view, bytes: bytes as u64 })
+    let heap = crate::inplace::open(device, crate::inplace::From::Part(view.base(), bytes)).map_err(|e| format!("not opened: {e}"))?;
+    let buffer = crate::inplace::place(device, &heap, 0, bytes as u64).map_err(|e| format!("no buffer placed: {e}"))?;
+    Ok((buffer, heap, view))
 }
 
 /// The title closed `movie` (`BinkClose`): its planes are let go (their heaps
@@ -376,21 +414,30 @@ pub(crate) struct Held(#[allow(dead_code)] Arc<Plane>);
 unsafe impl Send for Held {}
 
 /// An upload of a movie texture from its plane in the PC's memory: the
-/// plane's buffer, where the texture's rows begin in it, the plane's count of
-/// frames now, and what the list holds.
+/// copies ([`plan`]), the runs' buffers, the card's scratch rows if any, the
+/// plane's count of frames now, and what the list holds.
 pub(crate) struct Upload {
-    pub(crate) buffer: ID3D12Resource,
-    pub(crate) base: u64,
+    plan: Plan,
+    buffers: Vec<ID3D12Resource>,
+    scratch: Option<ID3D12Resource>,
     pub(crate) generation: u64,
     pub(crate) held: Held,
 }
 
+/// The rows of a movie texture: how many, their bytes and how far apart.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Rows {
+    pub(crate) rows: usize,
+    pub(crate) bytes: usize,
+    pub(crate) pitch: usize,
+}
+
 /// The upload of the movie texture over `src` at title address `memory`:
-/// `bytes` of rows `pitch` apart, the title's rows `title_pitch` apart;
+/// `rows`, the title's rows `title_pitch` apart;
 /// `whole`, one level from the texture's first byte. `Err`: why not (the
 /// caller fills it from title memory as before, counted).
-pub(crate) fn upload(src: &Source, memory: usize, bytes: usize, pitch: usize, title_pitch: usize, whole: bool) -> Result<Upload, &'static str> {
-    let up = upload_checked(src, memory, bytes, pitch, title_pitch, whole);
+pub(crate) fn upload(src: &Source, memory: usize, rows: Rows, title_pitch: usize, whole: bool) -> Result<Upload, &'static str> {
+    let up = upload_checked(src, memory, rows, title_pitch, whole);
     if let Err(why) = &up {
         COUNTS[TEXTURES_OTHERWISE].fetch_add(1, Relaxed);
         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -401,7 +448,9 @@ pub(crate) fn upload(src: &Source, memory: usize, bytes: usize, pitch: usize, ti
     up
 }
 
-fn upload_checked(src: &Source, memory: usize, bytes: usize, pitch: usize, title_pitch: usize, whole: bool) -> Result<Upload, &'static str> {
+fn upload_checked(src: &Source, memory: usize, rows: Rows, title_pitch: usize, whole: bool) -> Result<Upload, &'static str> {
+    let Rows { pitch, .. } = rows;
+    let bytes = (rows.rows.max(1) - 1) * pitch + rows.bytes;
     // The copy reads the title's rows as they lie.
     if !whole {
         return Err("not one level from its start");
@@ -420,15 +469,184 @@ fn upload_checked(src: &Source, memory: usize, bytes: usize, pitch: usize, title
     if within as u64 + bytes as u64 > ram.bytes {
         return Err("the texture runs past the plane");
     }
-    if !(within as u64).is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
-        return Err("the texture does not start on a 512-byte boundary of the plane");
+    if rows.rows == 0 || rows.bytes > pitch || !pitch.is_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as usize) {
+        return Err("its rows are not ones a copy takes");
     }
     // Still these pages there (one look, at the first).
     if crate::inplace::page_at(memory & !(PAGE - 1)) != plane.pages.get(within / PAGE).copied() {
         return Err("the title shows other pages there now");
     }
-    let (buffer, generation) = (ram.buffer.clone(), plane.generation.load(Relaxed));
-    Ok(Upload { buffer, base: within as u64, generation, held: Held(plane) })
+    let runs: Vec<(usize, usize)> = ram.runs.iter().map(|r| (r.within, r.bytes)).collect();
+    let plan = plan(&runs, within, rows).ok_or("its rows are not all in the plane's runs")?;
+    let scratch = if plan.scratch == 0 { None } else { Some(scratch(ram, plan.scratch).ok_or("no scratch rows on the card")?) };
+    let buffers = ram.runs.iter().map(|r| r.buffer.clone()).collect();
+    let generation = plane.generation.load(Relaxed);
+    Ok(Upload { plan, buffers, scratch, generation, held: Held(plane) })
+}
+
+/// The plane's scratch rows on the card, at least `bytes` of them.
+fn scratch(ram: &Ram, bytes: u64) -> Option<ID3D12Resource> {
+    let mut scratch = ram.scratch.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((buffer, n)) = scratch.as_ref()
+        && *n >= bytes
+    {
+        return Some(buffer.clone());
+    }
+    let host = crate::host::host()?;
+    let bytes = bytes.next_multiple_of(PAGE as u64);
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: a plain buffer description; the out pointer is ours.
+    unsafe {
+        host.device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            },
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut made,
+        )
+    }
+    .ok()?;
+    let made = made?;
+    crate::host::name(&made, || "Bink plane rows across runs".to_string());
+    *scratch = Some((made.clone(), bytes));
+    Some(made)
+}
+
+/// One copy into a movie texture: `rows` rows from row `row` on, read from
+/// run `from` (or the scratch rows: `None`) at byte `offset`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Piece {
+    from: Option<usize>,
+    offset: usize,
+    row: usize,
+    rows: usize,
+}
+
+/// A part of a row gathered on the card into the scratch rows: `bytes` from
+/// run `run` at `offset` to the scratch's byte `to`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Gather {
+    run: usize,
+    offset: usize,
+    to: usize,
+    bytes: usize,
+}
+
+/// How a texture's rows are copied from a plane's runs.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Plan {
+    pieces: Vec<Piece>,
+    gathers: Vec<Gather>,
+    /// Bytes of scratch rows it takes.
+    scratch: u64,
+}
+
+/// The copies of a texture's `rows`, beginning at byte `within` of a plane
+/// whose runs are `runs` ((where in the plane, bytes), in order, end to
+/// end): the rows wholly in one run, from a 512-byte boundary of it, one
+/// copy from that run; each other row (across two runs, or the first of a
+/// run off the boundary) gathered first on the card into the scratch rows by
+/// copies of buffers, one 512-byte aligned slot a row, and copied from
+/// there. `None`: a row lies past the runs.
+fn plan(runs: &[(usize, usize)], within: usize, rows: Rows) -> Option<Plan> {
+    let align = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as usize;
+    let slot = rows.pitch.max(rows.bytes).next_multiple_of(align);
+    let run_of = |at: usize| runs.iter().position(|&(w, n)| w <= at && at < w + n);
+    let mut plan = Plan::default();
+    let mut row = 0;
+    while row < rows.rows {
+        let start = within + row * rows.pitch;
+        let k = run_of(start)?;
+        let (w, n) = runs[k];
+        if start + rows.bytes <= w + n && (start - w).is_multiple_of(align) {
+            let mut end = row + 1;
+            while end < rows.rows && within + end * rows.pitch + rows.bytes <= w + n {
+                end += 1;
+            }
+            plan.pieces.push(Piece { from: Some(k), offset: start - w, row, rows: end - row });
+            row = end;
+            continue;
+        }
+        let to = plan.scratch as usize;
+        let mut done = 0;
+        while done < rows.bytes {
+            let at = start + done;
+            let k = run_of(at)?;
+            let (w, n) = runs[k];
+            let bytes = (w + n - at).min(rows.bytes - done);
+            plan.gathers.push(Gather { run: k, offset: at - w, to: to + done, bytes });
+            done += bytes;
+        }
+        plan.pieces.push(Piece { from: None, offset: to, row, rows: 1 });
+        plan.scratch += slot as u64;
+        row += 1;
+    }
+    Some(plan)
+}
+
+/// Records `up` on `list`: into subresource `subresource` of `texture`, its
+/// rows laid out as `footprint` (one level, from the texture's first byte).
+/// The runs' buffers it reads and the scratch rows are kept by the list.
+pub(crate) fn record(list: &crate::host::HostList, texture: &ID3D12Resource, subresource: u32, footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, up: &Upload) {
+    let to = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer the location never releases.
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+    };
+    let mut used = vec![false; up.buffers.len()];
+    for k in up.plan.pieces.iter().filter_map(|p| p.from).chain(up.plan.gathers.iter().map(|g| g.run)) {
+        used[k] = true;
+    }
+    for (buffer, _) in up.buffers.iter().zip(&used).filter(|(_, used)| **used) {
+        list.keep(buffer);
+    }
+    let scratch = up.scratch.as_ref().filter(|_| !up.plan.gathers.is_empty());
+    if let Some(scratch) = scratch {
+        list.keep(scratch);
+        // SAFETY: an open list; live buffers. The scratch is in the common
+        // state between uploads (each one's last barrier).
+        unsafe {
+            crate::barstat::rb(&list.list, &[crate::host::transition(scratch, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            for g in &up.plan.gathers {
+                list.list.CopyBufferRegion(scratch, g.to as u64, &up.buffers[g.run], g.offset as u64, g.bytes as u64);
+            }
+            crate::barstat::rb(&list.list, &[crate::host::transition(scratch, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        }
+    }
+    for p in &up.plan.pieces {
+        let Some(source) = p.from.map(|k| &up.buffers[k]).or(scratch) else {
+            continue;
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above.
+            pResource: unsafe { std::mem::transmute_copy(source) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: p.offset as u64,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Height: p.rows as u32, Depth: 1, ..footprint.Footprint },
+                },
+            },
+        };
+        // SAFETY: an open list; both locations name live resources.
+        unsafe { list.list.CopyTextureRegion(&to, 0, p.row as u32, 0, &from, None) };
+    }
+    if let Some(scratch) = scratch {
+        // SAFETY: as above.
+        unsafe { crate::barstat::rb(&list.list, &[crate::host::transition(scratch, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]) };
+    }
+    COUNTS[GATHERED].fetch_add(up.plan.gathers.len() as u64, Relaxed);
 }
 
 /// An upload from the PC's memory was recorded (`bytes`), or left out as no
@@ -514,7 +732,7 @@ fn say(plane: &Plane, kind: usize, line: impl FnOnce() -> String) {
 /// The part of the mirror's line: the planes' MB a frame read from the PC's
 /// memory and copied.
 pub(crate) fn line(frames: f64) -> String {
-    let c: [u64; 8] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+    let c: [u64; 9] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     let per = |n: u64| n as f64 / frames.max(1.0);
     let mb = |n: u64| n as f64 / 1e6 / frames.max(1.0);
     let [unguarded, faults, refused, skipped, opened] = crate::watch::unwatched_counts();
@@ -525,7 +743,9 @@ pub(crate) fn line(frames: f64) -> String {
     format!(
         "; Bink planes (VICTORY_BINK_FROM_RAM {}): {open} in the PC's memory now ({spoiled} of them read over the mirror too, copied), {} opened and {} refused since; \
          a frame {:.2} MB decoded read from the PC's memory, {:.2} MB decoded told for the copy into the homes; {:.1} uploads from the PC's memory ({:.2} MB the card read), \
-         {:.1} left out (no frame since), {:.1} movie textures filled from title memory after all;          {unguarded} plane pages out of the write guards, {faults} guard faults at them, {refused} guards asked over them and not put,          {skipped} arena blocks of them left out of the cover and due notes, {opened} blocks opened when they were left out",
+         {:.1} left out (no frame since), {:.1} movie textures filled from title memory after all, {:.1} row parts gathered across runs; \
+         {unguarded} plane pages out of the write guards, {faults} guard faults at them, {refused} guards asked over them and not put, \
+         {skipped} arena blocks of them left out of the cover and due notes, {opened} blocks opened when they were left out",
         if on() { "on" } else { "off" },
         c[OPENED],
         c[REFUSED],
@@ -535,5 +755,57 @@ pub(crate) fn line(frames: f64) -> String {
         mb(c[UPLOAD_BYTES]),
         per(c[UNCHANGED]),
         per(c[TEXTURES_OTHERWISE]),
+        per(c[GATHERED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROWS: Rows = Rows { rows: 1088, bytes: 1920, pitch: 2048 };
+
+    #[test]
+    fn one_run_is_one_copy() {
+        let plan = plan(&[(0, 34 * PAGE)], 0, ROWS).unwrap();
+        assert_eq!(plan.pieces, vec![Piece { from: Some(0), offset: 0, row: 0, rows: 1088 }]);
+        assert!(plan.gathers.is_empty());
+        assert_eq!(plan.scratch, 0);
+    }
+
+    #[test]
+    fn a_row_across_runs_is_gathered() {
+        // 2048-byte rows: 32 to a page; a pitch of 2304 puts row 28 across
+        // the first page's end.
+        let rows = Rows { rows: 40, bytes: 1920, pitch: 2304 };
+        let runs = [(0, PAGE), (PAGE, PAGE)];
+        let plan = plan(&runs, 0, rows).unwrap();
+        let across = (0..40).find(|r| r * 2304 < PAGE && r * 2304 + 1920 > PAGE).unwrap();
+        assert!(plan.pieces.iter().any(|p| p.from.is_none() && p.row == across && p.rows == 1));
+        let gathered: Vec<_> = plan.gathers.iter().filter(|g| g.to < 2304_usize.next_multiple_of(512)).collect();
+        assert_eq!(gathered.len(), 2);
+        assert_eq!(gathered[0].run, 0);
+        assert_eq!(gathered[0].offset, across * 2304);
+        assert_eq!(gathered[1].run, 1);
+        assert_eq!(gathered[1].offset, 0);
+        assert_eq!(gathered[0].bytes + gathered[1].bytes, 1920);
+        // Every row once, in order.
+        let mut next = 0;
+        for p in &plan.pieces {
+            assert_eq!(p.row, next);
+            next += p.rows;
+        }
+        assert_eq!(next, 40);
+        // Each copy from a run starts on a 512-byte boundary of it and stays in it.
+        for p in plan.pieces.iter().filter(|p| p.from.is_some()) {
+            assert!(p.offset.is_multiple_of(512));
+            let (_, n) = runs[p.from.unwrap()];
+            assert!(p.offset + (p.rows - 1) * 2304 + 1920 <= n);
+        }
+    }
+
+    #[test]
+    fn rows_past_the_runs_are_refused() {
+        assert!(plan(&[(0, PAGE)], 0, ROWS).is_none());
+    }
 }

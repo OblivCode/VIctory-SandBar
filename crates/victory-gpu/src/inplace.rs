@@ -1221,6 +1221,34 @@ pub(crate) fn cover_layout(at: usize, len: usize) -> String {
     format!("{} runs: {}", runs.len(), shown.join(" "))
 }
 
+/// `[at, at + len)` as the runs of sections the views show it in, in order
+/// (address, bytes; each one run of one section, [`Cover::Run`], cut to the
+/// range); `None` if a part of it is not shown.
+pub(crate) fn cover_runs(at: usize, len: usize) -> Option<Vec<(usize, usize)>> {
+    let v = views();
+    let end = at.checked_add(len)?;
+    let start = v.views.range(..=at).next_back().map_or(at, |(&b, _)| b);
+    let mut runs: Vec<(usize, usize, usize, u64)> = Vec::new();
+    let mut reached = at;
+    for (&base, &(bytes, section, offset)) in v.views.range(start..end) {
+        if base + bytes <= at {
+            continue;
+        }
+        if base > reached {
+            return None;
+        }
+        reached = reached.max(base + bytes);
+        match runs.last_mut() {
+            Some(r) if r.0 + r.1 == base && r.2 == section && r.3 + r.1 as u64 == offset => r.1 += bytes,
+            _ => runs.push((base, bytes, section, offset)),
+        }
+    }
+    if reached < end {
+        return None;
+    }
+    Some(runs.into_iter().map(|(base, bytes, _, _)| (base.max(at), (base + bytes).min(end) - base.max(at))).collect())
+}
+
 /// The whole stretch of views around `[at, at + len)` that follow one
 /// another in memory and in one section alike, if the range is one run of a
 /// section ([`Cover::Run`]): its first address, its bytes, the section and
