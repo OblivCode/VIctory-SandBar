@@ -220,6 +220,8 @@ mod rtcard;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
+mod readback;
+#[cfg(windows)]
 mod shaderonly;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod unwatch;
