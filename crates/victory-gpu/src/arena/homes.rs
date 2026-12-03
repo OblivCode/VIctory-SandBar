@@ -188,21 +188,239 @@ pub(crate) fn any_heap() -> Option<ID3D12Heap> {
 }
 
 /// DirectStorage wrote `bytes` bytes at `within` of physical page `(section,
-/// offset)`, now at `from` in our view of it: copied into its home, if it
-/// has one.
-pub fn written(section: usize, offset: u64, within: usize, from: *const u8, bytes: usize) {
-    if !asked() || bytes == 0 || within + bytes > PAGE {
+/// offset)`, read from `from`: copied into its home, if it has one. `path`
+/// is the way they came ([`DS_PLAIN`], [`DS_WINDOW`], [`DS_SCATTERED`]),
+/// `direct` whether `from` is the writer's own bytes rather than our view of
+/// the section (for the counts, [`ds_line`]). `ram` is where the whole page
+/// is in title memory or our view of it (null: unknown), for
+/// `VICTORY_ARENA_DIRECT_CHECK`.
+#[allow(clippy::too_many_arguments)]
+pub fn written(section: usize, offset: u64, within: usize, from: *const u8, bytes: usize, path: usize, direct: bool, ram: *const u8) {
+    if !asked() || bytes == 0 || within + bytes > PAGE || path >= DS.len() {
         return;
     }
     let homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
     let Some(&(h, p)) = homes.of.get(&(section, offset)) else {
+        DS[path][DS_RAM_ONLY].fetch_add(bytes as u64, Relaxed);
         return;
     };
-    let to = homes.heaps[h as usize].cpu + p as usize * PAGE + within;
-    // SAFETY: `bytes` bytes of the writer's view, read; a home of ours past
+    let home = homes.heaps[h as usize].cpu + p as usize * PAGE;
+    // SAFETY: `bytes` bytes of the writer's, read; a home of ours past
     // `within`, inside its page (checked above).
-    unsafe { std::ptr::copy_nonoverlapping(from, to as *mut u8, bytes) };
-    COUNTS[WRITTEN_BYTES].fetch_add(bytes as u64, Relaxed);
+    unsafe { std::ptr::copy_nonoverlapping(from, (home + within) as *mut u8, bytes) };
+    if path != DS_PLAIN {
+        COUNTS[WRITTEN_BYTES].fetch_add(bytes as u64, Relaxed);
+    }
+    DS[path][if direct { DS_DIRECT } else { DS_VIA_RAM }].fetch_add(bytes as u64, Relaxed);
+    // Under the lock: the home cannot be given to another page meanwhile.
+    if !ram.is_null() && direct_check_due() {
+        direct_compare(section, offset, home, ram as usize);
+    }
+}
+
+/// DirectStorage's ways into title memory, for the counts ([`ds_line`]): a
+/// plain address (`dstorage`'s `into_destination`), pages decoded in place
+/// through our view of their section, scattered pages written from a
+/// buffer.
+pub const DS_PLAIN: usize = 0;
+pub const DS_WINDOW: usize = 1;
+pub const DS_SCATTERED: usize = 2;
+const DS_PATHS: [&str; 3] = ["plain", "pages in place", "scattered pages"];
+/// Per way: bytes copied into homes from the writer's own bytes; bytes
+/// copied into homes from title memory (`copy_in`, at each notice, or our
+/// view of the section); bytes on pages with no home (only title memory has
+/// them).
+const DS_DIRECT: usize = 0;
+const DS_VIA_RAM: usize = 1;
+const DS_RAM_ONLY: usize = 2;
+static DS: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
+
+/// Whether DirectStorage puts its bytes into the pages' homes itself, once,
+/// after they are in title memory (`VICTORY_ARENA_DIRECT_WRITES=1`, with
+/// `VICTORY_PAGES_ON_CARD=1`; off by default): a plain write from what it
+/// wrote, a write to scattered pages from its buffer.
+///
+/// Why: a plain write was copied into the homes from title memory at every
+/// notice of it, three (`crate::watch`'s `kernel_writing` before the bytes
+/// and when they are in, then `stream_written`), the first of them before
+/// the bytes (run arena-readers-2, 2026-12-03: `dstorage.rs:2861` 0.5-9.7 MB
+/// a frame, twice `watch.rs:4435`'s). A step toward no copy of the arena in
+/// title memory: title memory is still written as before (the double
+/// write), so what reads it (a home's first fill, textures detiled from it,
+/// the shadow copies) sees what it saw. Every notice is still given,
+/// without the copy (`super::wrote_by`); the bytes are in the homes, fenced,
+/// before the last of them, so a texture that takes the count finds them.
+pub(crate) fn direct_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = asked() && std::env::var_os("VICTORY_ARENA_DIRECT_WRITES").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                check = direct_check(),
+                "pages on the card: DirectStorage writes into the homes from its own bytes, title memory written too (VICTORY_ARENA_DIRECT_WRITES=1)"
+            );
+        }
+        on
+    })
+}
+
+thread_local! {
+    /// The way of the DirectStorage write this thread is making (1 + the
+    /// way; 0: none), and whether it puts its bytes into the homes itself
+    /// ([`DsScope`]).
+    static DS_SCOPE: std::cell::Cell<(u8, bool)> = const { std::cell::Cell::new((0, false)) };
+}
+
+/// While it lives, this thread is making a DirectStorage plain write: what
+/// its notices copy into the homes is counted as that write's, and with
+/// [`direct_on`] they copy nothing (the write puts its bytes there itself,
+/// [`direct_plain`]); every notice is given all the same.
+pub struct DsScope((u8, bool));
+
+impl DsScope {
+    pub fn plain() -> DsScope {
+        DsScope(DS_SCOPE.replace((1 + DS_PLAIN as u8, direct_on())))
+    }
+}
+
+impl Drop for DsScope {
+    fn drop(&mut self) {
+        DS_SCOPE.set(self.0);
+    }
+}
+
+/// Whether this thread's notices leave the homes alone: a DirectStorage
+/// write that puts its bytes there itself ([`DsScope`]).
+pub(crate) fn homes_have_it() -> bool {
+    DS_SCOPE.get().1
+}
+
+/// A DirectStorage plain write put `src` into title memory at `at`
+/// (`VICTORY_ARENA_DIRECT_WRITES=1`): what of it lies on pages with a home,
+/// wherever the title shows them, is copied there from `src`, then fenced.
+/// Call after the bytes are in title memory and before the notice that
+/// follows them: a home made before this is written here, one made after
+/// is filled from title memory, which has them by then.
+pub(crate) fn direct_plain(at: usize, src: &[u8]) {
+    if !direct_on() || src.is_empty() || HOMES.lock().unwrap_or_else(|e| e.into_inner()).of.is_empty() {
+        return;
+    }
+    let (from, to) = (at, at.saturating_add(src.len()));
+    let mut page = from & !(PAGE - 1);
+    while page < to {
+        let (a, b) = (from.max(page), to.min(page + PAGE));
+        if let Some((section, offset)) = crate::inplace::page_at(page) {
+            written(section, offset, a - page, src[a - at..].as_ptr(), b - a, DS_PLAIN, true, page as *const u8);
+        }
+        page += PAGE;
+    }
+    // The stores into the homes (write-combined memory) out before any
+    // notice: a submission that takes the count reads them.
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The fence [`direct_plain`] ends with, for the writers that call
+/// [`written`] themselves (`xmem`'s `pages_written`), before their notices.
+pub(crate) fn direct_fence() {
+    if direct_on() {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// `VICTORY_ARENA_DIRECT_CHECK=<N>` (off by default; a measurement, with
+/// `VICTORY_ARENA_DIRECT_WRITES=1`): one in `N` of DirectStorage's copies
+/// into a home has the whole home compared with the page in title memory
+/// right after, pages the card has written left out (only the home has what
+/// it wrote). Counted on the homes' line. Reads the home back from the
+/// card's memory: slow, a measurement only. (Another DirectStorage write
+/// into the same page at the same moment, title memory written and its home
+/// not yet, would count as a difference.)
+fn direct_check() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_ARENA_DIRECT_CHECK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+fn direct_check_due() -> bool {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let n = direct_check();
+    n != 0 && direct_on() && SEEN.fetch_add(1, Relaxed).is_multiple_of(n)
+}
+
+/// [`direct_check`]'s pages: the same, differing, their differing bytes,
+/// left out as written by the card.
+static DIRECT_CHECKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Pages the card wrote (section, offset), with [`direct_check`] on: the
+/// check leaves them out.
+static CARD_PAGES: Mutex<std::collections::BTreeSet<(usize, u64)>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// The card wrote title memory `[at, at + len)` (a flight over memory in
+/// place is done, `crate::shadow`'s `copy_back_done`): with
+/// [`direct_check`] on, its pages are left out of the check from now on.
+pub(crate) fn card_wrote(at: usize, len: usize) {
+    if direct_check() == 0 || !asked() || len == 0 {
+        return;
+    }
+    let mut card = CARD_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut page = at & !(PAGE - 1);
+    while page < at.saturating_add(len) {
+        if let Some(key) = crate::inplace::page_at(page) {
+            card.insert(key);
+        }
+        page += PAGE;
+    }
+}
+
+/// Compares the home at `home` with the page at `ram` ([`direct_check`]).
+fn direct_compare(section: usize, offset: u64, home: usize, ram: usize) {
+    if CARD_PAGES.lock().unwrap_or_else(|e| e.into_inner()).contains(&(section, offset)) {
+        DIRECT_CHECKED[3].fetch_add(1, Relaxed);
+        return;
+    }
+    let mut title = vec![0u8; PAGE];
+    if !crate::host::read_into(ram as *const u8, &mut title) {
+        return;
+    }
+    let mut ours = vec![0u8; PAGE];
+    // SAFETY: a home of ours, mapped for the CPU, a page long.
+    unsafe { std::ptr::copy_nonoverlapping(home as *const u8, ours.as_mut_ptr(), PAGE) };
+    let differ = title.iter().zip(&ours).filter(|(a, b)| a != b).count();
+    if differ == 0 {
+        DIRECT_CHECKED[0].fetch_add(1, Relaxed);
+    } else {
+        DIRECT_CHECKED[1].fetch_add(1, Relaxed);
+        DIRECT_CHECKED[2].fetch_add(differ as u64, Relaxed);
+    }
+}
+
+/// DirectStorage's MB into homes a frame, by way ([`DS`]), and the check.
+fn ds_line(frames: f64) -> String {
+    let mb = |n: u64| n as f64 / 1e6 / frames.max(1.0);
+    let parts: Vec<String> = DS
+        .iter()
+        .zip(DS_PATHS)
+        .map(|(n, path)| {
+            let [direct, via, only] = std::array::from_fn(|i| n[i].swap(0, Relaxed));
+            format!("{path} {:.2} direct / {:.2} via title memory / {:.2} no home", mb(direct), mb(via), mb(only))
+        })
+        .collect();
+    let checked = if direct_check() != 0 {
+        let [same, differ, bytes, card] = std::array::from_fn(|i| DIRECT_CHECKED[i].swap(0, Relaxed));
+        format!(
+            "; direct check (VICTORY_ARENA_DIRECT_CHECK) a frame: {:.1} pages home == title memory, {:.1} differing ({:.0} bytes each), {:.1} left out (the card wrote them)",
+            same as f64 / frames.max(1.0),
+            differ as f64 / frames.max(1.0),
+            bytes as f64 / differ.max(1) as f64,
+            card as f64 / frames.max(1.0),
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "; DirectStorage into homes, MB a frame (VICTORY_ARENA_DIRECT_WRITES {}): [{}]",
+        if direct_on() { "on" } else { "off" },
+        parts.join(", ")
+    ) + &checked
 }
 
 /// A writer wrote `[at, at + len)` of title memory (`super::wrote`, every
@@ -213,13 +431,19 @@ pub(crate) fn copy_in(at: usize, len: usize, by: &'static std::panic::Location<'
     if HOMES.lock().unwrap_or_else(|e| e.into_inner()).of.is_empty() {
         return;
     }
+    // A DirectStorage write's notice: counted as its way's.
+    let ds = DS_SCOPE.get().0.checked_sub(1).map(usize::from);
     let (from, to) = (at, at.saturating_add(len));
     let mut page = from & !(PAGE - 1);
     while page < to {
         let (a, b) = (from.max(page), to.min(page + PAGE));
         if let Some((section, offset)) = crate::inplace::page_at(page) {
             let homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(&(h, p)) = homes.of.get(&(section, offset)) {
+            let home = homes.of.get(&(section, offset));
+            if let Some(ds) = ds {
+                DS[ds][if home.is_some() { DS_VIA_RAM } else { DS_RAM_ONLY }].fetch_add((b - a) as u64, Relaxed);
+            }
+            if let Some(&(h, p)) = home {
                 let dst = homes.heaps[h as usize].cpu + p as usize * PAGE + (a - page);
                 // SAFETY: a home of ours, mapped for the CPU; `b - a` bytes
                 // inside its page.
@@ -423,5 +647,5 @@ pub(crate) fn line(frames: f64) -> String {
         d[FILLED_BYTES] / 1e6,
         d[COPIED_BYTES] / 1e6,
         d[REFUSED],
-    ) + &checked + &by_line(frames) + &ram_line(frames)
+    ) + &checked + &by_line(frames) + &ds_line(frames) + &ram_line(frames)
 }

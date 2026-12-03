@@ -224,8 +224,10 @@ thread_local! {
 /// [`wrote`], told by the code at `by` (for the check's notes, [`Last`]).
 fn wrote_by(at: usize, len: usize, by: &'static std::panic::Location<'static>) {
     // With the pages at home on the card: what a writer wrote goes into the
-    // homes of the pages there too (a remap writes nothing).
-    if mirror::pages() && !REMAP.get() {
+    // homes of the pages there too (a remap writes nothing; a DirectStorage
+    // write with `VICTORY_ARENA_DIRECT_WRITES=1` puts its bytes there
+    // itself, `homes::direct_plain`).
+    if mirror::pages() && !REMAP.get() && !homes::homes_have_it() {
         homes::copy_in(at, len, by);
     }
     // The mirror's bytes to send, first: a texture that sees the count

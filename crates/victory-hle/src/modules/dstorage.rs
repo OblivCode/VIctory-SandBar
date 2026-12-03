@@ -2855,6 +2855,12 @@ fn into_destination(
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
+        // A plain write, for the pages' homes on the card: what this
+        // thread's notices copy there is counted as its; with
+        // `VICTORY_ARENA_DIRECT_WRITES=1` they copy nothing, the bytes are
+        // put there below (every notice is given all the same).
+        #[cfg(windows)]
+        let _plain = victory_gpu::DsScope::plain();
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
@@ -2877,10 +2883,21 @@ fn into_destination(
             if let Ok(n) = got {
                 let n = n.min(len);
                 out[..n].copy_from_slice(&between[..n]);
+                // (As below; never read back from the card's memory.)
+                #[cfg(windows)]
+                victory_gpu::dstorage_plain_written(request.destination as usize, &between[..n]);
             }
             got.map(drop)
         } else {
-            fill(out).map(drop)
+            let filled = fill(out);
+            // `VICTORY_ARENA_DIRECT_WRITES=1`: into the homes from what was
+            // just written, once, fenced, before the notice of the bytes
+            // (`writing`'s end) and while the range is still held open.
+            #[cfg(windows)]
+            if let Ok(n) = filled {
+                victory_gpu::dstorage_plain_written(request.destination as usize, &out[..n.min(len)]);
+            }
+            filled.map(drop)
         };
         drop(writing);
         // Again now that the bytes are there: a texture looked at in between
@@ -2929,6 +2946,9 @@ fn into_pages(
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
         let filled = fill(window.bytes()).map(drop);
+        #[cfg(windows)]
+        super::xmem::pages_written_from(pages, offset, len, None, victory_gpu::DS_WINDOW);
+        #[cfg(not(windows))]
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
@@ -2950,6 +2970,11 @@ fn into_pages(
         written = super::xmem::write_physical(pages, offset, &data[..n]);
     }
     if written {
+        // (`VICTORY_ARENA_DIRECT_WRITES=1`: the homes from `data`, not again
+        // from title memory.)
+        #[cfg(windows)]
+        super::xmem::pages_written_from(pages, offset, n, Some(&data[..n]), victory_gpu::DS_SCATTERED);
+        #[cfg(not(windows))]
         super::xmem::pages_written(pages, offset, n);
         if tries > 0 {
             tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
