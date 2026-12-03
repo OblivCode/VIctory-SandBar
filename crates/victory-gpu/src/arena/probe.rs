@@ -541,7 +541,7 @@ pub(crate) fn fault(info: *mut EXCEPTION_POINTERS) -> bool {
 /// The return addresses of the stack of the fault in `context`, from the
 /// faulting instruction on, by the images' unwind data (the word at the
 /// stack pointer where a function has none), into `out`; how many.
-fn walk(context: *const CONTEXT, out: &mut [usize]) -> usize {
+pub(crate) fn walk(context: *const CONTEXT, out: &mut [usize]) -> usize {
     if context.is_null() {
         return 0;
     }

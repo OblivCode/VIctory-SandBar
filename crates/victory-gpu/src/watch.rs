@@ -5541,7 +5541,15 @@ pub(crate) fn install() {
         // writes the arena's pages through the title's views outside it
         // (`crate::arena::homes`'s `outside_write`).
         if crate::arena::homes::outside_writes_on() && ALIASED.any(block, block + 1) && PROTECTED.any(block, block + 1) {
-            crate::arena::homes::outside_write(r.ExceptionAddress as usize, at);
+            // The census of the title's writers (`VICTORY_TITLE_WRITE_SITES`):
+            // the store, its stack, the page before it.
+            if crate::arena::homes::outside_write(r.ExceptionAddress as usize, at) {
+                crate::arena::titleviews::census(context, at);
+            } else {
+                crate::arena::titleviews::other_write(r.ExceptionAddress as usize);
+            }
+        } else if PROTECTED.any(block, block + 1) {
+            crate::arena::titleviews::other_write(r.ExceptionAddress as usize);
         }
         // A guard fault at a page nothing should guard ([`UNWATCHED`]):
         // counted, it should be none.

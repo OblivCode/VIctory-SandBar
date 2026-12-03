@@ -113,7 +113,14 @@ fn reads_pages() -> usize {
 
 /// Either of the two.
 pub(crate) fn on() -> bool {
-    places_on() || reads_pages() != 0
+    places_on() || reads_pages() != 0 || sites_on()
+}
+
+/// `VICTORY_TITLE_WRITE_SITES=1` (diagnostics only): the census of the
+/// title's writing code ([`census`]).
+fn sites_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_TITLE_WRITE_SITES").is_some_and(|v| v == "1"))
 }
 
 /// The thread that looks at each frame, started with the first note.
@@ -213,6 +220,8 @@ fn run() {
     let mut places = Places::default();
     let mut line_at = Instant::now();
     let mut reads = Reads::new(began);
+    let mut census = Census::default();
+    let mut census_at = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(1));
         let now = crate::frame::current();
@@ -229,7 +238,14 @@ fn run() {
                 places.sets.push(set.clone());
             }
             reads.frame(now, &set);
+            if sites_on() {
+                census.frame(now.saturating_sub(last), &batch);
+            }
             last = now;
+        }
+        if sites_on() && census_at.elapsed() >= Duration::from_secs(number("VICTORY_TITLE_WRITE_SITES_EVERY", 10)) {
+            census_at = Instant::now();
+            census.report();
         }
         reads.tick();
         if places_on() && line_at.elapsed() >= Duration::from_secs(5) {
@@ -819,5 +835,288 @@ impl Reads {
             top.join(", ")
         );
         self.next = Instant::now() + Duration::from_secs(number("VICTORY_TITLE_READS_EVERY", 10));
+    }
+}
+
+// The census of the title's writing code (`VICTORY_TITLE_WRITE_SITES=1`).
+//
+// Whether hooking the title's writers is practical: at each place in its
+// code that stores into an arena page through a view outside the arena, the
+// store would also put the bytes into the page's home on the card. Practical
+// only if few places make nearly all the bytes. For each place that faults
+// so (the guards' first store into a page after it was closed again,
+// `super::homes`'s `outside_write`): its faults and distinct pages a frame;
+// what the instruction is and how many bytes one store writes (decoded where
+// it faulted: `crate::titlewrite`'s decoder, `rep movs`/`stos` with the count
+// left in `rcx`, EVEX by its length bits); the code one call up (the
+// return address, by the images' unwind data), to name the callers of copy
+// routines; and the faults at the same place on other guarded memory (code
+// that also writes elsewhere). The bytes: a sample of the pages a place
+// opens (`VICTORY_TITLE_WRITE_SITES_SNAPS` a frame at most, 64; two per
+// place) is copied before its store, and compared a full frame later: the
+// bytes and 64-byte lines that changed, over the faults on that page
+// meanwhile, give bytes per fault; times the place's faults, its bytes a
+// frame. Bytes stored with the value already there are not seen, and other
+// places' stores into the same page in that time count for the one that
+// opened it. Every `VICTORY_TITLE_WRITE_SITES_EVERY` seconds (10): the
+// places by faults, and how much the first 1, 3, 5, 10 and 20 cover.
+
+/// A place in the code that wrote arena pages outside the arena.
+#[derive(Default)]
+struct Site {
+    /// Since the start: what it is, and the bytes one store writes (0: not known).
+    kind: &'static str,
+    size: usize,
+    /// Since the last line.
+    faults: u64,
+    /// `rep` string stores: the bytes the copy had left at the fault.
+    rep_bytes: u64,
+    callers: HashMap<usize, u64>,
+    snaps: u64,
+    changed: u64,
+    lines: u64,
+    span_faults: u64,
+}
+
+static SITES: Mutex<Option<HashMap<usize, Site>>> = Mutex::new(None);
+/// Faults on other guarded memory, by code.
+static OTHER: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
+
+/// A page as it was before a place's store.
+struct Snap {
+    page: usize,
+    rip: usize,
+    shown: Option<(usize, u64)>,
+    frame: u64,
+    data: Box<[u8]>,
+    /// Faults on the page since (this one included).
+    faults: u64,
+}
+
+static SNAPS: Mutex<Vec<Snap>> = Mutex::new(Vec::new());
+
+/// What the store at the start of `code` is, and the bytes one writes.
+fn kind_of(code: &[u8], c: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> (&'static str, usize) {
+    let mut i = 0;
+    let (mut rep, mut narrow, mut wide) = (false, false, false);
+    while i < code.len() {
+        match code[i] {
+            0xf2 | 0xf3 => rep = true,
+            0x66 => narrow = true,
+            0x67 | 0x2e | 0x36 | 0x3e | 0x26 | 0x64 | 0x65 | 0xf0 => {}
+            _ => break,
+        }
+        i += 1;
+    }
+    if code.get(i).is_some_and(|b| b & 0xf0 == 0x40) {
+        wide = code[i] & 8 != 0;
+        i += 1;
+    }
+    let Some(&op) = code.get(i) else {
+        return ("unknown", 0);
+    };
+    let words = if wide {
+        8
+    } else if narrow {
+        2
+    } else {
+        4
+    };
+    match op {
+        0xa4 => return (if rep { "rep movsb" } else { "movsb" }, 1),
+        0xa5 => return (if rep { "rep movs" } else { "movs" }, words),
+        0xaa => return (if rep { "rep stosb" } else { "stosb" }, 1),
+        0xab => return (if rep { "rep stos" } else { "stos" }, words),
+        0x62 => return ("vector store (evex)", 16 << code.get(i + 3).map_or(0, |b| b >> 5 & 3)),
+        _ => {}
+    }
+    let Some(size) = crate::titlewrite::store_size(code, c) else {
+        return ("other", 0);
+    };
+    let kind = match op {
+        0xc4 | 0xc5 => "vector store (vex)",
+        0x0f => match code.get(i + 1) {
+            Some(0x11 | 0x29 | 0x7f | 0xe7 | 0x13 | 0x17 | 0xd6 | 0x7e) => "vector store (sse)",
+            Some(0xc3) => "movnti",
+            _ => "read-modify-write",
+        },
+        0x88 | 0x89 | 0xc6 | 0xc7 => "mov",
+        _ => "read-modify-write",
+    };
+    (kind, size)
+}
+
+/// Snapshots pending at most.
+fn snaps_most() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| number("VICTORY_TITLE_WRITE_SITES_SNAPS", 64) as usize)
+}
+
+/// The guards' handler: the title's store in `context` at `at` faulted on a
+/// view outside the arena of a page the card reads (`super::homes`'s
+/// `outside_write` counted it).
+pub(crate) fn census(context: *const windows_sys::Win32::System::Diagnostics::Debug::CONTEXT, at: usize) {
+    if !sites_on() || context.is_null() {
+        return;
+    }
+    // SAFETY: the context the system passed for the faulting thread.
+    let c = unsafe { &*context };
+    let rip = c.Rip as usize;
+    let page = at & !(PAGE - 1);
+    let mut frames = [0usize; 2];
+    let n = super::probe::walk(context, &mut frames);
+    let caller = if n == 2 { frames[1] } else { 0 };
+    {
+        let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+        let site = sites.get_or_insert_with(HashMap::new).entry(rip).or_default();
+        if site.kind.is_empty() {
+            let mut code = [0u8; 15];
+            (site.kind, site.size) = if crate::host::read_into(rip as *const u8, &mut code) { kind_of(&code, c) } else { ("not read", 0) };
+        }
+        site.faults += 1;
+        if site.kind.starts_with("rep") {
+            site.rep_bytes += c.Rcx.saturating_mul(site.size as u64);
+        }
+        if caller != 0 && (site.callers.len() < 16 || site.callers.contains_key(&caller)) {
+            *site.callers.entry(caller).or_default() += 1;
+        }
+    }
+    let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = snaps.iter_mut().find(|s| s.page == page) {
+        s.faults += 1;
+        return;
+    }
+    if snaps.len() < snaps_most() && snaps.iter().filter(|s| s.rip == rip).count() < 2 {
+        let mut data = vec![0u8; PAGE].into_boxed_slice();
+        if crate::host::read_into(page as *const u8, &mut data) {
+            snaps.push(Snap { page, rip, shown: crate::inplace::page_at(page), frame: crate::frame::current(), data, faults: 1 });
+        }
+    }
+}
+
+/// The guards' handler: the title's code at `rip` faulted on other guarded
+/// memory.
+pub(crate) fn other_write(rip: usize) {
+    if !sites_on() {
+        return;
+    }
+    if let Ok(mut o) = OTHER.try_lock() {
+        *o.get_or_insert_with(HashMap::new).entry(rip).or_default() += 1;
+    }
+}
+
+/// The census between two lines, in [`run`].
+#[derive(Default)]
+struct Census {
+    frames: u64,
+    /// By code: the sum over frames of its distinct pages.
+    pages: HashMap<usize, u64>,
+}
+
+impl Census {
+    fn frame(&mut self, frames: u64, batch: &[(usize, usize)]) {
+        self.frames += frames;
+        let set: HashSet<(usize, usize)> = batch.iter().map(|&(page, rip)| (rip, page)).collect();
+        for (rip, _) in set {
+            *self.pages.entry(rip).or_default() += 1;
+        }
+        // Snapshots a full frame old are compared.
+        let now = crate::frame::current();
+        let due: Vec<Snap> = {
+            let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
+            let (due, keep): (Vec<Snap>, Vec<Snap>) = std::mem::take(&mut *snaps).into_iter().partition(|s| s.frame + 2 <= now);
+            *snaps = keep;
+            due
+        };
+        let mut now_bytes = vec![0u8; PAGE];
+        let mut results = Vec::with_capacity(due.len());
+        for s in due {
+            if crate::inplace::page_at(s.page) != s.shown || !crate::host::read_into(s.page as *const u8, &mut now_bytes) {
+                continue;
+            }
+            let changed = now_bytes.iter().zip(s.data.iter()).filter(|(a, b)| a != b).count() as u64;
+            let lines = now_bytes.chunks(64).zip(s.data.chunks(64)).filter(|(a, b)| a != b).count() as u64;
+            results.push((s.rip, changed, lines, s.faults));
+        }
+        let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+        let sites = sites.get_or_insert_with(HashMap::new);
+        for (rip, changed, lines, faults) in results {
+            let s = sites.entry(rip).or_default();
+            s.snaps += 1;
+            s.changed += changed;
+            s.lines += lines;
+            s.span_faults += faults;
+        }
+    }
+
+    fn report(&mut self) {
+        let frames = self.frames.max(1) as f64;
+        let other = OTHER.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+        let mut guard = SITES.lock().unwrap_or_else(|e| e.into_inner());
+        let sites = guard.get_or_insert_with(HashMap::new);
+        let (all_changed, all_span) = sites.values().fold((0u64, 0u64), |a, s| (a.0 + s.changed, a.1 + s.span_faults));
+        let mean = all_changed as f64 / all_span.max(1) as f64;
+        // Bytes per fault: the place's own sample, else the mean of all.
+        let per_fault = |s: &Site| if s.span_faults > 0 { s.changed as f64 / s.span_faults as f64 } else { mean };
+        let mut rows: Vec<(usize, &Site)> = sites.iter().filter(|(_, s)| s.faults > 0).map(|(&r, s)| (r, s)).collect();
+        rows.sort_by_key(|r| std::cmp::Reverse(r.1.faults));
+        let faults: u64 = rows.iter().map(|r| r.1.faults).sum();
+        let bytes: Vec<f64> = rows.iter().map(|r| r.1.faults as f64 * per_fault(r.1)).collect();
+        let all_bytes: f64 = bytes.iter().sum();
+        let cover: Vec<String> = [1usize, 3, 5, 10, 20]
+            .iter()
+            .map(|&n| {
+                let f: u64 = rows.iter().take(n).map(|r| r.1.faults).sum();
+                let b: f64 = bytes.iter().take(n).sum();
+                format!("top {n}: {:.1}% of faults, ~{:.1}% of bytes", 100.0 * f as f64 / faults.max(1) as f64, 100.0 * b / all_bytes.max(1.0))
+            })
+            .collect();
+        tracing::info!(
+            "title write sites (VICTORY_TITLE_WRITE_SITES): {} frames, {:.1} faults a frame on arena pages outside the arena by {} places ({} seen since the start), ~{:.2} MB changed a frame (pages compared a frame after the fault: {:.0} bytes, {:.0} lines of 64 a fault); {}",
+            self.frames,
+            faults as f64 / frames,
+            rows.len(),
+            sites.len(),
+            all_bytes / frames / 1e6,
+            mean,
+            sites.values().map(|s| s.lines).sum::<u64>() as f64 / all_span.max(1) as f64,
+            cover.join("; ")
+        );
+        for (i, (rip, s)) in rows.iter().take(20).enumerate() {
+            let mut callers: Vec<(usize, u64)> = s.callers.iter().map(|(&c, &n)| (c, n)).collect();
+            callers.sort_by_key(|c| std::cmp::Reverse(c.1));
+            let callers: Vec<String> = callers
+                .iter()
+                .take(3)
+                .map(|&(c, n)| format!("{} {:.0}%", crate::copycount::code_at(c as u64), 100.0 * n as f64 / s.faults.max(1) as f64))
+                .collect();
+            tracing::info!(
+                "  [{}] {} ({}): {} of {} bytes{}; {:.1} faults a frame ({:.1}%), {:.1} pages a frame; {:.0} bytes changed a fault ({}), ~{:.3} MB a frame; called from [{}]; on other guarded memory {:.1} faults a frame",
+                i + 1,
+                crate::copycount::code_at(*rip as u64),
+                WHO[crate::gpureads::who(*rip)],
+                s.kind,
+                s.size,
+                if s.kind.starts_with("rep") { format!(", {:.0} bytes left in the copy at a fault", s.rep_bytes as f64 / s.faults as f64) } else { String::new() },
+                s.faults as f64 / frames,
+                100.0 * s.faults as f64 / faults.max(1) as f64,
+                *self.pages.get(rip).unwrap_or(&0) as f64 / frames,
+                per_fault(s),
+                if s.span_faults > 0 {
+                    format!("{} pages compared over {} faults, {:.0} lines of 64", s.snaps, s.span_faults, s.lines as f64 / s.span_faults as f64)
+                } else {
+                    "none compared: the mean".into()
+                },
+                bytes[i] / frames / 1e6,
+                callers.join(", "),
+                *other.get(rip).unwrap_or(&0) as f64 / frames,
+            );
+        }
+        for s in sites.values_mut() {
+            (s.faults, s.rep_bytes, s.snaps, s.changed, s.lines, s.span_faults) = (0, 0, 0, 0, 0, 0);
+            s.callers.clear();
+        }
+        self.frames = 0;
+        self.pages.clear();
     }
 }

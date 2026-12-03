@@ -26,6 +26,13 @@
 
 mod decode;
 
+/// The bytes the store at the start of `code` writes, the registers being
+/// `c`'s, if it is one [`store`] knows (for `crate::arena::titleviews`'s
+/// census of the title's writers).
+pub(crate) fn store_size(code: &[u8], c: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> Option<usize> {
+    decode::store(code, c).map(|s| s.size)
+}
+
 use crate::watch::Beside;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
