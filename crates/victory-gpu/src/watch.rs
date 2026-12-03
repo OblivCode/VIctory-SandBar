@@ -5696,6 +5696,10 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     crate::arena::remapped(at, len);
     // `VICTORY_ARENA_NOACCESS_PROBE=1`: made no-access, its touches counted.
     crate::arena::probe::mapped(at, len);
+    // And for the direct notes' copies that keep it (`VICTORY_CPU_NEWER_DIRECT_VIEWS`).
+    if crate::cpudirect::views_on() {
+        crate::cpudirect::note(at, len, crate::cpudirect::source::REMAP);
+    }
 }
 
 /// Runs `f`, in which this thread changes many mappings of title memory

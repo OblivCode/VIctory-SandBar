@@ -51,6 +51,39 @@
 //! missed bytes go to `crate::cpunewer`'s sorting as well ("cpu newer why":
 //! who should have told them).
 //!
+//! **Views** (`VICTORY_CPU_NEWER_DIRECT_VIEWS=1`, with the switch; off by
+//! default, off: exactly as before). Notes are by title address, and a copy
+//! keeps a range at its own addresses; but the title shows `xmem`'s pages at
+//! several addresses, and remaps them (~25 `XMemMapPhysicalPages` a frame).
+//! With card inputs and direct notes the city save flickered, half the
+//! screen black, where the full compare was clean (RT on or off,
+//! 2026-12-03); the copies the take compared were mostly write-combined
+//! views (the unwatch census' `wc_view`), at whose own addresses the writer
+//! census saw no title CPU touch at all in 3 minutes. So what changes the
+//! bytes there comes through another address showing the same pages, or is
+//! a remap showing other pages: neither told at the kept address. With the
+//! switch:
+//! - a note at one address is told at every other address the title shows
+//!   the same 64 KiB pages at (`crate::inplace::shown_elsewhere`, the
+//!   runtime's own book of views; pages shown in very many views,
+//!   `crate::watch::MANY_VIEWS`, are left out as there), heap slots too;
+//!   a guard's fault is not (it is told again, with its aliases, by the
+//!   asking that guards it again: the fault handler takes no further locks);
+//! - a remap (`crate::watch::title_memory_remapped`: the title's mapping
+//!   calls and the runtime's page-mapping copies) notes the range it shows
+//!   anew: everything there is new, at that address alone.
+//!
+//! No copy, no write watching: only notes, and the take compares as before.
+//!
+//! Why not the views in the card's memory, mapped for the CPU (as card
+//! pools put the title's reservation there): a heap's CPU mapping is the
+//! driver's to place, once per heap; card pools work because the title asks
+//! for their reservation with no address, so it can be given the heap's.
+//! A view's address is the title's (`XMemMapPhysicalPages` into its own
+//! reservation), the same pages are shown at several addresses, and card
+//! memory is no section `MapViewOfFile3` can show anywhere: none of it can
+//! be the card's memory without a copy kept in step with the pages.
+//!
 //! Every 5 s a "cpu newer direct" line, a frame's average since the last.
 //!
 //! shortcut: a guard's fault is told before the write; a take between the
@@ -125,7 +158,62 @@ pub(crate) mod source {
     pub(crate) const SUBMISSION: u8 = 6;
     pub(crate) const OWNER: u8 = 7;
     pub(crate) const TRIP_WIRE: u8 = 8;
-    pub(crate) const COUNT: usize = 9;
+    /// A remap: the range shows other pages (`VICTORY_CPU_NEWER_DIRECT_VIEWS`).
+    pub(crate) const REMAP: u8 = 9;
+    /// Another source's note, told at another address showing the same
+    /// pages (`VICTORY_CPU_NEWER_DIRECT_VIEWS`).
+    pub(crate) const ALIAS: u8 = 10;
+    pub(crate) const COUNT: usize = 11;
+}
+
+/// `VICTORY_CPU_NEWER_DIRECT_VIEWS=1`, with the direct notes on: notes told
+/// at the other addresses showing the same pages, and remaps noted (the
+/// module's "Views").
+pub(crate) fn views_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = crate::asked_for!("VICTORY_CPU_NEWER_DIRECT_VIEWS");
+        let on = asked && on();
+        if asked && !on {
+            tracing::warn!("VICTORY_CPU_NEWER_DIRECT_VIEWS: needs VICTORY_CPU_NEWER_DIRECT=1 (and card inputs); nothing done");
+        }
+        if on {
+            tracing::info!(
+                "VICTORY_CPU_NEWER_DIRECT_VIEWS: a note is told at every other address showing the same pages, and a remap \
+                 notes what it shows anew"
+            );
+        }
+        on
+    })
+}
+
+/// `[at, at + len)` at the other addresses `shown` gives for its 64 KiB
+/// pages (`crate::inplace::shown_elsewhere`'s (page, other addresses)): the
+/// same bytes of the same pages, as `(address, len)`.
+fn at_aliases(at: usize, len: usize, shown: &[(usize, Vec<usize>)]) -> Vec<(usize, usize)> {
+    let end = at.saturating_add(len);
+    let first = shown.partition_point(|(page, _)| page + PAGE <= at);
+    let mut out = Vec::new();
+    for (page, others) in shown[first..].iter().take_while(|(page, _)| *page < end) {
+        let (a, b) = (at.max(*page), end.min(page + PAGE));
+        if a >= b {
+            continue;
+        }
+        out.extend(others.iter().map(|&o| (o + (a - page), b - a)));
+    }
+    out
+}
+
+/// What the title's book of views gives for `spans`, sorted by page (for
+/// [`at_aliases`]); nothing without [`views_on`].
+fn shown_for(spans: impl IntoIterator<Item = (usize, usize)>) -> Vec<(usize, Vec<usize>)> {
+    if !views_on() {
+        return Vec::new();
+    }
+    let mut shown = crate::inplace::shown_elsewhere_in(spans);
+    shown.sort_by_key(|s| s.0);
+    shown.dedup_by_key(|s| s.0);
+    shown
 }
 
 // ---------------------------------------------------------------- keepers
@@ -242,11 +330,21 @@ pub(crate) fn note(at: usize, len: usize, src: u8) {
     if len == 0 || !on() {
         return;
     }
-    let parts = kept_parts(at, len);
+    let mut parts = kept_parts(at, len);
+    let own = parts.len();
+    // The same pages at other addresses ([`views_on`]); not from a guard's
+    // fault handler, nor for a remap (what it shows is new at its address alone).
+    if src != source::GUARD_FAULT && src != source::REMAP {
+        let shown = shown_for([(at, at.saturating_add(len))]);
+        for (a, n) in at_aliases(at, len, &shown) {
+            parts.extend(kept_parts(a, n));
+        }
+    }
     if parts.is_empty() {
         return;
     }
-    count_source(src, parts.len() as u64);
+    count_source(src, own as u64);
+    count_source(source::ALIAS, (parts.len() - own) as u64);
     with_noted(|n| {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed) + 1;
         note_into(n, &parts, seq);
@@ -271,22 +369,40 @@ pub(crate) fn note_pages(pages: impl IntoIterator<Item = (usize, u16)>, src: u8)
         return;
     }
     let frame = crate::frame::current();
+    let pages: Vec<(usize, u16)> = pages.into_iter().filter(|p| p.1 != 0).collect();
+    // The same pages at other addresses ([`views_on`]), asked before the
+    // keepers' lock is taken.
+    let shown = if src == source::GUARD_FAULT { Vec::new() } else { shown_for(pages.iter().map(|&(p, _)| (p * PAGE, (p + 1) * PAGE))) };
     let mut parts = Vec::new();
+    let mut alias = 0;
     {
         let k = KEEPERS.read().unwrap_or_else(|e| e.into_inner());
         let Some(k) = k.as_ref() else {
             return;
         };
-        for (page, bits) in pages {
-            if bits != 0 && keepers_in(k, 0, page, frame).0 {
-                parts.extend((0..PAGE / PART).filter(|i| bits >> i & 1 != 0).map(|i| page * (PAGE / PART) + i));
+        let bits_of = |page: usize, bits: u16| (0..PAGE / PART).filter(move |i| bits >> i & 1 != 0).map(move |i| page * (PAGE / PART) + i);
+        for &(page, bits) in &pages {
+            if keepers_in(k, 0, page, frame).0 {
+                parts.extend(bits_of(page, bits));
+            }
+            if shown.is_empty() {
+                continue;
+            }
+            // (Views are 64 KiB aligned: a page shows whole at each other address.)
+            for (other, _) in at_aliases(page * PAGE, PAGE, &shown) {
+                if keepers_in(k, 0, other / PAGE, frame).0 {
+                    let before = parts.len();
+                    parts.extend(bits_of(other / PAGE, bits));
+                    alias += parts.len() - before;
+                }
             }
         }
     }
     if parts.is_empty() {
         return;
     }
-    count_source(src, parts.len() as u64);
+    count_source(src, (parts.len() - alias) as u64);
+    count_source(source::ALIAS, alias as u64);
     with_noted(|n| {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed) + 1;
         note_into(n, &parts, seq);
@@ -300,17 +416,24 @@ pub(crate) fn note_slots(runs: &[(usize, usize)]) {
         return;
     }
     let frame = crate::frame::current();
-    let kept: Vec<(usize, usize)> = {
+    // The same slots at other addresses showing their pages ([`views_on`]).
+    let shown = shown_for(runs.iter().copied().filter(|&(a, b)| a < b));
+    let elsewhere: Vec<(usize, usize)> =
+        runs.iter().filter(|&&(a, b)| a < b).flat_map(|&(a, b)| at_aliases(a, b - a, &shown)).map(|(a, n)| (a, a + n)).collect();
+    let (kept, alias): (Vec<(usize, usize)>, Vec<(usize, usize)>) = {
         let k = KEEPERS.read().unwrap_or_else(|e| e.into_inner());
         let Some(k) = k.as_ref() else {
             return;
         };
-        runs.iter().copied().filter(|&(a, b)| a < b && (a / PAGE..b.div_ceil(PAGE)).any(|p| keepers_in(k, 0, p, frame).0)).collect()
+        let kept_run = |&(a, b): &(usize, usize)| a < b && (a / PAGE..b.div_ceil(PAGE)).any(|p| keepers_in(k, 0, p, frame).0);
+        (runs.iter().copied().filter(kept_run).collect(), elsewhere.into_iter().filter(kept_run).collect())
     };
-    if kept.is_empty() {
+    if kept.is_empty() && alias.is_empty() {
         return;
     }
     count(stat::HEAP_EXACT, kept.iter().map(|r| (r.1 - r.0) as u64).sum());
+    count(stat::ALIAS_SLOTS, alias.iter().map(|r| (r.1 - r.0) as u64).sum());
+    let kept: Vec<(usize, usize)> = kept.into_iter().chain(alias).collect();
     with_noted(|n| {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed) + 1;
         for &(a, b) in &kept {
@@ -650,8 +773,10 @@ pub(crate) mod stat {
     pub(crate) const OLD_WOULD: usize = 15;
     pub(crate) const OLD_LANDED: usize = 16;
     pub(crate) const MISSED: usize = 17;
+    /// Heap slot bytes told at another address showing their pages.
+    pub(crate) const ALIAS_SLOTS: usize = 18;
     /// Then the 4 KiB parts noted, by source.
-    pub(crate) const SOURCES: usize = 18;
+    pub(crate) const SOURCES: usize = 19;
     pub(crate) const COUNT: usize = SOURCES + super::source::COUNT;
 }
 
@@ -800,6 +925,9 @@ fn say(secs: u64, frames: u64, keeper_pages: usize, notes_kept: usize) {
         submission_pages = per(src(SUBMISSION), 1.0),
         owner_pages = per(src(OWNER), 1.0),
         trip_wire_pages = per(src(TRIP_WIRE), 1.0),
+        remap_pages = per(src(REMAP), 1.0),
+        alias_pages = per(src(ALIAS), 1.0),
+        alias_slots_kb = per(d[stat::ALIAS_SLOTS], 1e3),
         landed_marked_kb = per(d[stat::LANDED_MARKED], 1e3),
         landed_own_only_kb = per(d[stat::LANDED_OWN], 1e3),
         landed_unkept_kb = per(d[stat::LANDED_UNKEPT], 1e3),
@@ -815,7 +943,8 @@ fn say(secs: u64, frames: u64, keeper_pages: usize, notes_kept: usize) {
         missed_by_home = if check { missed_by_home(frames) } else { "-".into() },
         "cpu newer direct (VICTORY_CPU_NEWER_DIRECT): a frame's average since the last line of take_cpu_newer: takes, MB \
          kept from refreshes, MB read (of it KB for noted heap slots), KB taken and sent, ms; 4 KiB parts read as noted \
-         and as not looked at lately; notes by source (heap slot KB, 4 KiB parts of the others); KB landed where another \
+         and as not looked at lately; notes by source (heap slot KB, 4 KiB parts of the others; with \
+         VICTORY_CPU_NEWER_DIRECT_VIEWS remaps, and parts and heap slot KB told at other addresses of the same pages); KB landed where another \
          copy keeps the memory (kept), where only the landing copy does, where none does, and KB a take left out as \
          landed; with VICTORY_CPU_NEWER_DIRECT_CHECK the old full compare's MB and ms, the KB it would take (of it, as \
          landings put them), and of the rest the KB outside what the take read (missed), by the copy's home"
@@ -982,5 +1111,20 @@ mod tests {
         assert_eq!(outside(&[(0, 50), (180, 320)], &read), [(0, 50), (200, 300)]);
         assert!(outside(&[(100, 200)], &read).is_empty());
         assert_eq!(outside(&[(50, 450)], &read), [(50, 100), (200, 300), (400, 450)]);
+    }
+    #[test]
+    fn a_note_is_told_at_the_other_addresses_of_its_pages() {
+        let p = 0x50_0000;
+        // Page p is shown at q and r too; page p + PAGE nowhere else.
+        let (q, r) = (0x90_0000, 0xa0_0000);
+        let shown = vec![(p, vec![q, r])];
+        assert_eq!(at_aliases(p + 0x100, 0x20, &shown), [(q + 0x100, 0x20), (r + 0x100, 0x20)]);
+        // Across into a page shown nowhere else: only its first part.
+        assert_eq!(at_aliases(p + PAGE - 0x10, 0x30, &shown), [(q + PAGE - 0x10, 0x10), (r + PAGE - 0x10, 0x10)]);
+        assert!(at_aliases(p + PAGE, 0x30, &shown).is_empty());
+        assert!(at_aliases(p - 0x30, 0x30, &shown).is_empty());
+        // Two pages, each with its own other address.
+        let shown = vec![(p, vec![q]), (p + PAGE, vec![r])];
+        assert_eq!(at_aliases(p + PAGE - 8, 16, &shown), [(q + PAGE - 8, 8), (r, 8)]);
     }
 }
