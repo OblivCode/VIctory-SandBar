@@ -338,8 +338,9 @@ pub(crate) fn direct_fence() {
 }
 
 /// `VICTORY_ARENA_DIRECT_CHECK=<N>` (off by default; a measurement, with
-/// `VICTORY_ARENA_DIRECT_WRITES=1`): one in `N` of DirectStorage's copies
-/// into a home has the whole home compared with the page in title memory
+/// `VICTORY_PAGES_ON_CARD=1`, `VICTORY_ARENA_DIRECT_WRITES` on or off: off,
+/// the copies of a plain write's notices are checked): one in `N` of
+/// DirectStorage's copies into a home has the whole home compared with the page in title memory
 /// right after, pages the card has written left out (only the home has what
 /// it wrote). Counted on the homes' line, in two parts: the bytes this write
 /// wrote (they must be the same: that is the copy itself), and the rest of
@@ -362,7 +363,7 @@ fn direct_check() -> u64 {
 fn direct_check_due() -> bool {
     static SEEN: AtomicU64 = AtomicU64::new(0);
     let n = direct_check();
-    n != 0 && direct_on() && SEEN.fetch_add(1, Relaxed).is_multiple_of(n)
+    n != 0 && asked() && SEEN.fetch_add(1, Relaxed).is_multiple_of(n)
 }
 
 /// [`direct_check`]'s counts, since the last line.
@@ -546,6 +547,7 @@ fn recheck() {
         if SAID.fetch_add(1, Relaxed) < 24 {
             let first = first.unwrap_or(0);
             let last = (0..PAGE).rev().find(|&i| ours[i] != title[i]).unwrap_or(first);
+            let shown = shown_line(l.ram & !(PAGE - 1));
             tracing::info!(
                 way = DS_PATHS[l.path],
                 section = format_args!("{:#x}", l.key.0),
@@ -556,10 +558,47 @@ fn recheck() {
                 last,
                 home = %hex(&ours, first),
                 title = %hex(&title, first),
+                shown = %shown,
                 "direct check (VICTORY_ARENA_DIRECT_CHECK): a home still differs from title memory 100 ms after a DirectStorage write, outside its bytes"
             );
         }
     }
+}
+
+/// Where the title shows the page at title address `page` now (that view
+/// and the page's others, at most 8), each marked `A` in the arena, `A*`
+/// there in a tile the card reads (the home), `D` with its block due
+/// (`crate::watch`'s `ARENA_DUE`: written through another view, not yet
+/// noted), `P` in the pool mirror; for the check's log.
+fn shown_line(page: usize) -> String {
+    let mut views = crate::inplace::pages_of(page);
+    if !views.contains(&page) {
+        views.push(page);
+    }
+    views.sort_unstable();
+    let arena = super::range();
+    let all = views.len();
+    let parts: Vec<String> = views
+        .into_iter()
+        .take(8)
+        .map(|at| {
+            let mut marks = String::new();
+            if arena.is_some_and(|(lo, hi)| (lo..hi).contains(&at)) {
+                marks.push('A');
+                if super::mirror::card_sees(at) {
+                    marks.push('*');
+                }
+                if crate::watch::arena_due_blocks(at, at + PAGE) != 0 {
+                    marks.push('D');
+                }
+            }
+            if super::mirror::in_pool(at) {
+                marks.push('P');
+            }
+            format!("{at:#x}{}{marks}", if marks.is_empty() { "" } else { " " })
+        })
+        .collect();
+    format!("{} view(s): [{}]", all, parts.join(", "))
 }
 
 /// DirectStorage's MB into homes a frame, by way ([`DS`]), and the check.
@@ -631,6 +670,15 @@ pub(crate) fn copy_in(at: usize, len: usize, by: &'static std::panic::Location<'
                     COUNTS[COPIED_BYTES].fetch_add((b - a) as u64, Relaxed);
                     let mut by_whom = BY.lock().unwrap_or_else(|e| e.into_inner());
                     *by_whom.entry((by.file(), by.line())).or_default() += (b - a) as u64;
+                    drop(by_whom);
+                    // `VICTORY_ARENA_DIRECT_CHECK` with the switch off: a
+                    // DirectStorage write's copy, checked as the direct one.
+                    if let Some(ds) = ds
+                        && direct_check_due()
+                    {
+                        let home = homes.heaps[h as usize].cpu + p as usize * PAGE;
+                        direct_compare(section, offset, home, page, a - page, b - a, ds);
+                    }
                 }
             }
         }
