@@ -73,6 +73,7 @@ pub(crate) fn check_on() -> bool {
 /// `XMemVirtualAlloc`): if it is the arena, it is uploaded on write from
 /// here on.
 pub fn arena_reserved(at: usize, len: usize, protect: u32) {
+    crate::rtcard::stale::placeholder(at, len, protect);
     if !upload_on() || len < SMALLEST || at == 0 {
         return;
     }
@@ -121,6 +122,12 @@ pub fn arena_reserved(at: usize, len: usize, protect: u32) {
         check = check_on(),
         "arena upload-on-write: the arena is neither guarded nor write-watched; the copies over it take what its writers tell (VICTORY_ARENA_UPLOAD=1)"
     );
+}
+
+/// Whether the arena upload-on-write took (from the guards, `watch::own`)
+/// is the one at `at`.
+pub(crate) fn taken_at(at: usize) -> bool {
+    at != 0 && AT.load(Ordering::Acquire) == at
 }
 
 /// The title freed or decommitted `[at, at + len)` (no length: the whole

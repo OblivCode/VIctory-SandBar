@@ -380,6 +380,15 @@ fn say() {
 /// - Refreshes kept for RT and card inputs, copies in the card's memory and
 ///   in the PC's apart; of the latter, a sample where title memory differs.
 /// - BLAS builds deferred past the frame's budget, and the most waiting.
+/// - Ray-tracing dispatches whose TLAS descriptor names another structure at
+///   the submission than at the record, and the TLASes bound a frame; TLAS
+///   table fills while BLAS refits wait past the budget (masked there).
+/// - Where RT's inputs live: each copy's allocation class (the card pool's
+///   front and the PC part behind it, the title's 1277 MiB write-combined
+///   pool, the 16 GiB arena, views of physical pages, other write-combined,
+///   cached, other), with the inputs and record-time reads, shader-written
+///   and differing bytes by class; every 600 frames the 10 copies RT read
+///   most.
 pub(crate) mod stale {
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -431,9 +440,135 @@ pub(crate) mod stale {
     /// BLAS requests deferred; the most waiting (a maximum, not a sum).
     pub(crate) const DEFERRED: usize = READS + 8;
     pub(crate) const WAITING: usize = READS + 9;
-    const ALL: usize = READS + 10;
+    /// TLAS root views bound from a descriptor at the record; of those, the
+    /// descriptor naming another console TLAS at the submission; distinct
+    /// TLASes bound, summed over frames; TLAS views made in descriptor heaps.
+    pub(crate) const TLAS_BOUND: usize = READS + 10;
+    pub(crate) const TLAS_MOVED: usize = READS + 11;
+    const TLAS_DISTINCT: usize = READS + 12;
+    pub(crate) const TLAS_HEAP_VIEWS: usize = READS + 13;
+    /// BLAS refits waiting at TLAS table fills (summed), and fills with any.
+    pub(crate) const REFITS_WAITING: usize = READS + 14;
+    pub(crate) const FILLS_REFITS: usize = READS + 15;
+    const ALL: usize = READS + 16;
 
     static COUNTS: [AtomicU64; ALL] = [const { AtomicU64::new(0) }; ALL];
+
+    /// Allocation classes of title memory a copy lies in.
+    pub(crate) const C_CARD_FRONT: usize = 0;
+    pub(crate) const C_CARD_BACK: usize = 1;
+    pub(crate) const C_POOL: usize = 2;
+    pub(crate) const C_ARENA_OWNED: usize = 3;
+    pub(crate) const C_ARENA: usize = 4;
+    pub(crate) const C_MAPPED: usize = 5;
+    pub(crate) const C_WC: usize = 6;
+    pub(crate) const C_CACHED: usize = 7;
+    pub(crate) const C_OTHER: usize = 8;
+    #[cfg(feature = "diagnostics")]
+    const CLASSES: [&str; 9] =
+        ["card_front", "card_back", "pool1277", "arena_owned", "arena", "mapped", "wc_other", "cached", "other"];
+    /// Per class: RT inputs refreshed (count, bytes, bytes a shader wrote
+    /// lately), record-time reads (count, bytes, shader-written, sampled,
+    /// differing).
+    pub(crate) const IN_N: usize = 0;
+    pub(crate) const IN_BYTES: usize = 1;
+    pub(crate) const IN_WROTE: usize = 2;
+    pub(crate) const REC_N: usize = 3;
+    pub(crate) const REC_BYTES: usize = 4;
+    pub(crate) const REC_WROTE: usize = 5;
+    pub(crate) const REC_SAMPLED: usize = 6;
+    pub(crate) const REC_DIFFER: usize = 7;
+    const CLASS_FIELDS: usize = 8;
+    static BY_CLASS: [AtomicU64; 9 * CLASS_FIELDS] = [const { AtomicU64::new(0) }; 9 * CLASS_FIELDS];
+
+    /// Adds `n` to `field` of `class`.
+    pub(crate) fn class_add(class: usize, field: usize, n: u64) {
+        if n != 0 {
+            BY_CLASS[class * CLASS_FIELDS + field].fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    /// The title's 1277 MiB pool (`XMemVirtualAlloc` of 0x4fd00000 bytes,
+    /// the first) and the arena (the first placeholder of 4 GiB or more with
+    /// GPU protection, as `crate::arena` takes it): `[start, end)`, 0 before.
+    static POOL: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    static ARENA: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    const POOL_BYTES: usize = 0x4fd0_0000;
+
+    /// The title allocated `[at, at + len)`: the pool, if it is the first of
+    /// its size.
+    pub(crate) fn allocated(at: usize, len: usize) {
+        if len == POOL_BYTES && at != 0 && POOL[0].compare_exchange(0, at as u64, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            POOL[1].store((at + len) as u64, Ordering::Release);
+        }
+    }
+
+    /// The title reserved a placeholder `[at, at + len)` with `protect`: the
+    /// arena, if it is the first big one with GPU protection.
+    pub(crate) fn placeholder(at: usize, len: usize, protect: u32) {
+        if protect & 0xf800 != 0
+            && len >= 4 << 30
+            && at != 0
+            && ARENA[0].compare_exchange(0, at as u64, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+        {
+            ARENA[1].store((at + len) as u64, Ordering::Release);
+        }
+    }
+
+    fn within(range: &[AtomicU64; 2], at: u64, len: u64) -> bool {
+        let lo = range[0].load(Ordering::Acquire);
+        lo != 0 && at >= lo && at.saturating_add(len) <= range[1].load(Ordering::Acquire)
+    }
+
+    /// Whether `[at, at + len)` lies in the 1277 MiB pool.
+    pub(crate) fn in_pool(at: u64, len: u64) -> bool {
+        within(&POOL, at, len)
+    }
+
+    /// Where the arena starts (0 before it is reserved).
+    pub(crate) fn arena_start() -> u64 {
+        ARENA[0].load(Ordering::Acquire)
+    }
+
+    /// Whether `[at, at + len)` lies in the arena.
+    pub(crate) fn in_arena(at: u64, len: u64) -> bool {
+        within(&ARENA, at, len)
+    }
+
+    /// The copies RT read since the last top list: by start, (bytes, class,
+    /// bytes read).
+    static TOP: std::sync::Mutex<Option<std::collections::HashMap<u64, (u64, usize, u64)>>> = std::sync::Mutex::new(None);
+
+    /// RT read `bytes` of the copy `[start, start + len)` of `class`.
+    pub(crate) fn top_add(start: u64, len: u64, class: usize, bytes: u64) {
+        let mut top = TOP.lock().unwrap_or_else(|e| e.into_inner());
+        let e = top.get_or_insert_with(Default::default).entry(start).or_insert((len, class, 0));
+        e.2 += bytes;
+    }
+
+    /// The TLASes bound this frame (the frame, their console addresses).
+    static BOUND: std::sync::Mutex<(u64, Vec<u64>)> = std::sync::Mutex::new((u64::MAX, Vec::new()));
+
+    /// A dispatch binds console TLAS `va` (recorded now).
+    pub(crate) fn tlas_bound(va: u64) {
+        if !on() {
+            return;
+        }
+        let now = super::now();
+        let mut bound = BOUND.lock().unwrap_or_else(|e| e.into_inner());
+        if bound.0 != now {
+            let distinct = bound.1.len() as u64;
+            *bound = (now, Vec::new());
+            drop(bound);
+            add(TLAS_DISTINCT, distinct);
+            bound = BOUND.lock().unwrap_or_else(|e| e.into_inner());
+        }
+        if !bound.1.contains(&va) {
+            bound.1.push(va);
+        }
+        drop(bound);
+        add(TLAS_BOUND, 1);
+    }
 
     /// The index of `field` of reads of `kind`.
     pub(crate) const fn read(kind: usize, field: usize) -> usize {
@@ -515,6 +650,72 @@ pub(crate) mod stale {
                 per(DEFERRED),
                 c[WAITING],
             );
+            tracing::info!(
+                frames,
+                "hardware RT stale stats, TLAS: root views bound {} a frame, descriptor naming another TLAS at the submission {}, \
+                 distinct TLASes bound {} a frame, TLAS views made in heaps {}; BLAS refits waiting at table fills {} (fills \
+                 with any {}; masked in the table, not their old pose)",
+                per(TLAS_BOUND),
+                per(TLAS_MOVED),
+                per(TLAS_DISTINCT),
+                per(TLAS_HEAP_VIEWS),
+                per(REFITS_WAITING),
+                per(FILLS_REFITS),
+            );
+            let k: [u64; 9 * CLASS_FIELDS] = std::array::from_fn(|i| BY_CLASS[i].swap(0, Ordering::Relaxed));
+            let classes: Vec<String> = CLASSES
+                .iter()
+                .enumerate()
+                .filter(|(c, _)| k[c * CLASS_FIELDS..(c + 1) * CLASS_FIELDS].iter().any(|&v| v != 0))
+                .map(|(c, name)| {
+                    let at = |field: usize| k[c * CLASS_FIELDS + field] as f64 / f;
+                    format!(
+                        "{name}: inputs {:.1} {:.1} KB (shader-written {:.1} KB), record reads {:.1} {:.1} KB (shader-written {:.1} KB, \
+                         sampled {:.1} KB, differ {:.1} KB)",
+                        at(IN_N),
+                        at(IN_BYTES) / 1024.0,
+                        at(IN_WROTE) / 1024.0,
+                        at(REC_N),
+                        at(REC_BYTES) / 1024.0,
+                        at(REC_WROTE) / 1024.0,
+                        at(REC_SAMPLED) / 1024.0,
+                        at(REC_DIFFER) / 1024.0,
+                    )
+                })
+                .collect();
+            tracing::info!(
+                frames,
+                "hardware RT stale stats, where RT's inputs live (a frame's average): {}",
+                classes.join("; ")
+            );
+            // Every 600 frames: the copies read most.
+            static TOP_SINCE: AtomicU64 = AtomicU64::new(0);
+            let top_since = TOP_SINCE.load(Ordering::Relaxed);
+            if top_since == 0 {
+                TOP_SINCE.store(now, Ordering::Relaxed);
+            } else if now.saturating_sub(top_since) >= 600 {
+                let top_frames = (now - top_since) as f64;
+                TOP_SINCE.store(now, Ordering::Relaxed);
+                let taken = TOP.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+                let mut all: Vec<(u64, (u64, usize, u64))> = taken.into_iter().collect();
+                all.sort_unstable_by_key(|a| std::cmp::Reverse(a.1.2));
+                let lines: Vec<String> = all
+                    .iter()
+                    .take(10)
+                    .map(|&(start, (len, class, read))| {
+                        format!(
+                            "{start:#x}+{len:#x} {} {:.2} MB/frame",
+                            CLASSES[class],
+                            read as f64 / top_frames / (1 << 20) as f64
+                        )
+                    })
+                    .collect();
+                tracing::info!(
+                    copies = all.len(),
+                    "hardware RT stale stats, the 10 copies RT read most over {top_frames} frames: {}",
+                    lines.join("; ")
+                );
+            }
         }
     }
 }

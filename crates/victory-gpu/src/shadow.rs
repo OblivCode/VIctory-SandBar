@@ -61,6 +61,9 @@ pub(crate) struct Shadow {
     /// What shaders wrote of the copy lately and which of it hardware RT
     /// reads: kept from refreshes (`VICTORY_HWRT_CARD_INPUTS`, [`crate::rtcard`]).
     rtcard: crate::rtcard::Marks,
+    /// `VICTORY_HWRT_STALE_STATS`: the allocation class of title memory the
+    /// copy lies in, plus one (0: not found yet; [`Shadow::stale_class`]).
+    stale_class: AtomicU8,
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
     /// each, that what shaders wrote was put into since a refresh last looked
     /// at them ([`Shadow::take_landed`]); empty until then.
@@ -6021,7 +6024,10 @@ impl Shadow {
     /// and those where title memory differs from the copy (its CPU side in
     /// the card's memory, the copy itself in the PC's). Nothing of a copy in
     /// place (title memory is the copy).
+    /// Each part's (or the copy's own) counts are also added to its
+    /// allocation class ([`Shadow::stale_class`]) as a record-time read.
     pub(crate) fn stale_probe(&self, address: u64, len: u64) -> (usize, usize, usize) {
+        use crate::rtcard::stale::{REC_BYTES, REC_DIFFER, REC_N, REC_SAMPLED, REC_WROTE, class_add};
         if !self.parts.is_empty() {
             let mut sum = (0, 0, 0);
             for (part, at, n) in self.in_parts(address, len) {
@@ -6030,7 +6036,10 @@ impl Shadow {
             }
             return sum;
         }
+        let class = self.stale_class();
         let to = address.saturating_add(len).min(self.start + self.len);
+        class_add(class, REC_N, 1);
+        class_add(class, REC_BYTES, to.saturating_sub(address));
         if self.place.is_some() || self.data.is_null() || address < self.start || address >= to {
             return (0, 0, 0);
         }
@@ -6038,10 +6047,77 @@ impl Shadow {
         let wrote = self.rtcard.wrote_lately(from, to);
         let end = to.min(from + crate::rtcard::stale::SAMPLE);
         let differ = self.with_title(from, end, |title, held| crate::rtcard::stale::differing(title, held));
+        class_add(class, REC_WROTE, wrote as u64);
+        class_add(class, REC_SAMPLED, (end - from) as u64);
+        class_add(class, REC_DIFFER, differ as u64);
         (wrote, end - from, differ)
     }
 
+    /// `VICTORY_HWRT_STALE_STATS`: an input of an RT build, refreshed at the
+    /// submission (`refresh_rt`): counted by the allocation class of each
+    /// part, with the bytes a shader wrote lately, and for the top list.
+    fn stale_input(&self, address: u64, len: u64) {
+        use crate::rtcard::stale::{IN_BYTES, IN_N, IN_WROTE, class_add, top_add};
+        if !self.parts.is_empty() {
+            for (part, at, n) in self.in_parts(address, len) {
+                part.stale_input(at, n);
+            }
+            return;
+        }
+        let class = self.stale_class();
+        let to = address.saturating_add(len).min(self.start + self.len);
+        let bytes = to.saturating_sub(address);
+        class_add(class, IN_N, 1);
+        class_add(class, IN_BYTES, bytes);
+        if self.place.is_none() && bytes > 0 {
+            class_add(class, IN_WROTE, self.rtcard.wrote_lately(address as usize, to as usize) as u64);
+        }
+        top_add(self.start, self.len, class, bytes);
+    }
+
+    /// `VICTORY_HWRT_STALE_STATS`: the allocation class of the title memory
+    /// the copy lies in ([`crate::rtcard::stale`]), found once.
+    fn stale_class(&self) -> usize {
+        use crate::rtcard::stale::{
+            C_ARENA, C_ARENA_OWNED, C_CACHED, C_CARD_BACK, C_CARD_FRONT, C_MAPPED, C_OTHER, C_POOL, C_WC, arena_start, in_arena,
+            in_pool,
+        };
+        let known = self.stale_class.load(Ordering::Relaxed);
+        if known != 0 {
+            return usize::from(known - 1);
+        }
+        let (at, len) = (self.start, self.len);
+        let class = if crate::cardpool::in_front(at, len) {
+            C_CARD_FRONT
+        } else if crate::cardpool::in_reservation(at, len) {
+            C_CARD_BACK
+        } else if in_pool(at, len) {
+            C_POOL
+        } else if in_arena(at, len) {
+            if crate::arena::taken_at(arena_start() as usize) { C_ARENA_OWNED } else { C_ARENA }
+        } else {
+            use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a query of an address, into a local of the right size.
+            let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            if got != 0 && info.Type == MEM_MAPPED {
+                C_MAPPED
+            } else if is_write_combined(at, len) {
+                C_WC
+            } else if got != 0 && info.Type == MEM_PRIVATE {
+                C_CACHED
+            } else {
+                C_OTHER
+            }
+        };
+        self.stale_class.store(class as u8 + 1, Ordering::Relaxed);
+        class
+    }
+
     pub(crate) fn refresh_rt(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        if crate::rtcard::stale::on() {
+            self.stale_input(address, len);
+        }
         if crate::rtcard::tracking() {
             let who = std::ptr::from_ref(list) as usize;
             if self.parts.is_empty() {
@@ -6162,6 +6238,7 @@ impl Shadow {
             parts: Vec::new(),
             card_seen: AtomicU64::new(u64::MAX),
             rtcard: Default::default(),
+            stale_class: AtomicU8::new(0),
         }
     }
 

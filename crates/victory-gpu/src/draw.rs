@@ -3128,6 +3128,31 @@ impl State {
                             .iter()
                             .find(|&&(s, _, _)| s == slot)
                             .map_or(0, |&(_, table, dword)| self.view_address(compute, table, dword));
+                        // `VICTORY_HWRT_STALE_STATS`: the descriptor read
+                        // again at the submission.
+                        if crate::rtcard::stale::on() {
+                            crate::rtcard::stale::tlas_bound(console_va);
+                            let handle = t
+                                .host
+                                .ray_queries
+                                .tlas_srvs
+                                .iter()
+                                .find(|&&(s, _, _)| s == slot)
+                                .and_then(|&(_, table, dword)| match self.roots_ref(compute).get(usize::from(table)) {
+                                    Some(&Root::Table(table)) => Some(table + u64::from(dword) * 4),
+                                    _ => None,
+                                });
+                            if let Some(handle) = handle {
+                                list.at_submit(move || {
+                                    let now = crate::descriptor::view(handle)
+                                        .and_then(|view| crate::descriptor::host::view_address(&view))
+                                        .unwrap_or(0);
+                                    if now != console_va {
+                                        crate::rtcard::stale::add(crate::rtcard::stale::TLAS_MOVED, 1);
+                                    }
+                                });
+                            }
+                        }
                         let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
                         if gpu == 0 {
                             once!(slot, "a ray query without hardware ray tracing on: the dispatch is dropped");

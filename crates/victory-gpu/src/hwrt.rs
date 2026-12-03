@@ -1305,6 +1305,11 @@ impl<T> Backlog<T> {
         self.items.contains_key(&key)
     }
 
+    /// How many of `job` wait.
+    fn count(&self, job: BlasJob) -> usize {
+        self.items.values().filter(|w| w.job == job).count()
+    }
+
     fn keys(&self) -> impl Iterator<Item = u64> + '_ {
         self.order.iter().copied()
     }
@@ -2765,11 +2770,15 @@ impl HwRtManager {
     /// those whose structure in `as_map` (as recorded) is another, and those
     /// not in it.
     fn stale_table(&self) {
-        use crate::rtcard::stale::{AHEAD, FILLS, GONE, NAMED, add};
-        let mut masked: std::collections::HashSet<u64> = {
+        use crate::rtcard::stale::{AHEAD, FILLS, FILLS_REFITS, GONE, NAMED, REFITS_WAITING, add};
+        let (mut masked, refits): (std::collections::HashSet<u64>, usize) = {
             let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            queue.waiting.keys().collect()
+            (queue.waiting.keys().collect(), queue.waiting.count(BlasJob::Refit))
         };
+        // Refits deferred past `REFITS_PER_FRAME`: masked in this table
+        // (`table_entries`), not given their old structure.
+        add(REFITS_WAITING, refits as u64);
+        add(FILLS_REFITS, u64::from(refits > 0));
         masked.extend(self.lru.lock().unwrap_or_else(|e| e.into_inner()).evicted.keys().copied());
         let shown: Vec<(u64, u64)> = {
             let shown = self.shown.read().unwrap_or_else(|e| e.into_inner());
