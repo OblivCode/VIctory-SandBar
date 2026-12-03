@@ -182,6 +182,12 @@ fn build() -> [u8; 32] {
         if std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1") {
             bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=1");
             bytes.push(0);
+            // And infinities held to ±65504 by it (`VICTORY_NAN_SCRUB_INF_CLAMP=1`),
+            // only while on: without the scrub it changes nothing.
+            if std::env::var_os("VICTORY_NAN_SCRUB_INF_CLAMP").is_some_and(|v| v == "1") {
+                bytes.extend_from_slice(b"VICTORY_NAN_SCRUB_INF_CLAMP=1");
+                bytes.push(0);
+            }
         }
         // And the running minimum of hit distances kept below the committed
         // hit (`VICTORY_HWRT_MIN_T=1`), only while it is on, as above.
@@ -1075,6 +1081,8 @@ mod tests {
             "VICTORY_HW_RT_LIFT",
             // Keyed only when on, as VICTORY_EARLY_DEPTH.
             "VICTORY_HWRT_MIN_T",
+            // Keyed only when on with VICTORY_NAN_SCRUB=1 (it changes nothing without).
+            "VICTORY_NAN_SCRUB_INF_CLAMP",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,
