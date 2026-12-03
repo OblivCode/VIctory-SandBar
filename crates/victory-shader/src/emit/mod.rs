@@ -349,6 +349,13 @@ pub fn hw_rt_lift() -> bool {
     *ON.get_or_init(|| !std::env::var_os("VICTORY_HW_RT_LIFT").is_some_and(|v| v == "0"))
 }
 
+/// `VICTORY_HWRT_MIN_T=1` (off by default): a lifted ray query's running
+/// minimum of hit distances is kept only below the committed hit (Darner
+/// 33ceb0a). Part of the translation: the shader cache keys on it while on.
+pub fn hw_rt_min_t() -> bool {
+    lower::rayquery::min_t_clamp()
+}
+
 /// What became of a compute program's ray queries with [`hw_rt`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RayQueries {

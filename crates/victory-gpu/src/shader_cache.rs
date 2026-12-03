@@ -183,6 +183,12 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=1");
             bytes.push(0);
         }
+        // And the running minimum of hit distances kept below the committed
+        // hit (`VICTORY_HWRT_MIN_T=1`), only while it is on, as above.
+        if victory_shader::emit::hw_rt_min_t() {
+            bytes.extend_from_slice(b"VICTORY_HWRT_MIN_T=1");
+            bytes.push(0);
+        }
         // And sampled-slot marks (`VICTORY_SAMPLED_MARKS=1`): shaders translated
         // with root UAV `u251` (`SLOT_SAMPLED`) must never be served when the
         // switch is off, or `draw` leaves the root UAV unbound and the GPU faults.
@@ -1067,6 +1073,8 @@ mod tests {
             "VICTORY_HW_RT",
             // Keyed only when 0 and hardware ray tracing is on (no loop lifted).
             "VICTORY_HW_RT_LIFT",
+            // Keyed only when on, as VICTORY_EARLY_DEPTH.
+            "VICTORY_HWRT_MIN_T",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,
@@ -1094,6 +1102,8 @@ mod tests {
             "VICTORY_REQUIRE_HW_GPU",
             // (the lane-exact model's tests: where the console programs are)
             "VICTORY_EXACT64_SHADERS",
+            // (a ray query test's: where a console program is)
+            "VICTORY_HWRT_SHADER",
         ];
         let read: Vec<&str> = victory_shader::emit::SWITCHES.split(',').filter(|s| !s.is_empty()).collect();
         assert!(read.contains(&"VICTORY_WAVE_WIDE"), "the translator's switches are listed: {read:?}");
