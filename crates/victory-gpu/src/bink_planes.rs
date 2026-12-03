@@ -136,8 +136,9 @@ fn stamp() -> u64 {
 /// Counts since the last line: bytes of decoded frames left to the PC's
 /// memory, bytes told for the copy; uploads from the PC's memory recorded,
 /// their bytes, uploads left out (no frame since); planes opened, refused;
-/// movie textures filled from title memory after all.
-static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// movie textures filled from title memory after all; row parts gathered;
+/// bytes told decoded that are no plane of the movie's, left out.
+static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 const FROM_RAM: usize = 0;
 const COPIED: usize = 1;
 const UPLOADS: usize = 2;
@@ -147,6 +148,7 @@ const OPENED: usize = 5;
 const REFUSED: usize = 6;
 const TEXTURES_OTHERWISE: usize = 7;
 const GATHERED: usize = 8;
+const NOT_PLANES: usize = 9;
 
 /// The title registered `movie`'s frame planes, `(address, bytes)` each,
 /// with `BinkRegisterFrameBuffers` (`victory-hle`'s `bink`).
@@ -301,8 +303,20 @@ pub fn closed(movie: usize) {
 /// copied). `false`: the caller tells the plane written (`len` bytes), to be
 /// copied as before.
 pub fn decoded(movie: usize, at: usize, len: usize) -> bool {
-    let plane = PLANES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.movie == movie && p.at == at).cloned();
+    let (plane, movie_known) = {
+        let all = PLANES.lock().unwrap_or_else(|e| e.into_inner());
+        (all.iter().find(|p| p.movie == movie && p.at == at).cloned(), all.iter().any(|p| p.movie == movie))
+    };
     match plane {
+        // Not a plane of a movie whose planes were read exactly from its
+        // frame sets: `victory-hle`'s `bink` takes more, reading on past
+        // the frame sets (a pointer of the DLL's own, 0x9073302d0 in run
+        // bink-B2-ram, 33 KB "pitch", 72 MB told written at each frame).
+        // Nothing decodes into it: not told.
+        None if on() && movie_known => {
+            COUNTS[NOT_PLANES].fetch_add(len as u64, Relaxed);
+            true
+        }
         Some(p) if p.ram.is_some() && !p.spoiled.load(Relaxed) => {
             p.generation.store(stamp(), Relaxed);
             COUNTS[FROM_RAM].fetch_add(p.len as u64, Relaxed);
@@ -732,7 +746,7 @@ fn say(plane: &Plane, kind: usize, line: impl FnOnce() -> String) {
 /// The part of the mirror's line: the planes' MB a frame read from the PC's
 /// memory and copied.
 pub(crate) fn line(frames: f64) -> String {
-    let c: [u64; 9] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+    let c: [u64; 10] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     let per = |n: u64| n as f64 / frames.max(1.0);
     let mb = |n: u64| n as f64 / 1e6 / frames.max(1.0);
     let [unguarded, faults, refused, skipped, opened] = crate::watch::unwatched_counts();
@@ -743,7 +757,7 @@ pub(crate) fn line(frames: f64) -> String {
     format!(
         "; Bink planes (VICTORY_BINK_FROM_RAM {}): {open} in the PC's memory now ({spoiled} of them read over the mirror too, copied), {} opened and {} refused since; \
          a frame {:.2} MB decoded read from the PC's memory, {:.2} MB decoded told for the copy into the homes; {:.1} uploads from the PC's memory ({:.2} MB the card read), \
-         {:.1} left out (no frame since), {:.1} movie textures filled from title memory after all, {:.1} row parts gathered across runs; \
+         {:.1} left out (no frame since), {:.1} movie textures filled from title memory after all, {:.1} row parts gathered across runs, {:.2} MB told decoded that is no plane left out; \
          {unguarded} plane pages out of the write guards, {faults} guard faults at them, {refused} guards asked over them and not put, \
          {skipped} arena blocks of them left out of the cover and due notes, {opened} blocks opened when they were left out",
         if on() { "on" } else { "off" },
@@ -756,6 +770,7 @@ pub(crate) fn line(frames: f64) -> String {
         per(c[UNCHANGED]),
         per(c[TEXTURES_OTHERWISE]),
         per(c[GATHERED]),
+        mb(c[NOT_PLANES]),
     )
 }
 
