@@ -3611,7 +3611,10 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
                     | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0))
                 == 0
             && crate::gpudetile::detiler().is_some() => {
-            let gpu = crate::arena::mirror::texture(memory as u64, layout.size);
+            // Only the levels read from `first` on (`read`): a streamed texture's memory holds
+            // its small levels alone, and its whole size reaches over what lies past them (a
+            // Bink plane taken for one the mirror reads, 2026-12-03).
+            let gpu = crate::arena::mirror::texture(memory as u64, read as u64);
             (gpu, gpu.is_some())
         }
         card => (card, false),
@@ -3686,7 +3689,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     let ram_why: u8 = 0;
     // `VICTORY_BINK_READS=1`: a texture over a Bink plane, and how it is read.
     #[cfg(windows)]
-    crate::bink_planes::texture_made(memory as usize, layout.size as usize, || {
+    crate::bink_planes::texture_made(memory as usize, read, || {
         format!(
             "{}x{} f{} levels {} flags {:#x}, title pitch {} bytes, host pitch {}, {}",
             d.Width,
