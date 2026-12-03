@@ -1026,6 +1026,49 @@ fn page_file(dir: &Path) -> io::Result<File> {
     ))
 }
 
+/// `VICTORY_WC_SECTIONS_COMMIT=1` (off by default): the pagefile sections
+/// of physical pages are made with `SEC_COMMIT` on Windows too, so that
+/// Direct3D can open one whole as a heap (`OpenExistingHeapFromFileMapping`
+/// refuses `SEC_RESERVE` with `E_INVALIDARG`) and the card read the pages
+/// the title maps at its write-combined addresses in place, with no CPU
+/// read of them (`victory_gpu::inplace`'s adapter test
+/// `a_committed_section_is_the_cards_memory_for_views_at_several_addresses`).
+/// Off: `SEC_RESERVE`, each view committed as it is mapped, as before.
+///
+/// Every such section, not only the write-combined ones: write-combining is
+/// the protection of the address a page is mapped at, not of the page, and
+/// the same pages are shown both ways (the title's 3977 MB section is one
+/// cached view of itself and the pages behind single 64 KiB views
+/// elsewhere). The price is the commit charge of the pages the title never
+/// maps, taken when the section is made rather than at the first mapping;
+/// a run of the city save (2026-12-03) made 4 sections of 4679 MB, the
+/// biggest mapped whole at once. A section the system refuses so (commit
+/// limit) is made reserved, as before. Not under Wine (its sections are
+/// committed already) nor for file-backed sections.
+fn wc_sections_commit() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = std::env::var_os("VICTORY_WC_SECTIONS_COMMIT").is_some_and(|v| v == "1");
+        if on && !on_wine() {
+            tracing::info!("physical pages: sections made committed whole (VICTORY_WC_SECTIONS_COMMIT=1)");
+        }
+        on
+    });
+    *ON
+}
+
+/// The kind of section [`Section::new`] makes: none for a file's mapping;
+/// committed under Wine (where it is a sparse file already) or when asked
+/// ([`wc_sections_commit`]); else reserved, committed view by view.
+fn section_kind(file_backed: bool, wine: bool, commit_whole: bool) -> u32 {
+    if file_backed {
+        0
+    } else if wine || commit_whole {
+        SEC_COMMIT
+    } else {
+        SEC_RESERVE
+    }
+}
+
 /// Trace backing-section lifetimes without logging individual page mappings.
 fn trace_sections() -> bool {
     static ON: LazyLock<bool> =
@@ -1051,6 +1094,12 @@ struct Section {
 
 impl Section {
     fn new(size: usize, pages: usize, dir: Option<&Path>) -> io::Result<Self> {
+        Self::made(size, pages, dir, wc_sections_commit())
+    }
+
+    /// [`Section::new`]; `commit_whole`: a pagefile section is asked for
+    /// committed on Windows too ([`wc_sections_commit`]).
+    fn made(size: usize, pages: usize, dir: Option<&Path>, commit_whole: bool) -> io::Result<Self> {
         let backing = if let Some(dir) = dir {
             let file = page_file(dir)?;
             let mut returned = 0;
@@ -1078,27 +1127,31 @@ impl Section {
         // Wine already implements a committed pagefile section as a sparse
         // file. On Windows, reserve pagefile-backed sections until mapped.
         // A real file mapping takes neither SEC_COMMIT nor SEC_RESERVE.
-        let flags = if backing.is_some() {
-            0
-        } else if on_wine() {
-            SEC_COMMIT
-        } else {
-            SEC_RESERVE
+        let mut flags = section_kind(backing.is_some(), on_wine(), commit_whole);
+        let make = |flags: u32| {
+            // SAFETY: an unnamed section of our file, or the system pagefile
+            // as before. The File remains owned by this Section on success.
+            unsafe {
+                CreateFileMappingW(
+                    backing
+                        .as_ref()
+                        .map_or(INVALID_HANDLE_VALUE, AsRawHandle::as_raw_handle),
+                    std::ptr::null(),
+                    PAGE_READWRITE | flags,
+                    (size as u64 >> 32) as u32,
+                    size as u32,
+                    std::ptr::null(),
+                )
+            }
         };
-        // SAFETY: an unnamed section of our file, or the system pagefile as
-        // before. The File remains owned by this Section on success.
-        let handle = unsafe {
-            CreateFileMappingW(
-                backing
-                    .as_ref()
-                    .map_or(INVALID_HANDLE_VALUE, AsRawHandle::as_raw_handle),
-                std::ptr::null(),
-                PAGE_READWRITE | flags,
-                (size as u64 >> 32) as u32,
-                size as u32,
-                std::ptr::null(),
-            )
-        };
+        let mut handle = make(flags);
+        // Asked for committed and refused (the commit limit): reserved, as
+        // without the switch.
+        if handle.is_null() && commit_whole && flags == SEC_COMMIT && backing.is_none() && !on_wine() {
+            tracing::warn!(bytes = size, error = %io::Error::last_os_error(), "a committed section of physical pages refused: made reserved (VICTORY_WC_SECTIONS_COMMIT)");
+            flags = SEC_RESERVE;
+            handle = make(flags);
+        }
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -1566,7 +1619,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // a mapping call, which takes them.
     drop(table);
     if trace_sections() {
-        tracing::info!(section = section.handle as usize, first_page = first, pages = n, "xmem physical pages allocated");
+        tracing::info!(section = section.handle as usize, first_page = first, pages = n, committed_whole = !section.reserved, "xmem physical pages allocated");
     }
     for index in 0..n {
         // SAFETY: the title passes room for `n` page numbers.
@@ -5205,6 +5258,57 @@ mod tests {
         assert_eq!(free_run([], PAGE_LIMIT - FIRST_PAGE + FRAMES), None);
         let p = free_run([PAGE_LIMIT - FRAMES], FRAMES).unwrap();
         assert_eq!((p >> 4 & 0x1f_ffff) << 4, p);
+    }
+
+    #[test]
+    fn sections_are_committed_whole_only_when_asked_or_under_wine() {
+        assert_eq!(section_kind(true, false, true), 0);
+        assert_eq!(section_kind(true, true, false), 0);
+        assert_eq!(section_kind(false, true, false), SEC_COMMIT);
+        assert_eq!(section_kind(false, false, true), SEC_COMMIT);
+        assert_eq!(section_kind(false, false, false), SEC_RESERVE);
+    }
+
+    /// A section asked for committed (`VICTORY_WC_SECTIONS_COMMIT`) needs no
+    /// commit of its views: a view of ours is committed as it is mapped, and
+    /// a second view shows what the first wrote. One made as before is not.
+    #[test]
+    fn a_section_made_committed_has_its_views_committed_from_the_start() {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile, VirtualQuery};
+        let state = |at: *const c_void| {
+            // SAFETY: plain data; zero is a valid value.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: our own process and a sized structure.
+            unsafe { VirtualQuery(at, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            info.State
+        };
+        for commit_whole in [true, false] {
+            let section = Section::made(2 * PAGE, 2, None, commit_whole).unwrap();
+            assert_eq!(section.reserved, !(commit_whole || on_wine()));
+            // SAFETY: views of our own section, unmapped below.
+            let (one, two) = unsafe {
+                (
+                    MapViewOfFile(section.handle, FILE_MAP_WRITE, 0, 0, 2 * PAGE),
+                    MapViewOfFile(section.handle, FILE_MAP_WRITE, 0, PAGE as u32, PAGE),
+                )
+            };
+            assert!(!one.Value.is_null() && !two.Value.is_null());
+            let committed = state(one.Value) == MEM_COMMIT;
+            assert_eq!(committed, commit_whole || on_wine());
+            if committed {
+                // SAFETY: committed bytes of our views; the second shows the
+                // first's second page.
+                unsafe {
+                    one.Value.cast::<u8>().add(PAGE + 5).write(0x5a);
+                    assert_eq!(two.Value.cast::<u8>().add(5).read(), 0x5a);
+                }
+            }
+            // SAFETY: our views.
+            unsafe {
+                UnmapViewOfFile(two);
+                UnmapViewOfFile(one);
+            }
+        }
     }
 
     fn files_in(dir: &Path) -> usize {
