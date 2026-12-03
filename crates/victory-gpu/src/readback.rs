@@ -46,7 +46,7 @@
 //!
 //! **Targeted copy-back** (`VICTORY_BACK_TARGETED=1`, off by default; with
 //! `VICTORY_NO_GUARDS=1` and card inputs for all shader writes,
-//! `VICTORY_HWRT_CARD_INPUTS_ALL=1`, else it does nothing). The same sample
+//! `VICTORY_CARD_INPUTS_ALL`, on by default with `VICTORY_HW_RT=1`; else it does nothing). The same sample
 //! learns which destinations the title reads. Until it is known, a
 //! destination is copied back as before. One that was sampled unread
 //! [`learn`] times (pages landed again untouched) and never touched by the
@@ -104,7 +104,7 @@ pub(crate) fn targeted_on() -> bool {
         if asked && !can {
             tracing::warn!(
                 "VICTORY_BACK_TARGETED: needs VICTORY_NO_GUARDS=1 and card inputs for all shader writes \
-                 (VICTORY_HWRT_CARD_INPUTS_ALL=1): everything is copied back as before"
+                 (VICTORY_CARD_INPUTS_ALL, on by default with VICTORY_HW_RT=1): everything is copied back as before"
             );
         }
         asked && can
