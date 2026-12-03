@@ -8549,6 +8549,10 @@ impl Shadow {
         let base = from - self.start as usize;
         let runs = self.with_title(from, to, |title, held| word_runs_and_update(from, title, held));
         let taken: usize = runs.iter().map(|r| r.1).sum();
+        #[cfg(feature = "diagnostics")]
+        if crate::writers::on() {
+            crate::writers::compared((self.start, self.len), from, to, &runs, || self.census_facts().home == crate::unwatch::home::WC_VIEW);
+        }
         if !runs.is_empty() {
             self.changed_runs(runs.iter().map(|&(a, n)| (base + a, base + a + n)));
             self.card_changed_runs(runs.iter().map(|&(a, n)| (base + a, base + a + n)));

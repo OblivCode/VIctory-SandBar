@@ -73,6 +73,11 @@
 //! declared bytes, often thousands of times what changed (the pool mirror
 //! line: ~12-14 GB a frame declared in the 1277 MB pool, ~2.8 MB changed).
 //! Dropping their compare needs exact write ranges first.
+//!
+//! The writer census (`crate::writers`, `VICTORY_WRITER_CENSUS=1`) keeps its
+//! sampled pages here too, marked as its own: the same handler, and the same
+//! opening around our own reads and writes, the kernel's and the guards';
+//! this census does not count them.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -309,12 +314,18 @@ pub(crate) fn state_cell(key: Key, facts: impl FnOnce() -> Facts) -> Arc<AtomicU
 
 /// A sampled page: the protection it had, the frame it was made no-access
 /// in, its destination, whether it is a trip-wire of one left on the card.
+/// `writer`: a page of the writer census (`crate::writers`, its key the
+/// copy's range), which this census does not count; `armed`: the
+/// protection it has while it is here (no-access, or, for the writer
+/// census's page the title read, read-only: its writes still fault).
 #[derive(Clone, Copy)]
-struct Trap {
+pub(crate) struct Trap {
     old: u32,
     frame: u64,
-    key: Key,
+    pub(crate) key: Key,
     left: bool,
+    writer: bool,
+    armed: u32,
 }
 
 static TRAPS: Mutex<BTreeMap<usize, Trap>> = Mutex::new(BTreeMap::new());
@@ -339,14 +350,17 @@ fn query(at: usize) -> Option<(u32, usize)> {
 }
 
 /// Page `page` gets `old` back if it is no-access still; whether it was.
-fn open(page: usize, old: u32) -> bool {
+/// A writer census page is given it back unasked: such pages are taken
+/// only with no guards about, so none but this file changes them while
+/// they are kept here (memory that changes forgets them first).
+fn open(page: usize, trap: &Trap) -> bool {
     let at = page * PAGE;
-    if query(at).is_none_or(|q| q.0 != PAGE_NOACCESS) {
+    if !trap.writer && query(at).is_none_or(|q| q.0 != PAGE_NOACCESS) {
         return false;
     }
     let mut was = 0;
     // SAFETY: a committed page of title memory, given back what it had.
-    unsafe { VirtualProtect(at as *const _, PAGE, old, &mut was) != 0 }
+    unsafe { VirtualProtect(at as *const _, PAGE, trap.old, &mut was) != 0 }
 }
 
 /// Whether page `page` may be made no-access: no guard holds its block,
@@ -395,7 +409,7 @@ fn trap(pages: &[usize], key: Key, left: bool) -> u64 {
         // each its protection back at its first touch.
         if old != PAGE_NOACCESS && unsafe { VirtualProtect((first * PAGE) as *const _, n * PAGE, PAGE_NOACCESS, &mut was) } != 0 {
             for page in first..first + n {
-                t.insert(page, Trap { old, frame, key, left });
+                t.insert(page, Trap { old, frame, key, left, writer: false, armed: PAGE_NOACCESS });
             }
             made += n as u64;
         }
@@ -425,6 +439,7 @@ pub(crate) enum Who {
 /// left on the card that the title or the kernel touched is copied back
 /// from now on, and the rest of its trip-wire is taken away.
 fn touched(opened: Vec<(usize, Trap)>, who: Who) {
+    let opened = writers_apart(opened, who);
     if opened.is_empty() {
         return;
     }
@@ -482,10 +497,24 @@ fn touched(opened: Vec<(usize, Trap)>, who: Who) {
         let pages: Vec<(usize, Trap)> = t.iter().filter(|(_, tr)| back.contains(&tr.key)).map(|(&p, &tr)| (p, tr)).collect();
         for (page, tr) in pages {
             t.remove(&page);
-            open(page, tr.old);
+            open(page, &tr);
         }
         TRAPPED.store(t.len(), Ordering::Release);
     }
+}
+
+/// Of pages opened, those of the writer census go to it (by `who`); the
+/// rest are returned.
+fn writers_apart(opened: Vec<(usize, Trap)>, who: Who) -> Vec<(usize, Trap)> {
+    if !opened.iter().any(|(_, tr)| tr.writer) {
+        return opened;
+    }
+    let (writer, rest): (Vec<_>, Vec<_>) = opened.into_iter().partition(|(_, tr)| tr.writer);
+    #[cfg(feature = "diagnostics")]
+    crate::writers::opened(&writer.iter().map(|&(p, _)| p).collect::<Vec<_>>(), who);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (writer, who);
+    rest
 }
 
 /// Opens the pages of `[at, at + len)` that are no-access here, before
@@ -502,7 +531,7 @@ pub(crate) fn settle(at: usize, len: usize, who: Who) {
         for &(page, tr) in &pages {
             t.remove(&page);
             if who != Who::Gone {
-                open(page, tr.old);
+                open(page, &tr);
             }
         }
         TRAPPED.store(t.len(), Ordering::Release);
@@ -525,7 +554,7 @@ pub(crate) fn ours(at: usize, len: usize) -> Ours {
         let pages: Vec<(usize, Trap)> = t.range(at / PAGE..at.saturating_add(len).div_ceil(PAGE)).map(|(&p, &tr)| (p, tr)).collect();
         for &(page, tr) in &pages {
             t.remove(&page);
-            open(page, tr.old);
+            open(page, &tr);
         }
         TRAPPED.store(t.len(), Ordering::Release);
         pages
@@ -533,7 +562,7 @@ pub(crate) fn ours(at: usize, len: usize) -> Ours {
     {
         let mut all = ranges();
         if let Some(map) = all.as_mut() {
-            for (_, tr) in &opened {
+            for (_, tr) in opened.iter().filter(|(_, tr)| !tr.writer) {
                 if let Some(r) = map.get_mut(&tr.key) {
                     r.all.ours += 1;
                 }
@@ -555,18 +584,22 @@ impl Drop for Ours {
         }
         let back: Vec<Key> = {
             let all = ranges();
-            let Some(map) = all.as_ref() else {
-                return;
-            };
+            let none = HashMap::new();
+            let map = all.as_ref().unwrap_or(&none);
             self.0
                 .iter()
-                .filter(|(_, tr)| map.get(&tr.key).is_none_or(|r| r.state.load(Ordering::Acquire) == state::BACK))
+                .filter(|(_, tr)| !tr.writer && map.get(&tr.key).is_none_or(|r| r.state.load(Ordering::Acquire) == state::BACK))
                 .map(|(_, tr)| tr.key)
                 .collect()
         };
+        // Writer census pages whose watch ended meanwhile stay open.
+        #[cfg(feature = "diagnostics")]
+        let ended: Vec<usize> = self.0.iter().filter(|(p, tr)| tr.writer && !crate::writers::watching(*p)).map(|&(p, _)| p).collect();
+        #[cfg(not(feature = "diagnostics"))]
+        let ended: Vec<usize> = Vec::new();
         let mut t = traps();
         for &(page, tr) in &self.0 {
-            if back.contains(&tr.key) || t.contains_key(&page) {
+            if !tr.writer && back.contains(&tr.key) || tr.writer && ended.contains(&page) || t.contains_key(&page) {
                 continue;
             }
             let at = page * PAGE;
@@ -576,7 +609,7 @@ impl Drop for Ours {
             // (As it was given back; else something else changed it since.)
             let mut was = 0;
             // SAFETY: a committed page of title memory, as before our call.
-            if now == tr.old && unsafe { VirtualProtect(at as *const _, PAGE, PAGE_NOACCESS, &mut was) } != 0 {
+            if now == tr.old && unsafe { VirtualProtect(at as *const _, PAGE, tr.armed, &mut was) } != 0 {
                 t.insert(page, tr);
             }
         }
@@ -596,11 +629,12 @@ pub(crate) fn again(at: usize, len: usize) {
         let pages: Vec<(usize, Trap)> = t.range(at / PAGE..at.saturating_add(len).div_ceil(PAGE)).map(|(&p, &tr)| (p, tr)).collect();
         for &(page, tr) in &pages {
             t.remove(&page);
-            open(page, tr.old);
+            open(page, &tr);
         }
         TRAPPED.store(t.len(), Ordering::Release);
         pages
     };
+    let opened = writers_apart(opened, Who::Ours);
     let (left, unread): (Vec<_>, Vec<_>) = opened.into_iter().partition(|(_, tr)| tr.left);
     touched(left, Who::Ours);
     unread_by(unread.iter().map(|(_, tr)| tr.key));
@@ -655,6 +689,7 @@ pub(crate) fn landed(key: Key, facts: impl FnOnce() -> Facts, fetched: u64, chan
             for p in pages {
                 if let Some(tr) = t.get_mut(p)
                     && !tr.left
+                    && !tr.writer
                 {
                     tr.frame = frame;
                     again += 1;
@@ -797,13 +832,18 @@ unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
     let (write, at) = (r.ExceptionInformation[0] == 1, r.ExceptionInformation[1]);
     let page = at / PAGE;
     let mut t = traps();
+    #[cfg(feature = "diagnostics")]
+    if t.get(&page).is_some_and(|tr| tr.writer) {
+        // SAFETY: the system passes the exception being dispatched.
+        return writer_fault(t, page, at, write, unsafe { &*(*info).ContextRecord });
+    }
     let Some(trap) = t.remove(&page) else {
         drop(t);
         // Another thread opened it first: the access goes on if it can now.
         // Else it is another handler's (the guards', on a write).
         return if query(at).is_some_and(|q| allows(q.0, write)) { EXCEPTION_CONTINUE_EXECUTION } else { EXCEPTION_CONTINUE_SEARCH };
     };
-    let opened = open(page, trap.old);
+    let opened = open(page, &trap);
     TRAPPED.store(t.len(), Ordering::Release);
     drop(t);
     if !opened {
@@ -824,6 +864,116 @@ unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     touched(vec![(page, trap)], who);
     EXCEPTION_CONTINUE_EXECUTION
+}
+
+/// A touch of a writer census page (`crate::writers`), `t` holding it. The
+/// title's read makes it read-only (its writes still fault; the trap
+/// stays); a write, a read that cannot be made so, or our own code's touch
+/// gives it back what it had. What touched is told to the census after the
+/// lock is let go (its own lock is never held around this file's).
+#[cfg(feature = "diagnostics")]
+fn writer_fault(
+    mut t: MutexGuard<'static, BTreeMap<usize, Trap>>,
+    page: usize,
+    at: usize,
+    write: bool,
+    c: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT,
+) -> i32 {
+    use windows_sys::Win32::System::Memory::PAGE_READONLY;
+    let Some(&trap) = t.get(&page) else {
+        return EXCEPTION_CONTINUE_SEARCH;
+    };
+    let rip = c.Rip as usize;
+    let (from, to) = our_code();
+    let ours = (from..to).contains(&rip);
+    if !write && !ours && trap.armed == PAGE_NOACCESS {
+        // (The caching modifiers kept: write-combined stays so.)
+        let ro = PAGE_READONLY | (trap.old & !0xff);
+        let mut was = 0;
+        // SAFETY: a committed page of title memory kept here, made readable.
+        if unsafe { VirtualProtect((page * PAGE) as *const _, PAGE, ro, &mut was) } != 0 {
+            if let Some(tr) = t.get_mut(&page) {
+                tr.armed = ro;
+            }
+            drop(t);
+            crate::writers::fault(page, at, false, rip, c.Rcx);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+    t.remove(&page);
+    let opened = open(page, &trap);
+    TRAPPED.store(t.len(), Ordering::Release);
+    drop(t);
+    if !opened {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if ours {
+        crate::writers::opened(&[page], Who::Ours);
+    } else {
+        crate::writers::fault(page, at, write, rip, c.Rcx);
+    }
+    EXCEPTION_CONTINUE_EXECUTION
+}
+
+/// Makes `pages` (in order) no-access for the writer census, `key` the
+/// copy compared; the pages made so. Pages kept here already (by either
+/// census) are left as they are, and not returned.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn trap_writer(pages: &[usize], key: Key) -> Vec<usize> {
+    let mut made = Vec::new();
+    if pages.is_empty() {
+        return made;
+    }
+    install();
+    let frame = crate::frame::current();
+    let mut t = traps();
+    let mut i = 0;
+    while i < pages.len() {
+        let first = pages[i];
+        if t.contains_key(&first) || !may_trap(first) {
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        while end < pages.len() && pages[end] == pages[end - 1] + 1 && !t.contains_key(&pages[end]) && may_trap(pages[end]) {
+            end += 1;
+        }
+        let Some((old, len)) = query(first * PAGE) else {
+            i = end;
+            continue;
+        };
+        let end = end.min(i + len / PAGE).max(i + 1);
+        let n = end - i;
+        let mut was = 0;
+        // SAFETY: committed pages of title memory; the handler gives each its
+        // protection back at its first write (or our own code's touch).
+        if old != PAGE_NOACCESS && unsafe { VirtualProtect((first * PAGE) as *const _, n * PAGE, PAGE_NOACCESS, &mut was) } != 0 {
+            for page in first..first + n {
+                t.insert(page, Trap { old, frame, key, left: false, writer: true, armed: PAGE_NOACCESS });
+                made.push(page);
+            }
+        }
+        i = end;
+    }
+    TRAPPED.store(t.len(), Ordering::Release);
+    made
+}
+
+/// The writer census's `pages` kept here are given back what they had.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn disarm_writer(pages: &[usize]) {
+    if pages.is_empty() || TRAPPED.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut t = traps();
+    for &page in pages {
+        if t.get(&page).is_some_and(|tr| tr.writer)
+            && let Some(tr) = t.remove(&page)
+        {
+            open(page, &tr);
+        }
+    }
+    TRAPPED.store(t.len(), Ordering::Release);
 }
 
 /// The kind of a destination, for the 5 s line.

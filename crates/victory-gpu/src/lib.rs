@@ -227,6 +227,8 @@ mod readback;
 mod shaderonly;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod unwatch;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod writers;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
