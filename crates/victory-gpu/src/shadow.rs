@@ -64,6 +64,10 @@ pub(crate) struct Shadow {
     /// `VICTORY_HWRT_STALE_STATS`: the allocation class of title memory the
     /// copy lies in, plus one (0: not found yet; [`Shadow::stale_class`]).
     stale_class: AtomicU8,
+    /// `VICTORY_UNWATCH_SHADER_ONLY`: whether only shaders write it, and
+    /// whether it is let go (no longer asked about or refreshed) behind a
+    /// trip-wire ([`crate::shaderonly`]).
+    unwatch: crate::shaderonly::Track,
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
     /// each, that what shaders wrote was put into since a refresh last looked
     /// at them ([`Shadow::take_landed`]); empty until then.
@@ -5257,6 +5261,11 @@ impl Drop for Shadow {
             return;
         }
         crate::residency::fallback_freed(self.fallback.0, self.fallback.1);
+        if self.unwatch.trip() {
+            // Let go (`crate::shaderonly`): its trip-wire goes with it.
+            crate::watch::trip_disarm(self.start as usize, (self.start + self.len) as usize);
+            crate::shaderonly::gone(self.len);
+        }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
@@ -5955,6 +5964,11 @@ impl Shadow {
     /// not of memory that is not watched, nor of view memory, which the
     /// kernel would refuse (and with it the ranges asked about together).
     pub(crate) fn asked_ahead(&self) -> bool {
+        // (Let go, `crate::shaderonly`: asked about, if at all, once its
+        // trip-wire is found sprung at its refresh.)
+        if self.unwatch.armed() {
+            return false;
+        }
         let watched = self.watched.load(Ordering::Relaxed);
         // (Over the pool's mirror, `crate::arena::mirror`: what the title
         // wrote there is found with the submission's one asking, and sent.)
@@ -6259,6 +6273,7 @@ impl Shadow {
             stale_class: AtomicU8::new(0),
             class_armed: AtomicU64::new(0),
             class_misses: Default::default(),
+            unwatch: Default::default(),
         }
     }
 
@@ -6532,6 +6547,9 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        if crate::shaderonly::on() {
+            self.unwatch.shader_wrote();
+        }
         #[cfg(feature = "diagnostics")]
         if crate::unwatch::on() {
             let len = len.min(self.left(address));
@@ -6577,6 +6595,92 @@ impl Shadow {
             let us = started.elapsed().as_micros() as u64;
             crate::unwatch::asked(self.census_key(), now, written, us, || self.census_facts());
         }
+    }
+
+    /// `VICTORY_UNWATCH_SHADER_ONLY` ([`crate::shaderonly`]): whether the
+    /// copy is let go and its trip-wire stands, so nothing of it is asked
+    /// about or refreshed. Looks only (bits, no lock): a sprung trip-wire is
+    /// taken away by the refresh this leads to ([`Shadow::unwatch_skips`]).
+    #[inline]
+    fn unwatch_holds(&self) -> bool {
+        self.unwatch.armed() && !crate::watch::trip_sprung(self.start as usize, (self.start + self.len) as usize)
+    }
+
+    /// At a refresh: [`Shadow::unwatch_holds`]. A sprung trip-wire is taken
+    /// away here, and the copy is asked about and refreshed as before from
+    /// then on: the asking reports every page written since the copy last
+    /// took it.
+    #[inline]
+    fn unwatch_skips(&self) -> bool {
+        if !self.unwatch.armed() {
+            return false;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        if !crate::watch::trip_sprung(start, end) {
+            return true;
+        }
+        if self.unwatch.trip() {
+            crate::watch::trip_disarm(start, end);
+            crate::shaderonly::tripped(self.start, self.len);
+        }
+        false
+    }
+
+    /// Whether the copy is one that could be let go at all
+    /// ([`crate::shaderonly`]): a copy of its own in the card's memory, not
+    /// mapped, of write-combined title memory, not over a card pool's front
+    /// nor memory its owner tells the writes of.
+    fn unwatch_candidate(&self) -> bool {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        self.place.is_none()
+            && self.parts.is_empty()
+            && self.card.is_some()
+            && !self.mapped
+            && self.landing_class().2 == 2
+            && !crate::cardpool::in_front(self.start, self.len)
+            && !crate::watch::owned_range(start, end)
+    }
+
+    /// A refresh's asking of the copy, looked at ([`crate::shaderonly`]).
+    fn unwatch_asked(&self, now: u64, written: &[(usize, u64)]) {
+        let page0 = self.start as usize / PAGE;
+        let pages = ((self.start + self.len) as usize).div_ceil(PAGE) - page0;
+        self.unwatch.asked(page0, pages, now, written, || self.unwatch_candidate());
+    }
+
+    /// After a refresh: lets the copy go if it is time ([`crate::shaderonly`]).
+    /// Its blocks are made read-only first, then it is refreshed whole (what
+    /// the CPU wrote before is taken, what it writes after faults), and
+    /// let go if nothing but shaders was seen writing it.
+    fn unwatch_consider(&self) {
+        crate::shaderonly::tick();
+        // (Write-watched, the kernel answering; no shader writes waiting.)
+        if !self.unwatch.ready() || self.watched.load(Ordering::Relaxed) != 1 || self.has_pending.load(Ordering::Acquire) {
+            return;
+        }
+        if !self.unwatch.begin_arm() {
+            return;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        if !crate::watch::trip_arm(start, end) {
+            #[cfg(feature = "diagnostics")]
+            tracing::info!(
+                address = format_args!("{:#x}", self.start),
+                bytes = self.len,
+                "unwatch shader-only (VICTORY_UNWATCH_SHADER_ONLY): a copy shaders alone write could not be made a \
+                 trip-wire (not committed private read-write memory, or the guards hold some of it): asked about as before"
+            );
+            self.unwatch.never();
+            return;
+        }
+        self.update_ranges(start, end - start);
+        if self.unwatch.cpu_seen() || self.watched.load(Ordering::Relaxed) != 1 || crate::watch::trip_sprung(start, end) {
+            crate::watch::trip_disarm(start, end);
+            self.unwatch.never();
+            return;
+        }
+        self.unwatch.arm_done();
+        crate::shaderonly::armed(self.start, self.len);
     }
 
     /// Whether all of the copy's title memory was asked for write-combined
@@ -7525,6 +7629,9 @@ impl Shadow {
         if let Some(class) = class {
             self.class_refreshed(class, address, len);
         }
+        if crate::shaderonly::on() {
+            self.unwatch_consider();
+        }
         #[cfg(feature = "diagnostics")]
         if let Some(started) = census {
             let us = started.elapsed().as_micros() as u64;
@@ -7538,6 +7645,10 @@ impl Shadow {
     fn update_ranges(&self, address: usize, len: usize) -> usize {
         // In place: the card reads title memory itself.
         if self.place.is_some() {
+            return 0;
+        }
+        // Let go: what the card holds is the truth (`crate::shaderonly`).
+        if self.unwatch_skips() {
             return 0;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -7585,7 +7696,7 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
-        if self.place.is_some() {
+        if self.place.is_some() || self.unwatch_holds() {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -7625,7 +7736,7 @@ impl Shadow {
     /// with others'. Notes copied out can only be older than the copy's, so
     /// the answer can only be `false` more often.
     fn new_look(&self, from: usize, to: usize) -> Result<(usize, usize, Vec<u64>, u64), bool> {
-        if self.place.is_some() {
+        if self.place.is_some() || self.unwatch_holds() {
             return Err(true);
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -7654,7 +7765,7 @@ impl Shadow {
     /// common (no pending shader writes) path.
     #[allow(dead_code)] // the lock-free ask, not wired into the sweep yet
     pub(crate) fn nothing_new_with(&self, ahead: &[(usize, usize)], address: usize, len: usize) -> bool {
-        if self.place.is_some() {
+        if self.place.is_some() || self.unwatch_holds() {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -7757,7 +7868,10 @@ impl Shadow {
         };
         #[cfg(feature = "diagnostics")]
         self.census_asked(census, now, &written);
-        let guarded = crate::watch::guarded(span_from, span_to) || self.watched.load(Ordering::Relaxed) == GUARDED;
+        if crate::shaderonly::on() {
+            self.unwatch_asked(now, &written);
+        }
+        let guarded = crate::watch::view_guarded(span_from, span_to) || self.watched.load(Ordering::Relaxed) == GUARDED;
         self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
         let mut total_copied = 0;
         for &(g_from, g_to) in gaps {
@@ -7787,8 +7901,11 @@ impl Shadow {
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
                 #[cfg(feature = "diagnostics")]
                 self.census_asked(census, now, &written);
+                if crate::shaderonly::on() {
+                    self.unwatch_asked(now, &written);
+                }
                 // (A range whose blocks rest after a write has no guard now.)
-                let next = if prev == GUARDED || crate::watch::guarded(from, to) { GUARDED } else { 1 };
+                let next = if prev == GUARDED || crate::watch::view_guarded(from, to) { GUARDED } else { 1 };
                 if next != prev {
                     self.watched.store(next, Ordering::Relaxed);
                 }
