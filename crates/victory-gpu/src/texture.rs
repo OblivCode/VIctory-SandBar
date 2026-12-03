@@ -1855,6 +1855,64 @@ fn record_upload(
     source: &ID3D12Resource,
     base: u64,
 ) {
+    record_upload_with(list, resource, texture, staging, || {
+        // The staging/plane upload buffer lives until the list is reset.
+        for (i, footprint) in staging.footprints.iter().enumerate() {
+            #[cfg(feature = "diagnostics")]
+            {
+                let f = footprint.Footprint;
+                // SAFETY: live resources.
+                let (gpu, d) = unsafe { (source.GetGPUVirtualAddress(), texture.GetDesc()) };
+                let len = u64::from(f.RowPitch) * u64::from(staging.rows[i]) * u64::from(f.Depth);
+                list.note_read(
+                    || {
+                        format!(
+                            "texture upload {resource:?} ({}x{}x{} f{} mips {}) sub {i} of {} from staging {gpu:#x}+{:#x}: offset {:#x} {}x{}x{} pitch {}",
+                            d.Width,
+                            d.Height,
+                            d.DepthOrArraySize,
+                            d.Format.0,
+                            d.MipLevels,
+                            staging.footprints.len(),
+                            staging.size,
+                            base + footprint.Offset,
+                            f.Width,
+                            f.Height,
+                            f.Depth,
+                            f.RowPitch
+                        )
+                    },
+                    (gpu + base + footprint.Offset, len),
+                );
+            }
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: a borrowed pointer the location never releases.
+                pResource: unsafe { std::mem::transmute_copy(texture) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: staging.first - staging.level0 + i as u32,
+                },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(source) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: base + footprint.Offset,
+                        ..*footprint
+                    },
+                },
+            };
+            // SAFETY: an open list; both locations name live resources.
+            unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
+    });
+}
+
+/// [`record_upload`]'s barriers and guard around `copies`, which record the
+/// copies into `texture`.
+fn record_upload_with(list: &HostList, resource: This, texture: &ID3D12Resource, staging: &Staging, copies: impl FnOnce()) {
     use std::sync::atomic::Ordering::Relaxed;
     const COPY_DEST: u32 = 0x400;
     // A texture cut from a block may lie where another did: what the card
@@ -1876,57 +1934,7 @@ fn record_upload(
     }
     crate::list::ensure_state(list, resource, COPY_DEST);
     let guarded = guard_upload(list, resource);
-    // The staging/plane upload buffer lives until the list is reset.
-    for (i, footprint) in staging.footprints.iter().enumerate() {
-        #[cfg(feature = "diagnostics")]
-        {
-            let f = footprint.Footprint;
-            // SAFETY: live resources.
-            let (gpu, d) = unsafe { (source.GetGPUVirtualAddress(), texture.GetDesc()) };
-            let len = u64::from(f.RowPitch) * u64::from(staging.rows[i]) * u64::from(f.Depth);
-            list.note_read(
-                || {
-                    format!(
-                        "texture upload {resource:?} ({}x{}x{} f{} mips {}) sub {i} of {} from staging {gpu:#x}+{:#x}: offset {:#x} {}x{}x{} pitch {}",
-                        d.Width,
-                        d.Height,
-                        d.DepthOrArraySize,
-                        d.Format.0,
-                        d.MipLevels,
-                        staging.footprints.len(),
-                        staging.size,
-                        base + footprint.Offset,
-                        f.Width,
-                        f.Height,
-                        f.Depth,
-                        f.RowPitch
-                    )
-                },
-                (gpu + base + footprint.Offset, len),
-            );
-        }
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(texture) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: staging.first - staging.level0 + i as u32,
-            },
-        };
-        let from = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: as above.
-            pResource: unsafe { std::mem::transmute_copy(source) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: base + footprint.Offset,
-                    ..*footprint
-                },
-            },
-        };
-        // SAFETY: an open list; both locations name live resources.
-        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
-    }
+    copies();
     if guarded {
         // SAFETY: an open list; no predicate from here on (the title's lists
         // set none: the engine does not pass SetPredication on).
@@ -2056,7 +2064,12 @@ fn bink_upload(list: &HostList, resource: This, texture: &ID3D12Resource, stagin
     let mip = &staging.layout.mips[0];
     let whole = staging.footprints.len() == 1 && staging.footprints[0].Offset == 0 && mip.offset == 0;
     let title_pitch = mip.pitch as usize * staging.layout.desc.element_bytes as usize;
-    let Ok(up) = crate::bink_planes::upload(source, at, bytes, pitch, title_pitch, whole) else {
+    let Some(&footprint) = staging.footprints.first() else {
+        return false;
+    };
+    let row_bytes = footprint.Footprint.Width as usize * staging.layout.desc.element_bytes as usize;
+    let rows = crate::bink_planes::Rows { rows: footprint.Footprint.Height as usize, bytes: row_bytes, pitch };
+    let Ok(up) = crate::bink_planes::upload(source, at, rows, title_pitch, whole) else {
         return false;
     };
     crate::streamline::note_plane_upload();
@@ -2064,8 +2077,7 @@ fn bink_upload(list: &HostList, resource: This, texture: &ID3D12Resource, stagin
         crate::bink_planes::unchanged();
         return true;
     }
-    record_upload(list, resource, texture, staging, &up.buffer, up.base);
-    list.keep(&up.buffer);
+    record_upload_with(list, resource, texture, staging, || crate::bink_planes::record(list, texture, staging.first - staging.level0, &footprint, &up));
     list.hold(Box::new(up.held));
     crate::bink_planes::uploaded(bytes as u64);
     let (staging, generation) = (staging.clone(), up.generation);
