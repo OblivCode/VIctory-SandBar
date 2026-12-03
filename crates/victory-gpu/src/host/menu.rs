@@ -380,6 +380,13 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_THIN", label: "THIN LISTS", values: ON_UNSET, live: false },
     Item { var: "VICTORY_JOIN_PARTS", label: "JOIN PARTS", values: &[("8", "8"), ("", "1 (OFF)")], live: false },
     Item { var: "VICTORY_ASYNC_SUBMIT", label: "ASYNC SUBMIT (FRAME GEN WITHOUT THIN)", values: UNSET_ON, live: false },
+    // The ray-tracing experiments, flipped while looking at a reflection (`VICTORY_HWRT_LIVE=1`,
+    // crate::rtlive): the shaders read them each frame.
+    Item { var: "VICTORY_RTLIVE_MIN_T", label: "RT MIN T", values: UNSET_ON, live: true },
+    Item { var: "VICTORY_RTLIVE_SYNTH_UP", label: "RT SYNTH UP", values: UNSET_ON, live: true },
+    Item { var: "VICTORY_RTLIVE_SCRUB_IMAGES", label: "SCRUB IMAGES", values: UNSET_ON, live: true },
+    Item { var: "VICTORY_RTLIVE_SCRUB_BUFFERS", label: "SCRUB BUFFERS", values: UNSET_ON, live: true },
+    Item { var: "VICTORY_RTLIVE_INF_CLAMP", label: "INF CLAMP", values: UNSET_ON, live: true },
 ];
 /// What the highlighted line does, in the three lines under the list (the more particular
 /// notes, such as [`ABOUT_NO_DLSS`], go first). Every setting has one
@@ -520,6 +527,31 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "ENTER OPENS THE LIST OF ACTIONS AND THEIR KEYS, TO PUT",
             "ANOTHER KEY OR MOUSE BUTTON ON ONE. NEEDS MOUSE AND",
             "KEYBOARD ON.",
+        ],
+        "VICTORY_RTLIVE_MIN_T" => [
+            "HARDWARE RT: A RAY'S NEAREST-HIT DISTANCE KEPT ONLY IF",
+            "NEARER THAN ITS FINAL HIT (DARNER). NEEDS",
+            "VICTORY_HWRT_LIVE=1 AT THE START; CHANGES AT ONCE.",
+        ],
+        "VICTORY_RTLIVE_SYNTH_UP" => [
+            "HARDWARE RT: A HIT TRIANGLE'S MADE-UP NORMAL POINTS UP",
+            "INSTEAD OF AT THE RAY (A TEST). NEEDS",
+            "VICTORY_HWRT_LIVE=1 AT THE START; CHANGES AT ONCE.",
+        ],
+        "VICTORY_RTLIVE_SCRUB_IMAGES" => [
+            "NAN AND INFINITE COLOURS AND IMAGE WRITES BECOME 0",
+            "(AS VICTORY_NAN_SCRUB). NEEDS VICTORY_HWRT_LIVE=1",
+            "AT THE START; CHANGES AT ONCE.",
+        ],
+        "VICTORY_RTLIVE_SCRUB_BUFFERS" => [
+            "NAN AND INFINITE FLOATS WRITTEN TO BUFFERS BECOME 0.",
+            "NEEDS VICTORY_HWRT_LIVE=1 AT THE START; CHANGES AT",
+            "ONCE.",
+        ],
+        "VICTORY_RTLIVE_INF_CLAMP" => [
+            "WITH A SCRUB ON: INFINITE VALUES BECOME THE BRIGHTEST",
+            "A HALF FLOAT HOLDS (65504) INSTEAD OF 0. NEEDS",
+            "VICTORY_HWRT_LIVE=1 AT THE START; CHANGES AT ONCE.",
         ],
         "VICTORY_VEHICLE_AUTO_CENTER" => [
             "ON: THE GAME SWINGS THE CAMERA BACK BEHIND A VEHICLE",
@@ -1507,6 +1539,9 @@ impl Menu {
                 let v = get(i.var);
                 if i.var == "VICTORY_VEHICLE_AUTO_CENTER" && v != "1" {
                     String::new()
+                } else if let Some(on) = crate::rtlive::row_on(i.var) {
+                    // As the flags are (`VICTORY_HWRT_LIVE_FLAGS` may have set them).
+                    if on { "1".to_owned() } else { String::new() }
                 } else if i.var == PAGE && v.is_empty() {
                     // Never saved: every start opens on the first page, shown by its name.
                     "picture".to_owned()
@@ -1863,6 +1898,7 @@ impl Menu {
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
             "VICTORY_ADVISOR" => super::panel::advisor_shown().store(value == "1", Ordering::Relaxed),
+            v if v.starts_with("VICTORY_RTLIVE_") => crate::rtlive::set(v, value == "1"),
             _ => {}
         }
     }
