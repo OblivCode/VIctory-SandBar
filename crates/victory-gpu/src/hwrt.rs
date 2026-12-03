@@ -4306,15 +4306,19 @@ impl HwRtManager {
                     // The TLAS keeps the BLASes the table names until its
                     // next build (those its builds in flight name are
                     // retired, past them).
-                    let tlas = {
+                    // Under the map's read lock, with no clone of the TLAS
+                    // held: a clone raised its count, and a build of it
+                    // recorded meanwhile on another thread then failed
+                    // `alloc_or_reuse_as`'s count of 1, took a new buffer
+                    // and named it in the views before it was built (Darner
+                    // a27e063). (`refs` is locked only here.)
+                    let old = {
                         let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
-                        map.get(&tlas_va).filter(|e| e.kind == AsKind::Tlas).cloned()
+                        match map.get(&tlas_va).filter(|e| e.kind == AsKind::Tlas) {
+                            Some(tlas) => tlas.refs.lock().unwrap_or_else(|e| e.into_inner()).replace(refs),
+                            None => Some(refs),
+                        }
                     };
-                    let old = match &tlas {
-                        Some(tlas) => tlas.refs.lock().unwrap_or_else(|e| e.into_inner()).replace(refs),
-                        None => Some(refs),
-                    };
-                    drop(tlas);
                     if let Some(old) = old {
                         retire(old);
                     }
