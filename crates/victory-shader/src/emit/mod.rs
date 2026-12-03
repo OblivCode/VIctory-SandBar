@@ -144,7 +144,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
+pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, nan_scrub_float_only, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,

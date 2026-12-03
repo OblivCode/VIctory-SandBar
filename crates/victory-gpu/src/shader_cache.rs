@@ -190,6 +190,7 @@ fn build() -> [u8; 32] {
             live,
             counts: victory_shader::emit::hw_rt_live_counts(),
             sites: victory_shader::emit::hw_rt_live_sites(),
+            float_only: victory_shader::emit::nan_scrub_float_only(),
             nan_scrub: on("VICTORY_NAN_SCRUB"),
             inf_clamp: on("VICTORY_NAN_SCRUB_INF_CLAMP"),
             min_t: victory_shader::emit::hw_rt_min_t(),
@@ -260,6 +261,8 @@ struct Experiments {
     counts: bool,
     /// `VICTORY_HWRT_LIVE_SITES=1` with it (diagnostics builds).
     sites: bool,
+    /// `VICTORY_NAN_SCRUB_FLOAT_ONLY=1`.
+    float_only: bool,
     nan_scrub: bool,
     inf_clamp: bool,
     min_t: bool,
@@ -277,6 +280,11 @@ fn experiments_key(e: Experiments) -> Vec<u8> {
         bytes.extend_from_slice(name);
         bytes.push(0);
     };
+    // The image scrub not into integer views (`VICTORY_NAN_SCRUB_FLOAT_ONLY=1`),
+    // with the live flags or the scrub itself (without either it changes nothing).
+    if e.float_only && (e.live || e.nan_scrub) {
+        add(b"VICTORY_NAN_SCRUB_FLOAT_ONLY=1");
+    }
     if e.live {
         add(if e.counts { b"VICTORY_HWRT_LIVE=1 counted" } else { b"VICTORY_HWRT_LIVE=1" });
         // Image stores' sites noted too (`VICTORY_HWRT_LIVE_SITES=1`).
@@ -1152,6 +1160,9 @@ mod tests {
         assert_ne!(live(|e| e.counts = true), keys[3], "counted translations apart");
         assert_ne!(live(|e| { e.counts = true; e.sites = true }), live(|e| e.counts = true), "sites noted apart");
         assert!(one(|e| e.sites = true).is_empty(), "the sites without VICTORY_HWRT_LIVE change nothing");
+        assert!(one(|e| e.float_only = true).is_empty(), "float-only without a scrub changes nothing");
+        assert_ne!(one(|e| { e.nan_scrub = true; e.float_only = true }), keys[0], "float-only scrubs apart");
+        assert_ne!(live(|e| e.float_only = true), keys[3], "float-only live scrubs apart");
     }
 
     /// Every switch the translator reads (`victory_shader::emit::SWITCHES`,
@@ -1186,6 +1197,8 @@ mod tests {
             "VICTORY_HWRT_LIVE",
             // Keyed only when on with VICTORY_HWRT_LIVE=1 (`experiments_key`).
             "VICTORY_HWRT_LIVE_SITES",
+            // Keyed only when on with a scrub (`experiments_key`).
+            "VICTORY_NAN_SCRUB_FLOAT_ONLY",
             // Keyed only when on with VICTORY_NAN_SCRUB=1 (it changes nothing without).
             "VICTORY_NAN_SCRUB_INF_CLAMP",
         ];

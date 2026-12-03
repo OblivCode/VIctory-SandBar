@@ -150,6 +150,19 @@ pub(crate) fn nan_scrub() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_NAN_SCRUB_FLOAT_ONLY=1` (off by default): the NaN scrub of image
+/// stores (`VICTORY_NAN_SCRUB=1`, or its live flag) leaves alone the stores
+/// into views of an integer format, as the host's table of view kinds by heap
+/// slot says (`SLOT_STRIDES`' `VIEW_INTEGER`, which the host then sets for
+/// texture views too). Such a store holds integers through the float store:
+/// all ones (0xFFFFFFFF), the R32_UINT views' sentinel on the prison save
+/// (2026-12-03, `VICTORY_HWRT_LIVE_SITES`), reads as a NaN and the scrub made
+/// it 0.
+pub fn nan_scrub_float_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB_FLOAT_ONLY").is_some_and(|v| v == "1"))
+}
+
 /// `VICTORY_NAN_SCRUB_INF_CLAMP=1` (off by default; with `VICTORY_NAN_SCRUB=1`):
 /// the scrub gives an infinity the largest finite half of its sign (±65504)
 /// instead of 0, as Darner's `nan_guard` (Darner 3ea0bbe) does: a highlight
@@ -4504,10 +4517,12 @@ impl<'a> Lower<'a> {
     /// `guard`: once a wave, its sums of such stores and channels (atomics
     /// at the site's entry), and every 1024th time the program's key, the
     /// site, the view's heap slot (`index`; `u32::MAX` if not from the heap)
-    /// and the bits of the first such lane's channels. Branches round it all:
+    /// and the bits of the first such lane's channels, then whether the
+    /// host's table calls the view one of an integer format (`integer`, with
+    /// `VICTORY_NAN_SCRUB_FLOAT_ONLY=1`: 1 yes, 0 no; 2 not asked). Branches round it all:
     /// nothing is written while every value is finite.
     #[cfg(feature = "diagnostics")]
-    fn live_site(&mut self, site: Site, vals: &[V], index: Option<V>, guard: Option<V>) {
+    fn live_site(&mut self, site: Site, vals: &[V], index: Option<V>, integer: Option<V>, guard: Option<V>) {
         use super::shader::{LIVE_SITE_DWORDS, LIVE_SITES_FIRST, SLOT_LIVE};
         let h = self.s.root_uav_handle(SLOT_LIVE);
         let c = self.cur;
@@ -4575,6 +4590,14 @@ impl<'a> Lower<'a> {
         let w6 = at_of(self, 6);
         let m4 = self.s.m.i8(0xF);
         self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, w6, iu, sample[0], sample[1], sample[2], sample[3], m4, align]);
+        let two = self.s.m.i32(2);
+        let kind = match integer {
+            Some(int) => self.s.m.select(c, int, one, zero),
+            None => two,
+        };
+        let w10 = at_of(self, 10);
+        let m1 = self.s.m.i8(0x1);
+        self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, w10, iu, kind, iu, iu, iu, m1, align]);
         self.end_guarded(noting, &[]);
         self.end_guarded(wave, &[]);
         self.end_guarded(at, &[]);
@@ -13234,6 +13257,13 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
+            // With `VICTORY_NAN_SCRUB_FLOAT_ONLY=1`: whether the view is of an
+            // integer format (its words are integers: the scrub leaves them).
+            let integer = if nan_scrub_float_only() && (super::hw_rt_live() || nan_scrub()) {
+                self.integer_view(&src).ok().flatten().map(|(int, _)| int)
+            } else {
+                None
+            };
             // `VICTORY_HWRT_LIVE_SITES=1`: where the non-finite channels come from.
             #[cfg(feature = "diagnostics")]
             if super::hw_rt_live_sites() {
@@ -13241,11 +13271,15 @@ impl<'a> Lower<'a> {
                     Source::Loaded { load, first } => self.heap_index(*load, *first, false).ok(),
                     _ => None,
                 };
-                self.live_site(site, &vals, index, guard);
+                self.live_site(site, &vals, index, integer, guard);
             }
-            // `VICTORY_NAN_SCRUB=1` (see `scrub_nan`).
+            // `VICTORY_NAN_SCRUB=1` (see `scrub_nan`), not into an integer view.
             for v in &mut vals {
-                *v = self.scrub_nan(*v, super::shader::LIVE_IMAGE, guard);
+                let scrubbed = self.scrub_nan(*v, super::shader::LIVE_IMAGE, guard);
+                *v = match integer {
+                    Some(int) if scrubbed != *v => self.s.m.select(self.cur, int, *v, scrubbed),
+                    _ => scrubbed,
+                };
             }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);

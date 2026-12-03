@@ -333,8 +333,11 @@ pub(crate) mod sites {
         }
     }
 
+    /// A NaN as cards compute it: 0x7FFFFFFF on NVIDIA, the quiet NaN
+    /// 0x7FC00000 (either sign) elsewhere. All ones (0xFFFFFFFF) is not one:
+    /// it is an integer's -1 or largest value far more often.
     fn canonical(b: u32) -> bool {
-        b == 0x7FFF_FFFF || b == 0xFFFF_FFFF || b == 0x7FC0_0000 || b == 0xFFC0_0000
+        b == 0x7FFF_FFFF || b == 0x7FC0_0000 || b == 0xFFC0_0000
     }
 
     /// A channel's bits as the line says them.
@@ -342,6 +345,8 @@ pub(crate) mod sites {
         let abs = b & 0x7FFF_FFFF;
         let what = if abs == 0x7F80_0000 {
             "inf"
+        } else if b == u32::MAX {
+            "all ones"
         } else if abs > 0x7F80_0000 {
             if canonical(b) { "NaN canonical" } else { "NaN other" }
         } else {
@@ -360,7 +365,9 @@ pub(crate) mod sites {
         if bad.is_empty() {
             return "no sample yet";
         }
-        if bad.iter().all(|&b| canonical(b) || b & 0x7FFF_FFFF == 0x7F80_0000) {
+        if bad.iter().all(|&b| b == u32::MAX) {
+            "all ones in every non-finite channel: an integer's -1 or largest value (a sentinel or a clear), not maths"
+        } else if bad.iter().all(|&b| canonical(b) || b & 0x7FFF_FFFF == 0x7F80_0000) {
             "computed (canonical NaN or infinity bits)"
         } else {
             "NaN bits not canonical: likely packed data in a float view"
@@ -404,6 +411,11 @@ pub(crate) mod sites {
             let site = word(slot, 1);
             let index = word(slot, 2);
             let sample = [word(slot, 6), word(slot, 7), word(slot, 8), word(slot, 9)];
+            let kind = match word(slot, 10) {
+                1 => "; the shader's table: an integer view, not scrubbed",
+                0 => "; the shader's table: not an integer view",
+                _ => "",
+            };
             let program = programs.as_ref().and_then(|p| p.get(&key));
             let view = views.as_ref().and_then(|v| v.get(&index));
             let view_text = match view {
@@ -426,7 +438,7 @@ pub(crate) mod sites {
                 None => "view not known (not an unordered access view now)".to_owned(),
             };
             tracing::info!(
-                "  #{}: shader {} ({}) site {}:{}{}; {} stores, {} NaN / {} Inf channels; heap slot {index}: {view_text}; sample [{}]; {}",
+                "  #{}: shader {} ({}) site {}:{}{}; {} stores, {} NaN / {} Inf channels; heap slot {index}: {view_text}; sample [{}]; {}{kind}",
                 rank + 1,
                 program.map_or_else(|| format!("key {key:#010x}"), |p| p.0.clone()),
                 program.map_or("?", |p| p.1),
@@ -498,6 +510,8 @@ mod tests {
         assert!(verdict(Some(&uint), [0x7F9A_3C12, 0, 0, 0]).starts_with("packed integers"));
         assert!(verdict(Some(&float), [0x7FFF_FFFF, 0x3F80_0000, 0x7F80_0000, 0]).starts_with("computed"));
         assert!(verdict(Some(&float), [0x7F9A_3C12, 0, 0, 0]).starts_with("NaN bits not canonical"));
+        assert!(verdict(None, [u32::MAX; 4]).starts_with("all ones"));
+        assert_eq!(bits(u32::MAX), "0xffffffff all ones");
         assert_eq!(verdict(None, [0; 4]), "no sample yet");
         assert_eq!(bits(0xFF80_0000), "0xff800000 inf");
         assert_eq!(bits(0x7FC0_0000), "0x7fc00000 NaN canonical");

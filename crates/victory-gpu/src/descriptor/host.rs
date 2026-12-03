@@ -2872,6 +2872,11 @@ pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync
 fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
     use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
     let Some((stride, raw, format)) = view_elements(view) else {
+        // `VICTORY_NAN_SCRUB_FLOAT_ONLY=1`: a texture's unordered access view
+        // of an integer format says so too, for the image stores' scrub.
+        if victory_shader::emit::nan_scrub_float_only() {
+            return (None, texture_uav_kind(view));
+        }
         return (None, 0);
     };
     let bytes = if stride > 0 {
@@ -2891,6 +2896,35 @@ fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
         0
     };
     (Some(bytes), kind)
+}
+
+/// The format kind ([`victory_shader::emit::VIEW_INTEGER`],
+/// [`victory_shader::emit::VIEW_SIGNED`]) of a texture's unordered access
+/// view (the resource's format when the view gives none); 0 for other views.
+fn texture_uav_kind(view: &View) -> u32 {
+    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    let View::Unordered(resource, _, desc) = view else {
+        return 0;
+    };
+    let format = match desc {
+        Some(d) => crate::resource::pc_format(d[0]),
+        None => match crate::resource::host_resource(*resource as crate::object::This) {
+            // SAFETY: a plain query of a live resource.
+            Some(r) => unsafe { r.GetDesc() }.Format.0 as u32,
+            None => return 0,
+        },
+    };
+    integer_kind(format, VIEW_INTEGER, VIEW_SIGNED)
+}
+
+/// `int` for a DXGI format of unsigned integers, `int | signed` for one of
+/// signed integers, else 0.
+fn integer_kind(format: u32, int: u32, signed: u32) -> u32 {
+    match format {
+        3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => int,
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => int | signed,
+        _ => 0,
+    }
 }
 
 /// Packed [`victory_shader::emit::SLOT_STRIDES`] word for `view`.
@@ -5530,6 +5564,11 @@ impl HostHeap {
             }
             let twins = self.twins.get(index as usize).is_some();
             let emit = |made: &ListView, views: &ListViews| -> Listed {
+                // `VICTORY_HWRT_LIVE_SITES=1`: what the slot holds, for the site table's lines.
+                #[cfg(feature = "diagnostics")]
+                if !self.sampler {
+                    crate::rtlive::note_view(index, &made.view);
+                }
                 self.copy_from(index, views.slot(made.at));
                 if made.twin && twins {
                     self.copy_from(self.raw + index, views.slot(made.at + 1));
