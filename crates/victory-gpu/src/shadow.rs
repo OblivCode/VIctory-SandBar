@@ -6529,11 +6529,54 @@ impl Shadow {
     /// Shaders of `list` write `[address, address + len)` of this copy (no
     /// parts): noted for [`crate::rtcard`] when it is on.
     fn note_shader_wrote(&self, list: &HostList, address: u64, len: u64) {
-        if self.place.is_some() || !crate::rtcard::tracking() {
+        if self.place.is_some() {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        if crate::unwatch::on() {
+            let len = len.min(self.left(address));
+            crate::unwatch::shader_wrote(self.census_key(), address, address + len, || self.census_facts());
+        }
+        if !crate::rtcard::tracking() {
             return;
         }
         let len = len.min(self.left(address));
         self.rtcard.shader_wrote(std::ptr::from_ref(list) as usize, address as usize, (address + len) as usize);
+    }
+
+    /// The copy's name in the unwatch census (`crate::unwatch`): its range.
+    #[cfg(feature = "diagnostics")]
+    fn census_key(&self) -> (u64, u64) {
+        (self.start, self.len)
+    }
+
+    /// What the unwatch census keeps of the copy, found when it first sees it.
+    #[cfg(feature = "diagnostics")]
+    fn census_facts(&self) -> crate::unwatch::Facts {
+        let (kind, _, wc) = self.landing_class();
+        let mut by_class = [0u64; mem_class::COUNT];
+        for (a, b, c) in class_pieces(self.start, self.len) {
+            by_class[c] += b - a;
+        }
+        let class = (0..mem_class::COUNT).max_by_key(|&c| by_class[c]).unwrap_or(mem_class::UNKNOWN);
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        crate::unwatch::Facts {
+            kind,
+            wc: wc == 2,
+            class,
+            pool: crate::cardpool::in_front(self.start, self.len),
+            owned: crate::watch::owned_range(start, end),
+        }
+    }
+
+    /// A refresh's asking of this copy (`census`: when it began, with the
+    /// unwatch census on), told to the census with its answer.
+    #[cfg(feature = "diagnostics")]
+    fn census_asked(&self, census: Option<std::time::Instant>, now: u64, written: &[(usize, u64)]) {
+        if let Some(started) = census {
+            let us = started.elapsed().as_micros() as u64;
+            crate::unwatch::asked(self.census_key(), now, written, us, || self.census_facts());
+        }
     }
 
     /// Whether all of the copy's title memory was asked for write-combined
@@ -7476,9 +7519,16 @@ impl Shadow {
         {
             return 0;
         }
+        #[cfg(feature = "diagnostics")]
+        let census = (crate::unwatch::on() && self.place.is_none() && self.parts.is_empty()).then(std::time::Instant::now);
         let n = self.update_ranges(address, len);
         if let Some(class) = class {
             self.class_refreshed(class, address, len);
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(started) = census {
+            let us = started.elapsed().as_micros() as u64;
+            crate::unwatch::refreshed(self.census_key(), self.watched.load(Ordering::Relaxed), n as u64, us, || self.census_facts());
         }
         #[cfg(feature = "diagnostics")]
         crate::facewatch::looked(self.face_side(), address as u64, len as u64, self.data.cast_const());
@@ -7700,9 +7750,13 @@ impl Shadow {
         }
         let span_from = gaps[0].0;
         let span_to = gaps[gaps.len() - 1].1;
+        #[cfg(feature = "diagnostics")]
+        let census = crate::unwatch::on().then(std::time::Instant::now);
         let Some((now, written)) = crate::watch::writes(span_from, span_to, true) else {
             return gaps.iter().map(|&(a, b)| self.update_free(a, b)).sum();
         };
+        #[cfg(feature = "diagnostics")]
+        self.census_asked(census, now, &written);
         let guarded = crate::watch::guarded(span_from, span_to) || self.watched.load(Ordering::Relaxed) == GUARDED;
         self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
         let mut total_copied = 0;
@@ -7728,7 +7782,11 @@ impl Shadow {
     fn update_free(&self, from: usize, to: usize) -> usize {
         let prev = self.watched.load(Ordering::Relaxed);
         if prev != NOT_WATCHED {
+            #[cfg(feature = "diagnostics")]
+            let census = crate::unwatch::on().then(std::time::Instant::now);
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
+                #[cfg(feature = "diagnostics")]
+                self.census_asked(census, now, &written);
                 // (A range whose blocks rest after a write has no guard now.)
                 let next = if prev == GUARDED || crate::watch::guarded(from, to) { GUARDED } else { 1 };
                 if next != prev {
