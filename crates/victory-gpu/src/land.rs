@@ -798,6 +798,12 @@ unsafe fn piece_at(
             // (What was new to the first try was new.)
             done.new = done.new.max(1);
         }
+        #[cfg(feature = "diagnostics")]
+        if done.new > 0 && crate::cpunewer::on() {
+            // SAFETY: the caller's: `now` holds the piece's parts.
+            let landed = unsafe { std::slice::from_raw_parts(now.add(from), n) };
+            crate::cpunewer::landed(title + from, landed, if take { crate::cpunewer::who::LANDED_CARD } else { crate::cpunewer::who::LANDED_PC });
+        }
         blocks += done.new;
         dwords += done.dwords;
         missing += u64::from(!done.there);

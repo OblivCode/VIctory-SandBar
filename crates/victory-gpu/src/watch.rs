@@ -63,6 +63,10 @@ impl Journal {
         if crate::unwatch::on() {
             self.source.insert(page, NOTING.get());
         }
+        #[cfg(feature = "diagnostics")]
+        if self.sync_epochs && crate::cpunewer::on() {
+            crate::cpunewer::journal_noted(page, NOTING.get());
+        }
         if self.sync_epochs {
             WRITTEN_EPOCHS.set(page, now);
         }
@@ -1568,6 +1572,10 @@ pub(crate) fn title_wrote(at: usize, len: usize) {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    if crate::cpunewer::on() {
+        crate::cpunewer::hle_wrote(at, len, crate::cpunewer::who::OURS);
+    }
     // The arena uploaded on write has no guards to find it otherwise.
     crate::arena::wrote(at, len);
     if len == 0 || !is_kept() {
@@ -5105,6 +5113,10 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     let held = crate::arena::probe::hold(at, len);
     // (Pages the title views' read probe sampled there: opened, left out.)
     crate::arena::titleviews::open_range(at, len);
+    #[cfg(feature = "diagnostics")]
+    if crate::cpunewer::on() {
+        crate::cpunewer::hle_wrote(at, len, crate::cpunewer::who::FILES);
+    }
     #[cfg(windows)]
     if crate::copycount::copies_on() {
         crate::copycount::noted_write("file reads", at as u64, len as u64);
@@ -5211,6 +5223,18 @@ pub fn bink_frame_written(at: usize, len: usize) {
 #[track_caller]
 fn written_by(_channel: &'static str, at: usize, len: usize, pages: bool) {
     use std::sync::atomic::Ordering::Relaxed;
+    #[cfg(feature = "diagnostics")]
+    if crate::cpunewer::on() {
+        use crate::cpunewer::who;
+        let who = if _channel.starts_with("Bink") {
+            who::BINK
+        } else if pages {
+            who::DS_PAGES
+        } else {
+            who::DS_WRITTEN
+        };
+        crate::cpunewer::hle_wrote(at, len, who);
+    }
     #[cfg(windows)]
     if crate::copycount::copies_on() {
         crate::copycount::noted_write(_channel, at as u64, len as u64);
