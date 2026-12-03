@@ -2197,7 +2197,9 @@ static ARENA_COVERS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::ato
 /// the arena's, it is noted at every asking until no view is writable.
 #[inline]
 fn arena_due(block: usize) {
-    if crate::arena::holds_block(block) {
+    // (Not a block over a page read in place, `crate::arena::homes`'s
+    // `alias_in_place`: the card reads title memory there.)
+    if crate::arena::holds_block(block) && !crate::arena::homes::block_in_place(block) {
         ARENA_DUE.set(block);
     }
 }
@@ -2224,6 +2226,11 @@ fn arena_due_noted(first: usize, last: usize) {
             // (A page nothing guards: not noted, nobody needs it.)
             if unwatched(block) {
                 UNWATCHED_COUNTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
+            // Over a page read in place: nothing to note, and not due again.
+            if crate::arena::homes::block_in_place(block) {
+                ARENA_FAULTED.clear(block);
                 continue;
             }
             let mut views = crate::inplace::pages_of(block * BLOCK);
@@ -2312,6 +2319,12 @@ fn arena_cover(first: usize, last: usize) {
         if unwatched(block) {
             ARENA_DUE.clear(block);
             UNWATCHED_COUNTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            continue;
+        }
+        // Over a page read in place (`crate::arena::homes`'s
+        // `alias_in_place`): its other views are not guarded.
+        if crate::arena::homes::block_in_place(block) {
+            let _ = ARENA_DUE.take(block);
             continue;
         }
         let views = crate::inplace::pages_of(block * BLOCK);
@@ -4822,6 +4835,11 @@ fn arena_views_mapped(ranges: &[(usize, usize)]) {
             continue;
         };
         for block in at / BLOCK..(at + n).div_ceil(BLOCK) {
+            // (Not over a page read in place: `crate::arena::homes` marked it
+            // before this.)
+            if crate::arena::homes::block_in_place(block) {
+                continue;
+            }
             ARENA_DUE.set(block);
             ARENA_COVER.set(block);
         }

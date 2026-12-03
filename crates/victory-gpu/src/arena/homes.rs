@@ -1354,6 +1354,9 @@ pub(crate) fn section_gone(section: usize) {
     if !asked() {
         return;
     }
+    if let Some(set) = IN_PLACE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        set.retain(|k| k.0 != section);
+    }
     let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
     let gone: Vec<(usize, u64)> = homes.of.keys().filter(|k| k.0 == section).copied().collect();
     let now = super::evict::now();
@@ -1716,7 +1719,200 @@ pub(crate) fn line(frames: f64) -> String {
         d[FILLED_BYTES] / 1e6,
         d[COPIED_BYTES] / 1e6,
         d[REFUSED],
-    ) + &checked + &by_line(frames) + &crate::bink_planes::line(frames) + &ds_line(frames) + &ds_homes_line(frames) + &sites_line(frames) + &ram_line(frames)
+    ) + &checked + &in_place_line(frames, &homes) + &by_line(frames) + &crate::bink_planes::line(frames) + &ds_line(frames) + &ds_homes_line(frames) + &sites_line(frames) + &ram_line(frames)
+}
+
+/// `VICTORY_ARENA_ALIAS_IN_PLACE=1` (with `VICTORY_PAGES_ON_CARD=1`; off by
+/// default): a physical page the title shows both in the arena and at
+/// another address (an alias: its CPU placeholder at 0x100000000 in the runs
+/// of 2026-12-03) is read in place, decided when the second view is mapped
+/// ([`page_shown`], from `crate::inplace`'s `title_memory_view`). A buffer or
+/// view over the arena whose pages are all such pages, and one run of one
+/// section, is placed over our own view of that run
+/// (`crate::inplace::place_view_run`): the card reads the title's bytes
+/// where they are, so the title's stores through its other view need no
+/// finding and nothing is copied. Such a range takes no tile of the mirror
+/// and so no home, and the arena's blocks over such pages are no longer
+/// covered by guards nor noted due (`crate::watch`'s `arena_cover`).
+///
+/// Why: the title writes these pages through its other view (~440 guard
+/// faults a frame, 25-42 MB of pages, run writer-use 2026-12-03, both views
+/// mapped more than 10 s before), and the homes never had those stores.
+///
+/// What stays on the homes: textures over such pages (tiled layouts the
+/// card detiles from the mirror; a heap opened on title memory takes only
+/// row-major textures with one level), and buffers or views whose pages are
+/// not all in place or not one run of one section (no tile mapping may point
+/// into an opened heap: it removes the device).
+pub(crate) fn alias_in_place() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = asked() && std::env::var_os("VICTORY_ARENA_ALIAS_IN_PLACE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("pages on the card: arena pages the title also shows elsewhere are read in place (VICTORY_ARENA_ALIAS_IN_PLACE=1)");
+        }
+        on
+    })
+}
+
+/// The physical pages read in place (section, byte offset of the page).
+static IN_PLACE: Mutex<Option<std::collections::HashSet<(usize, u64)>>> = Mutex::new(None);
+/// The arena's 64 KiB blocks (from its start) that show a page read in
+/// place now: one bit each, for the guards' paths and the fault handler (no
+/// lock). Up to 32 GiB of arena.
+const IN_PLACE_WORDS: usize = (32usize << 30) / PAGE / 64;
+static IN_PLACE_BITS: [AtomicU64; IN_PLACE_WORDS] = [const { AtomicU64::new(0) }; IN_PLACE_WORDS];
+
+/// The bit of arena address `at`: (word, mask); `None` outside the arena.
+fn in_place_bit(at: usize) -> Option<(usize, u64)> {
+    let (lo, hi) = super::range()?;
+    if at < lo || at >= hi {
+        return None;
+    }
+    let i = (at - lo) / PAGE;
+    (i / 64 < IN_PLACE_WORDS).then(|| (i / 64, 1u64 << (i % 64)))
+}
+
+/// Counters for the in-place part of the line: pages marked (since the
+/// last line), buffers or views placed in place and their bytes, ranges over
+/// such pages left to the mirror (not all pages in place; not one run, or
+/// refused by the host), textures over such pages taken on the mirror, and
+/// the arena sweep's microseconds (guards and due blocks, at each
+/// submission).
+static IN_PLACE_COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+const IP_PAGES: usize = 0;
+const IP_PLACED: usize = 1;
+const IP_NOT_ALL: usize = 2;
+const IP_NOT_RUN: usize = 3;
+pub(crate) const IP_TEXTURES: usize = 4;
+pub(crate) const IP_SWEEP_US: usize = 5;
+const IP_PLACED_BYTES: usize = 6;
+
+pub(crate) fn in_place_counted(what: usize, n: u64) {
+    IN_PLACE_COUNTS[what].fetch_add(n, Relaxed);
+}
+
+/// The views of physical page `(section, offset)` are `shown` now (one was
+/// just mapped; under the views' lock): with [`alias_in_place`], a page
+/// shown in the arena and outside it is read in place from now on, and the
+/// arena's blocks that show a page read in place are marked.
+pub(crate) fn page_shown(section: usize, offset: u64, shown: &[usize]) {
+    if !alias_in_place() {
+        return;
+    }
+    let Some((lo, hi)) = super::range() else {
+        return;
+    };
+    let inside = |a: &usize| (lo..hi).contains(a);
+    if !shown.iter().any(inside) {
+        return;
+    }
+    let mut set = IN_PLACE.lock().unwrap_or_else(|e| e.into_inner());
+    let set = set.get_or_insert_with(std::collections::HashSet::new);
+    if !set.contains(&(section, offset)) {
+        if !shown.iter().any(|a| !inside(a)) {
+            return;
+        }
+        set.insert((section, offset));
+        IN_PLACE_COUNTS[IP_PAGES].fetch_add(1, Relaxed);
+    }
+    for &a in shown.iter().filter(|a| inside(a)) {
+        if let Some((w, m)) = in_place_bit(a) {
+            IN_PLACE_BITS[w].fetch_or(m, Relaxed);
+        }
+    }
+}
+
+/// The title's view of `[at, at + len)` is gone (it shows other pages
+/// there, or none): the arena's blocks there no longer show a page read in
+/// place, until a view says so again ([`page_shown`]).
+pub(crate) fn arena_views_gone(at: usize, len: usize) {
+    if !alias_in_place() {
+        return;
+    }
+    let Some((at, len)) = super::part(at, len) else {
+        return;
+    };
+    let mut a = at & !(PAGE - 1);
+    while a < at + len {
+        if let Some((w, m)) = in_place_bit(a) {
+            IN_PLACE_BITS[w].fetch_and(!m, Relaxed);
+        }
+        a += PAGE;
+    }
+}
+
+/// Whether the arena's 64 KiB block `block` (an address / 64 KiB) shows a
+/// page read in place. Cheap, no lock: for the guards and the fault handler.
+#[inline]
+pub(crate) fn block_in_place(block: usize) -> bool {
+    alias_in_place() && in_place_bit(block.wrapping_mul(PAGE)).is_some_and(|(w, m)| IN_PLACE_BITS[w].load(Relaxed) & m != 0)
+}
+
+/// Of the arena's `[at, at + len)`: whether any page, and whether every
+/// page, is read in place.
+pub(crate) fn range_in_place(at: usize, len: usize) -> (bool, bool) {
+    let (mut any, mut all) = (false, true);
+    let mut a = at & !(PAGE - 1);
+    while a < at.saturating_add(len.max(1)) {
+        let here = block_in_place(a / PAGE);
+        any |= here;
+        all &= here;
+        a += PAGE;
+    }
+    (any, all)
+}
+
+/// A buffer or view over the arena's `[start, start + len)` (`window`: one
+/// outside buffers) in place, when every page under it is read in place
+/// ([`alias_in_place`]) and it is one run of one section; `None` leaves it
+/// to the mirror, as before.
+pub(crate) fn in_place(start: u64, len: u64, window: bool) -> Option<crate::inplace::Placed> {
+    if !alias_in_place() || len == 0 || !super::mirror::pages() {
+        return None;
+    }
+    let (any, all) = range_in_place(start as usize, len as usize);
+    if !any {
+        return None;
+    }
+    if !all {
+        IN_PLACE_COUNTS[IP_NOT_ALL].fetch_add(1, Relaxed);
+        return None;
+    }
+    match crate::inplace::place_view_run(start, len, window) {
+        Some(placed) => {
+            IN_PLACE_COUNTS[IP_PLACED].fetch_add(1, Relaxed);
+            IN_PLACE_COUNTS[IP_PLACED_BYTES].fetch_add(len, Relaxed);
+            Some(placed)
+        }
+        None => {
+            IN_PLACE_COUNTS[IP_NOT_RUN].fetch_add(1, Relaxed);
+            None
+        }
+    }
+}
+
+/// The in-place part of the line ([`alias_in_place`]).
+fn in_place_line(frames: f64, homes: &Homes) -> String {
+    if !alias_in_place() {
+        return String::new();
+    }
+    let per = |i: usize| IN_PLACE_COUNTS[i].swap(0, Relaxed) as f64 / frames.max(1.0);
+    let set = IN_PLACE.lock().unwrap_or_else(|e| e.into_inner());
+    let (pages, with_home) = set.as_ref().map_or((0, 0), |s| (s.len(), s.iter().filter(|k| homes.of.contains_key(k)).count()));
+    drop(set);
+    let shown: u64 = IN_PLACE_BITS.iter().map(|w| u64::from(w.load(Relaxed).count_ones())).sum();
+    format!(
+        "; read in place (VICTORY_ARENA_ALIAS_IN_PLACE): {pages} pages ({} MB, {with_home} of them with a home), {shown} arena blocks show them; a frame {:.1} pages marked, {:.1} buffers/views placed in place ({:.2} MB), left to the mirror: {:.1} not all pages in place, {:.1} not one run or refused, {:.1} textures over such pages; arena sweep (guards, due blocks) {:.2} ms",
+        (pages * PAGE) >> 20,
+        per(IP_PAGES),
+        per(IP_PLACED),
+        per(IP_PLACED_BYTES) / 1e6,
+        per(IP_NOT_ALL),
+        per(IP_NOT_RUN),
+        per(IP_TEXTURES),
+        per(IP_SWEEP_US) / 1e3,
+    )
 }
 
 #[cfg(test)]
