@@ -191,7 +191,7 @@ fn close(pages: &[usize]) {
 
 /// Whether the instruction at `rip` is `lock`ed, and whether it reads and
 /// writes memory in one (read-modify-write).
-fn decode(rip: usize) -> (bool, bool) {
+pub(crate) fn decode(rip: usize) -> (bool, bool) {
     let mut b = [0u8; 15];
     if !crate::host::read_into(rip as *const u8, &mut b) {
         return (false, false);
@@ -249,7 +249,7 @@ fn module(rip: usize) -> Option<(String, usize)> {
 }
 
 /// Whose code `rip` is: 0 the title's, 1 the C runtime's, 2 ours, 3 other.
-fn who(rip: usize) -> usize {
+pub(crate) fn who(rip: usize) -> usize {
     let Some((name, _)) = module(rip) else { return 3 };
     if name.contains("victory-image") || name.contains("game_scarlett") {
         0

@@ -650,6 +650,7 @@ fn readable_len(addr: u64, max_bytes: u64) -> u64 {
     // The same for the arena's pages the no-access probe shut
     // (`VICTORY_ARENA_NOACCESS_PROBE=1`): opened, counted, before asking.
     crate::arena::probe::open(addr as usize, max_bytes as usize);
+    crate::arena::titleviews::open_range(addr as usize, max_bytes as usize);
     let mut cur = addr;
     let end = addr.saturating_add(max_bytes);
     while cur < end {

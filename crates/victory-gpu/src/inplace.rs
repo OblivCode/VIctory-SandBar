@@ -1112,6 +1112,29 @@ pub(crate) fn pages_of(page: usize) -> Vec<usize> {
     v.pages.get(&(section, offset + within as u64)).cloned().unwrap_or_default()
 }
 
+/// The view that shows title address `at`, as the runtime told it
+/// ([`title_memory_view`]): its address, bytes, section and offset there.
+pub(crate) fn view_of(at: usize) -> Option<(usize, usize, usize, u64)> {
+    let v = views();
+    let (&start, &(len, section, offset)) = v.views.range(..=at).next_back()?;
+    (at < start + len).then_some((start, len, section, offset))
+}
+
+/// The title's 64 KiB pages outside `[lo, hi)` that show a physical page
+/// it shows inside too, in address order (`crate::arena::titleviews`).
+pub(crate) fn shown_outside_of(lo: usize, hi: usize) -> Vec<usize> {
+    let v = views();
+    let mut out = Vec::new();
+    for shown in v.pages.values() {
+        if shown.len() >= 2 && shown.iter().any(|&a| (lo..hi).contains(&a)) {
+            out.extend(shown.iter().copied().filter(|&a| !(lo..hi).contains(&a)));
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// The title views that show any of the physical bytes `[offset, offset +
 /// len)` of `section`, as `(address, bytes)` ranges in address order; not
 /// those of a page shown in very many views (`MANY_VIEWS`).

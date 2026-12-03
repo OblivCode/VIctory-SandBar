@@ -506,6 +506,15 @@ pub fn bink_plane_decoded(movie: usize, at: usize, len: usize) -> bool {
 #[track_caller]
 pub fn arena_probe_title_call(at: usize, len: usize) {
     arena::probe::title_call(at, len);
+    arena::titleviews::open_range(at, len);
+}
+
+/// The title's `XMemVirtualAlloc` gave it `[at, at + len)`: noted with its
+/// caller for the title views' lines (`VICTORY_TITLE_WRITE_PLACES`,
+/// `VICTORY_TITLE_READS`; nothing without them).
+#[cfg(windows)]
+pub fn title_reserved(at: usize, len: usize, kind: u32, flags: u64, protect: u32) {
+    arena::titleviews::reserved(at, len, kind, flags, protect);
 }
 #[cfg(windows)]
 pub use watch::{
