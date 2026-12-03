@@ -198,10 +198,12 @@ pub(crate) fn from(kind: usize, source: usize, va: u64, len: u64) {
 
 /// Structure builds asked for (bottom and top levels), per frame.
 static CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-/// Host copies kept up to date that the builds read through, each counted
-/// once a frame: how many, and their whole lengths (what the copy path
-/// keeps and refreshes for the builds, against the bytes they name).
-static HELD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Host copies the builds read through, each counted once a frame: how
+/// many, and their whole lengths; and the bytes of the ranges the builds
+/// asked those copies to bring up to date (a refresh is of the range asked
+/// for, not the copy: these copies are the writers' own, made and kept for
+/// the title's shaders, not for the builds).
+static HELD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static HELD_SEEN: Mutex<(u64, Vec<u64>)> = Mutex::new((u64::MAX, Vec::new()));
 
 /// A structure build was asked for (`top`: a top level).
@@ -211,12 +213,14 @@ pub(crate) fn build_call(top: bool) {
     }
 }
 
-/// A build read through host copy `id` of `len` bytes (not title memory in
-/// place): counted once a frame.
-pub(crate) fn copy_held(id: u64, len: u64) {
+/// A build read `asked` bytes through host copy `id` of `len` bytes (not
+/// title memory in place), brought up to date over them: the copy counted
+/// once a frame.
+pub(crate) fn copy_held(id: u64, len: u64, asked: u64) {
     if !on() {
         return;
     }
+    HELD[2].fetch_add(asked, Relaxed);
     let frame = crate::frame::current();
     let mut seen = HELD_SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if seen.0 != frame {
@@ -369,13 +373,14 @@ pub(crate) fn line(frames: f64) {
     let p = PLACE_BYTES.each_ref().map(|c| mb(c.swap(0, Relaxed)));
     let f = FRESH.each_ref().map(|c| (per(c[0].swap(0, Relaxed)), mb(c[1].swap(0, Relaxed))));
     let [blas, tlas] = CALLS.each_ref().map(|c| per(c.swap(0, Relaxed)));
-    let [held_n, held_bytes] = HELD.each_ref().map(|c| c.swap(0, Relaxed));
+    let [held_n, held_bytes, held_asked] = HELD.each_ref().map(|c| c.swap(0, Relaxed));
     tracing::info!(
-        "hardware RT inputs per frame (VICTORY_HWRT_SOURCES=1): {blas:.1} BLAS and {tlas:.1} TLAS builds asked for;          the ranges they name {:.2} MB, of them read through a host copy or a small copy {:.2} MB; host copies          kept up to date that they read through {:.1}, {:.2} MB whole",
+        "hardware RT inputs per frame (VICTORY_HWRT_SOURCES=1): {blas:.1} BLAS and {tlas:.1} TLAS builds asked for;          the ranges they name {:.2} MB, of them read through a host copy or a small copy {:.2} MB; host copies          they read through {:.1} ({:.2} MB whole, the writers' own), brought up to date over the ranges read only,          {:.2} MB asked",
         mb(named),
         mb(copied),
         per(held_n),
         mb(held_bytes),
+        mb(held_asked),
     );
     tracing::info!(
         "hardware RT sources per frame (VICTORY_HWRT_SOURCES=1), reads by kind and source, count (MB){kinds}; \

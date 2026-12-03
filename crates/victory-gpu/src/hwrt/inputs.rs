@@ -84,7 +84,7 @@ pub(super) fn resolve(list: &HostList, kind: usize, va: u64, len: u64) -> Option
     }
     if let Some(sh) = writer {
         crate::rtsources::from(kind, WRITER, va, len);
-        crate::rtsources::copy_held(sh.id(), sh.span().1);
+        crate::rtsources::copy_held(sh.id(), sh.span().1, len);
         sh.refresh(list, va, len);
         list.keep(&sh.buffer);
         return Some(sh.gpu(va));
@@ -120,7 +120,7 @@ fn through_copy(list: &HostList, kind: usize, va: u64, len: u64) -> Option<u64> 
     crate::rtsources::read(kind, sh.as_deref(), va, len);
     let sh = sh?;
     if !sh.in_place() {
-        crate::rtsources::copy_held(sh.id(), sh.span().1);
+        crate::rtsources::copy_held(sh.id(), sh.span().1, len);
     }
     sh.refresh(list, va, len);
     list.keep(&sh.buffer);

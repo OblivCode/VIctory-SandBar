@@ -2760,7 +2760,15 @@ impl HwRtManager {
     ) -> Option<(u64, u32)> {
         let ib = ib_va & !3;
         let wanted = icount / 3;
-        if ib == 0 || wanted == 0 || vertex_count == 0 || !title_readable(ib, 8) {
+        // Asked first, before any read of title memory: with the decode on
+        // the CPU (the default), only meshlet indices shaders write are
+        // decoded here, and the header's read (a `VirtualQuery` too) is not
+        // paid for the others (2026-12-03: ~900 a frame, every meshlet
+        // geometry of every build, with it asked after).
+        if ib == 0 || wanted == 0 || vertex_count == 0 || !gpu_decode() && !inputs::card_written(ib, 12) {
+            return None;
+        }
+        if !title_readable(ib, 8) {
             return None;
         }
         crate::rtsources::cpu(crate::rtsources::CPU_MESHLET, ib, 8);
@@ -2781,7 +2789,7 @@ impl HwRtManager {
         // than `base_vi` (17 bits) and a 7-bit local index.
         let vi_count = (u64::from(w1) * 3).min(0x1_FFFF + 0x7F + 1);
         let len = vi_off + vi_count * 2;
-        if len > u64::from(u32::MAX) || !gpu_decode() && !inputs::card_written(ib, len) {
+        if len > u64::from(u32::MAX) {
             return None;
         }
         let src = inputs::resolve(list, crate::rtsources::INDICES, ib, len)?;
