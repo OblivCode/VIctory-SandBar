@@ -760,6 +760,18 @@ struct Placement {
 ///   go to the slow cores nowhere: on one the frame would wait longer.
 /// - Each set kept to the cache the title's threads are busiest under, where
 ///   enough of it is there.
+///
+/// Where one last-level cache is half again as large as another or more (3D
+/// V-Cache on one CCD), all of ours stay under the title's home cache, on its
+/// cores if need be: the submitting thread on the core there the title loads
+/// least (the last such, core 0 taking most interrupts), kept for it; the rest
+/// on the free processors there, else on all there but the submitting
+/// thread's core. The list translators too: the thread that serves the line
+/// of submissions waits for their translations (`list::thin`). With them all
+/// on the other CCD of a 7900X3D (the title on 0-13, ours on 14-23), frames
+/// were 1.7-3.4 ms slower once settled, median 37.3-38.7 ms against 35.3-36.6
+/// (in-run A/B of 15 s phases, about 4,500 draws a frame, 2026-12-03): the
+/// way between the CCDs cost more than the free cores gained.
 fn decide(m: &Machine, masks: &[u64], kept: Option<u8>) -> Option<Placement> {
     let all = m.all();
     // A mask of every processor (or of none here) pins nothing.
@@ -774,6 +786,8 @@ fn decide(m: &Machine, masks: &[u64], kept: Option<u8>) -> Option<Placement> {
         .max_by(|&a, &b| load(m.under(a)).total_cmp(&load(m.under(b))).then(bytes(a).cmp(&bytes(b))).then(b.cmp(&a)))
         .unwrap_or(0);
     let fast = m.fast();
+    let sizes = || m.caches.iter().filter(|c| c.0 & all != 0).map(|c| u64::from(c.1));
+    let vcache = m.caches.len() > 1 && sizes().max().unwrap_or(0) * 2 >= sizes().min().unwrap_or(0) * 3;
     let (submit, taken) = match kept {
         Some(core) => (0, m.core(core)),
         None => {
@@ -786,18 +800,23 @@ fn decide(m: &Machine, masks: &[u64], kept: Option<u8>) -> Option<Placement> {
                     2
                 }
             };
-            let best = m.lps.iter().filter(|l| l.bit() & fast != 0).min_by(|a, b| {
+            let at_home = m.lps.iter().any(|l| l.bit() & fast != 0 && l.cache == home);
+            let best = m.lps.iter().filter(|l| l.bit() & fast != 0 && !(vcache && at_home && l.cache != home)).min_by(|a, b| {
+                let order = if vcache { b.lp.cmp(&a.lp) } else { a.lp.cmp(&b.lp) };
                 tier(a)
                     .cmp(&tier(b))
                     .then((a.cache != home).cmp(&(b.cache != home)))
                     .then(load(m.core(a.core)).total_cmp(&load(m.core(b.core))))
-                    .then(a.lp.cmp(&b.lp))
+                    .then(order)
             });
             match best {
                 None => (0, 0),
                 Some(l) => match tier(l) {
                     0 => (m.core(l.core), m.core(l.core)),
                     1 => (m.core(l.core) & !pinned, m.core(l.core)),
+                    // Under the V-Cache, on the title's own core: the rest
+                    // of ours kept off it all the same.
+                    _ if vcache => (m.core(l.core), m.core(l.core)),
                     // On the title's own processors: its threads there are
                     // not kept off, so ours are not either.
                     _ => (m.core(l.core), 0),
@@ -810,6 +829,12 @@ fn decide(m: &Machine, masks: &[u64], kept: Option<u8>) -> Option<Placement> {
     let least = (m.lps.len() / 8).max(2) as u32;
     let home_bits = m.under(home);
     let narrow = |set: u64| if (set & home_bits).count_ones() >= least { set & home_bits } else { set };
+    if vcache {
+        let there = |kind: u64| {
+            if (free & kind & home_bits).count_ones() >= least { free & kind & home_bits } else { home_bits & kind & !taken }
+        };
+        return Some(Placement { submit, lists: there(all), helpers: there(fast), home });
+    }
     let lists = if (free & slow).count_ones() >= least {
         narrow(free & slow)
     } else if free.count_ones() >= least {
@@ -1226,40 +1251,53 @@ mod tests {
 
     /// Ryzen 9 7950X3D: two caches of eight cores with SMT, the larger on
     /// the first (0-15). The title has 0-13: the submitting thread on the
-    /// free core under the larger cache, ours on the other.
+    /// free core under the larger cache, the rest of ours there too, on the
+    /// title's cores (the other CCD is too far for what the frame waits for).
     #[test]
-    fn on_two_caches_the_submitting_thread_stays_under_the_titles() {
+    fn on_a_v_cache_part_ours_stay_under_the_titles_cache() {
         let m = machine(16, 2, |_| 0, |c| usize::from(c >= 8), &[96 * MB, 32 * MB]);
         let p = decide(&m, &TITLE, None).unwrap();
         assert_eq!((p.home, p.submit), (0, 0xc000));
-        assert_eq!(p.lists, 0xffff_0000);
-        assert_eq!(p.helpers, 0xffff_0000);
-        // A title that pins only 0-7: the submitting thread on the next core
-        // under its cache, and the rest of that cache ours.
+        assert_eq!(p.lists, 0x3fff);
+        assert_eq!(p.helpers, 0x3fff);
+        // A title that pins only 0-7: the submitting thread on the last free
+        // core under its cache, the rest of that cache ours.
         let p = decide(&m, &[0xff], None).unwrap();
-        assert_eq!(p.submit, 0x300);
-        assert_eq!(p.lists, 0xfc00);
+        assert_eq!(p.submit, 0xc000);
+        assert_eq!(p.lists, 0x3f00);
         // With a core of its own (`VICTORY_CACHE_CORES=1` or
         // `VICTORY_SUBMIT_CORE_ALONE=1`), the submitting thread is left
         // there and ours kept off it.
         let p = decide(&m, &TITLE, Some(7)).unwrap();
         assert_eq!(p.submit, 0);
+        assert_eq!(p.lists, 0x3fff);
+    }
+
+    /// Ryzen 9 7950X: two caches alike. The submitting thread on the free
+    /// core under the title's, ours on the other CCD, where all is free.
+    #[test]
+    fn on_two_caches_alike_ours_go_to_the_free_ccd() {
+        let m = machine(16, 2, |_| 0, |c| usize::from(c >= 8), &[32 * MB, 32 * MB]);
+        let p = decide(&m, &TITLE, None).unwrap();
+        assert_eq!((p.home, p.submit), (0, 0xc000));
         assert_eq!(p.lists, 0xffff_0000);
+        assert_eq!(p.helpers, 0xffff_0000);
     }
 
     /// The Ryzen 9 7900X3D here: two caches of six cores with SMT, the
     /// larger on 0-11; the title gives its threads 0xff, 0x1f00, 0x2000 and
     /// 0x3fff (and all 24, and none; log of 2026-12-03). Nothing is free
-    /// under its cache: the submitting thread on the first free core of the
-    /// other, ours on the four after it.
+    /// under its cache, and ours stay there all the same: the submitting
+    /// thread on the last of the cores the title loads least (its pool of
+    /// 0-7), the rest of ours on the others there.
     #[test]
-    fn on_this_ryzen_ours_go_to_the_cores_the_title_leaves() {
+    fn on_this_ryzen_ours_stay_on_the_v_cache_ccd_beside_the_title() {
         let m = machine(12, 2, |_| 0, |c| usize::from(c >= 6), &[96 * MB, 32 * MB]);
         let p = decide(&m, &[0xff_ffff, 0, 0x3fff, 0x1f00, 0xff, 0x2000], None).unwrap();
         assert_eq!(p.home, 0);
-        assert_eq!(processors(p.submit), "14-15");
-        assert_eq!(processors(p.lists), "16-23");
-        assert_eq!(processors(p.helpers), "16-23");
+        assert_eq!(processors(p.submit), "6-7");
+        assert_eq!(processors(p.lists), "0-5,8-11");
+        assert_eq!(processors(p.helpers), "0-5,8-11");
         assert_eq!(m.describe(), "24 logical processors on 12 cores (SMT), one class, caches 0-11 96 MB, 12-23 32 MB");
     }
 
