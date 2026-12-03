@@ -148,6 +148,8 @@ pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, 
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
+    SLOT_LIVE, LIVE_FLAGS, LIVE_MIN_T, LIVE_SYNTH_UP, LIVE_SCRUB_IMAGES, LIVE_SCRUB_BUFFERS, LIVE_INF_CLAMP, LIVE_COLOUR, LIVE_IMAGE,
+    LIVE_TYPED, LIVE_RAW, LIVE_GLOBAL, LIVE_DWORDS,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
@@ -354,6 +356,38 @@ pub fn hw_rt_lift() -> bool {
 /// 33ceb0a). Part of the translation: the shader cache keys on it while on.
 pub fn hw_rt_min_t() -> bool {
     lower::rayquery::min_t_clamp()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_live`], for its thread only.
+    pub(crate) static TEST_LIVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_HWRT_LIVE=1` (off by default): every ray-tracing experiment is
+/// translated in at once, each applied where the flags dword of
+/// [`SLOT_LIVE`] says, which the host writes each frame from the F1 menu
+/// (`VICTORY_HWRT_LIVE_FLAGS`, or the experiments' own switches, at the
+/// start): the running minimum of hit distances (`VICTORY_HWRT_MIN_T`), the
+/// synthetic triangle's steady normal (`VICTORY_HWRT_SYNTH_UP`), the NaN
+/// scrub of colours and image stores (`VICTORY_NAN_SCRUB`), a scrub of
+/// floats stored to buffers, and infinities held to ±65504
+/// (`VICTORY_NAN_SCRUB_INF_CLAMP`). With it those switches change no
+/// translation; this one is in the shader cache key while on. Diagnostics
+/// builds also count the non-finite values found at each kind of store.
+pub fn hw_rt_live() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LIVE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HWRT_LIVE").is_some_and(|v| v == "1"))
+}
+
+/// Whether [`hw_rt_live`]'s translations count non-finite values (this
+/// crate's diagnostics feature): part of their cache key.
+pub fn hw_rt_live_counts() -> bool {
+    cfg!(feature = "diagnostics")
 }
 
 /// `VICTORY_HWRT_SYNTH_UP=1` (diagnostic, off by default): a lifted query's
@@ -3270,6 +3304,57 @@ mod tests {
                 patches: vec![],
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// `VICTORY_HWRT_LIVE=1`: a pixel program writing colours it computed
+    /// gets `SLOT_LIVE` (the flags read once) and still validates; without it
+    /// nothing of the kind is there.
+    #[test]
+    #[cfg(windows)]
+    fn with_live_experiments_a_colour_scrub_reads_the_flags_and_validates() {
+        let words = [
+            0x0808_0504u32, // v_sub_f32 v4, v4, v2
+            0x080A_0705,    // v_sub_f32 v5, v5, v3
+            0xF800_180F,
+            0x0302_0504, // exp mrt0 v4, v5, v2, v3 done vm
+            0xBF81_0000,
+        ];
+        let lowered = |live: bool| {
+            let was = TEST_LIVE.replace(Some(live));
+            let mut native = emit_native(&words, 1 << 1 | 1 << 8 | 1 << 9);
+            native.vgprs = 8;
+            let element = |name: &str, kind, interp, usage| SigElement {
+                name: name.into(),
+                index: 0,
+                kind,
+                comp: 9,
+                interp,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage,
+                half: false,
+            };
+            let isg1 = container::signature(&[element("SV_Position", 3, 4, 3)], true);
+            let osg1 = container::signature(&[element("SV_Target", 16, 0, 15)], false);
+            let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+            let c = Container::parse(&bytes).unwrap();
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let ps = emit(&c, &native, &p, &st, &io, &res);
+            TEST_LIVE.set(was);
+            ps.unwrap()
+        };
+        let off = lowered(false);
+        assert!(!off.root_uavs.contains(&SLOT_LIVE));
+        let on = lowered(true);
+        assert_eq!(on.root_uavs, [SLOT_LIVE], "the flags' buffer, and nothing else");
+        if let Some(path) = super::validator::Validator::default_path() {
+            let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+            v.validate(&mut on.dxil.clone()).unwrap();
         }
     }
 

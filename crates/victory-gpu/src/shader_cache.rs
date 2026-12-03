@@ -150,7 +150,13 @@ fn build() -> [u8; 32] {
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
         // So are the switches that pick the form of a translation ([`KEYED`]).
+        // (With `VICTORY_HWRT_LIVE=1` the NaN scrub is a flag the shaders
+        // read, not a form: [`experiments_key`].)
+        let live = victory_shader::emit::hw_rt_live();
         for name in KEYED {
+            if live && name == "VICTORY_NAN_SCRUB" {
+                continue;
+            }
             bytes.extend_from_slice(name.as_bytes());
             append_setting_value(&mut bytes, std::env::var_os(name).as_deref());
         }
@@ -178,28 +184,16 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
-        // And the NaN scrub (`VICTORY_NAN_SCRUB=1`), only while it is on, as above.
-        if std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1") {
-            bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=1");
-            bytes.push(0);
-            // And infinities held to ±65504 by it (`VICTORY_NAN_SCRUB_INF_CLAMP=1`),
-            // only while on: without the scrub it changes nothing.
-            if std::env::var_os("VICTORY_NAN_SCRUB_INF_CLAMP").is_some_and(|v| v == "1") {
-                bytes.extend_from_slice(b"VICTORY_NAN_SCRUB_INF_CLAMP=1");
-                bytes.push(0);
-            }
-        }
-        // And the running minimum of hit distances kept below the committed
-        // hit (`VICTORY_HWRT_MIN_T=1`), only while it is on, as above.
-        if victory_shader::emit::hw_rt_min_t() {
-            bytes.extend_from_slice(b"VICTORY_HWRT_MIN_T=1");
-            bytes.push(0);
-        }
-        // And the synthetic triangles' steady normal (`VICTORY_HWRT_SYNTH_UP=1`).
-        if victory_shader::emit::hw_rt_synth_up() {
-            bytes.extend_from_slice(b"VICTORY_HWRT_SYNTH_UP=1");
-            bytes.push(0);
-        }
+        // And the ray-tracing experiments ([`experiments_key`]).
+        let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+        bytes.extend_from_slice(&experiments_key(Experiments {
+            live,
+            counts: victory_shader::emit::hw_rt_live_counts(),
+            nan_scrub: on("VICTORY_NAN_SCRUB"),
+            inf_clamp: on("VICTORY_NAN_SCRUB_INF_CLAMP"),
+            min_t: victory_shader::emit::hw_rt_min_t(),
+            synth_up: victory_shader::emit::hw_rt_synth_up(),
+        }));
         // And sampled-slot marks (`VICTORY_SAMPLED_MARKS=1`): shaders translated
         // with root UAV `u251` (`SLOT_SAMPLED`) must never be served when the
         // switch is off, or `draw` leaves the root UAV unbound and the GPU faults.
@@ -254,6 +248,55 @@ fn append_setting_value(bytes: &mut Vec<u8>, value: Option<&std::ffi::OsStr>) {
         bytes.extend_from_slice(value.as_encoded_bytes());
     }
     bytes.push(0);
+}
+
+/// The switches of the ray-tracing experiments as the translator sees them.
+#[derive(Clone, Copy, Default)]
+struct Experiments {
+    /// `VICTORY_HWRT_LIVE=1`, and whether its translations count (the
+    /// translator's diagnostics feature).
+    live: bool,
+    counts: bool,
+    nan_scrub: bool,
+    inf_clamp: bool,
+    min_t: bool,
+    synth_up: bool,
+}
+
+/// The part of the key the ray-tracing experiments add, each only while on,
+/// so that the translations cached without them are still served without
+/// them. With `VICTORY_HWRT_LIVE=1` every experiment is translated in and
+/// picked by a flag the shaders read (`victory_shader::emit::hw_rt_live`):
+/// only that switch is keyed then, and the others pick nothing.
+fn experiments_key(e: Experiments) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut add = |name: &[u8]| {
+        bytes.extend_from_slice(name);
+        bytes.push(0);
+    };
+    if e.live {
+        add(if e.counts { b"VICTORY_HWRT_LIVE=1 counted" } else { b"VICTORY_HWRT_LIVE=1" });
+        return bytes;
+    }
+    // The NaN scrub (`VICTORY_NAN_SCRUB=1`), and infinities held to ±65504
+    // by it (`VICTORY_NAN_SCRUB_INF_CLAMP=1`: without the scrub it changes
+    // nothing).
+    if e.nan_scrub {
+        add(b"VICTORY_NAN_SCRUB=1");
+        if e.inf_clamp {
+            add(b"VICTORY_NAN_SCRUB_INF_CLAMP=1");
+        }
+    }
+    // The running minimum of hit distances kept below the committed hit
+    // (`VICTORY_HWRT_MIN_T=1`).
+    if e.min_t {
+        add(b"VICTORY_HWRT_MIN_T=1");
+    }
+    // The synthetic triangles' steady normal (`VICTORY_HWRT_SYNTH_UP=1`).
+    if e.synth_up {
+        add(b"VICTORY_HWRT_SYNTH_UP=1");
+    }
+    bytes
 }
 
 /// What tells one set of translations from another ([`build`]).
@@ -1059,6 +1102,49 @@ mod tests {
         assert_ne!(default_key, opt_in_on, "VICTORY_BVH_NO_HIT=1 must use a distinct key");
     }
 
+    /// The ray-tracing experiments add nothing to the key while off, each its
+    /// own while on, and with `VICTORY_HWRT_LIVE=1` that alone: the others
+    /// then pick no translation.
+    #[test]
+    fn the_rt_experiments_are_keyed_only_while_on() {
+        use super::{Experiments, experiments_key};
+        let off = Experiments::default();
+        assert!(experiments_key(off).is_empty(), "nothing while all are off");
+        let one = |f: fn(&mut Experiments)| {
+            let mut e = off;
+            f(&mut e);
+            experiments_key(e)
+        };
+        let keys = [
+            one(|e| e.nan_scrub = true),
+            one(|e| e.min_t = true),
+            one(|e| e.synth_up = true),
+            one(|e| e.live = true),
+        ];
+        for (i, a) in keys.iter().enumerate() {
+            assert!(!a.is_empty());
+            for b in &keys[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        assert!(one(|e| e.inf_clamp = true).is_empty(), "the clamp alone changes nothing");
+        assert_ne!(one(|e| { e.nan_scrub = true; e.inf_clamp = true }), keys[0]);
+        let live = |f: fn(&mut Experiments)| {
+            let mut e = Experiments { live: true, ..off };
+            f(&mut e);
+            experiments_key(e)
+        };
+        for f in [
+            (|e: &mut Experiments| e.nan_scrub = true) as fn(&mut Experiments),
+            |e| e.inf_clamp = true,
+            |e| e.min_t = true,
+            |e| e.synth_up = true,
+        ] {
+            assert_eq!(live(f), keys[3], "with VICTORY_HWRT_LIVE=1 the others pick nothing");
+        }
+        assert_ne!(live(|e| e.counts = true), keys[3], "counted translations apart");
+    }
+
     /// Every switch the translator reads (`victory_shader::emit::SWITCHES`,
     /// gathered from its sources at build time) is in the key by name
     /// ([`KEYED`]), in it another way, or changes no translation. A new one
@@ -1087,6 +1173,8 @@ mod tests {
             // Keyed only when on, as VICTORY_EARLY_DEPTH.
             "VICTORY_HWRT_MIN_T",
             "VICTORY_HWRT_SYNTH_UP",
+            // Keyed only when on (`experiments_key`).
+            "VICTORY_HWRT_LIVE",
             // Keyed only when on with VICTORY_NAN_SCRUB=1 (it changes nothing without).
             "VICTORY_NAN_SCRUB_INF_CLAMP",
         ];

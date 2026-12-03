@@ -3225,6 +3225,21 @@ impl State {
                     }
                     continue;
                 }
+                if slot == victory_shader::emit::SLOT_LIVE {
+                    // Ours: the ray-tracing experiments' flags and counts
+                    // (`VICTORY_HWRT_LIVE=1`).
+                    if let Some(gpu) = crate::rtlive::address() {
+                        // SAFETY: an open list; the buffer lives as long as the process.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_MEET {
                     if let Some(gpu) = crate::host::bind_defrag_counter(&list.list) {
                         // SAFETY: an open list; the buffer lives for the process.
@@ -6867,7 +6882,10 @@ impl State {
             }
             for (views, write) in [(&stage.root_cbvs, false), (&stage.root_srvs, false), (&stage.root_uavs, true)] {
                 for &RootViewBinding { slot, .. } in views {
-                    if slot == victory_shader::emit::SLOT_FAULTS || slot == victory_shader::emit::SLOT_TABLE_STRIDES {
+                    if slot == victory_shader::emit::SLOT_FAULTS
+                        || slot == victory_shader::emit::SLOT_TABLE_STRIDES
+                        || (write && slot == victory_shader::emit::SLOT_LIVE)
+                    {
                         continue;
                     }
                     let Some(&Root::View(address)) = roots.get(usize::from(slot)) else {

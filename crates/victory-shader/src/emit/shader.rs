@@ -85,6 +85,42 @@ pub const SLOT_MEET: u8 = 252;
 /// `key % PAIR_MISS_ENTRIES`, then the number of waves that ran out. The host
 /// reads it back and names the programs in its frame log.
 pub const SLOT_PAIR_MISSES: u8 = 250;
+/// With `VICTORY_HWRT_LIVE=1` (`lower::live`): the root UAV `u<SLOT_LIVE>`
+/// in [`ROOT_CBV_SPACE`], [`LIVE_DWORDS`] dwords. Dword 0 ([`LIVE_FLAGS`]) is
+/// written by the host each frame: which of the ray-tracing experiments a
+/// shader applies ([`LIVE_MIN_T`] and the rest), all translated in and
+/// chosen while the title runs. The dwords after it count, in diagnostics
+/// builds, the non-finite values found at each kind of store
+/// ([`LIVE_COLOUR`]..[`LIVE_GLOBAL`]), NaN then infinity, replaced or not.
+/// Bound only for shaders with such a site.
+pub const SLOT_LIVE: u8 = 249;
+/// The dword of [`SLOT_LIVE`] holding the flags.
+pub const LIVE_FLAGS: u32 = 0;
+/// A lifted ray query's running minimum of hit distances kept below the
+/// committed hit (as `VICTORY_HWRT_MIN_T=1`).
+pub const LIVE_MIN_T: u32 = 1;
+/// The synthetic triangle's normal the instance's +Y (as `VICTORY_HWRT_SYNTH_UP=1`).
+pub const LIVE_SYNTH_UP: u32 = 2;
+/// Non-finite colours pixel shaders write and float image stores made 0 (as
+/// `VICTORY_NAN_SCRUB=1`).
+pub const LIVE_SCRUB_IMAGES: u32 = 4;
+/// Non-finite floats stored to typed, raw and structured buffers and through
+/// global addresses made 0: only words the program computed as floats.
+pub const LIVE_SCRUB_BUFFERS: u32 = 8;
+/// With either scrub, an infinity becomes ±65504 instead of 0 (as
+/// `VICTORY_NAN_SCRUB_INF_CLAMP=1`).
+pub const LIVE_INF_CLAMP: u32 = 16;
+/// Kinds of store counted in [`SLOT_LIVE`] (two dwords each from dword 1:
+/// NaN, infinity): colours pixel shaders write, image stores, typed buffer
+/// stores, raw and structured buffer stores, global stores.
+pub const LIVE_COLOUR: u32 = 0;
+pub const LIVE_IMAGE: u32 = 1;
+pub const LIVE_TYPED: u32 = 2;
+pub const LIVE_RAW: u32 = 3;
+pub const LIVE_GLOBAL: u32 = 4;
+/// Dwords of the [`SLOT_LIVE`] buffer.
+pub const LIVE_DWORDS: u32 = 1 + 2 * 5;
+
 /// First root SRV `t<n>` in [`ROOT_CBV_SPACE`] of the hardware ray-tracing
 /// acceleration structures (`VICTORY_HW_RT=1`, `rayquery.rs`): a console
 /// traversal loop lifted to a DXR 1.1 `RayQuery` reads its top-level
