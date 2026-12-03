@@ -36,6 +36,7 @@ pub mod cardpool;
 pub mod memory_model;
 #[cfg(windows)]
 mod arena;
+mod bink_planes;
 #[cfg(windows)]
 pub mod copycount;
 #[cfg(windows)]
@@ -403,6 +404,26 @@ pub fn dstorage_plain_written(at: usize, src: &[u8]) {
 #[cfg(windows)]
 pub fn direct_fence() {
     arena::homes::direct_fence();
+}
+
+/// The title registered a Bink movie's frame planes, `(address, bytes)`
+/// each (`victory-hle`'s `bink`): with `VICTORY_BINK_FROM_RAM` the card reads
+/// them from the PC's memory (`bink_planes`).
+#[cfg(windows)]
+pub fn bink_planes_registered(movie: usize, planes: &[(usize, usize)]) {
+    bink_planes::registered(movie, planes);
+}
+/// The title closed a Bink movie: its planes' heaps in the PC's memory go.
+#[cfg(windows)]
+pub fn bink_planes_closed(movie: usize) {
+    bink_planes::closed(movie);
+}
+/// A frame was decoded into a Bink plane at `at`: whether the card reads it
+/// from the PC's memory (nothing to copy); `false`, tell it written
+/// ([`bink_frame_written`]) as before.
+#[cfg(windows)]
+pub fn bink_plane_decoded(movie: usize, at: usize, len: usize) -> bool {
+    bink_planes::decoded(movie, at, len)
 }
 
 /// The title asks Windows about `[at, at + len)` (`XMemVirtualQuery`): the

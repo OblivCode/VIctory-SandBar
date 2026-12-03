@@ -119,6 +119,14 @@ pub(crate) struct Staging {
     /// (`VICTORY_PAGES_ON_CARD=1`) but detiled from title memory after all:
     /// why (`crate::arena::homes::RAM_WHY`; 0: not so).
     ram_why: u8,
+    /// Over a Bink plane the card reads from the PC's memory
+    /// (`crate::bink_planes`): uploaded by a copy on the card from there.
+    #[cfg(windows)]
+    bink: Option<crate::bink_planes::Source>,
+    /// The plane's count of decoded frames at the last such upload a
+    /// submitted list made (0: none yet).
+    #[cfg(windows)]
+    bink_seen: std::sync::atomic::AtomicU64,
 }
 
 /// A texture's detiling on the card ([`Staging::gpu`]).
@@ -1552,6 +1560,13 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         let footprint = staging.footprints[0].Footprint;
         let pitch = footprint.RowPitch as usize;
         let bytes = pitch * staging.rows[0] as usize;
+        // On a Bink plane the card reads from the PC's memory
+        // (`crate::bink_planes`): copied on the card from there, where the
+        // decoder wrote it, and only when a frame was decoded since.
+        #[cfg(windows)]
+        if bink_upload(list, resource, texture, &staging, at, pitch, bytes) {
+            return;
+        }
         // Its memory is what it was when a list last recorded its upload:
         // the host copy already holds these bytes.
         if plane_same() && staging.uploaded.load(Relaxed) && staging.plane_unchanged() {
@@ -2024,6 +2039,39 @@ fn guard_upload(list: &HostList, resource: This) -> bool {
             unsafe { (value as *mut u64).write_volatile(1) };
             over_write(r, true);
         }
+    });
+    true
+}
+
+/// [`upload_from`]'s upload of a movie plane over a Bink plane the card
+/// reads from the PC's memory (`crate::bink_planes`): one copy on the card
+/// from there, recorded only when a frame was decoded since a submitted
+/// list last made it. `false`: filled from title memory as before.
+#[cfg(windows)]
+fn bink_upload(list: &HostList, resource: This, texture: &ID3D12Resource, staging: &Arc<Staging>, at: usize, pitch: usize, bytes: usize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(source) = &staging.bink else {
+        return false;
+    };
+    let mip = &staging.layout.mips[0];
+    let whole = staging.footprints.len() == 1 && staging.footprints[0].Offset == 0 && mip.offset == 0;
+    let title_pitch = mip.pitch as usize * staging.layout.desc.element_bytes as usize;
+    let Ok(up) = crate::bink_planes::upload(source, at, bytes, pitch, title_pitch, whole) else {
+        return false;
+    };
+    crate::streamline::note_plane_upload();
+    if staging.uploaded.load(Relaxed) && staging.bink_seen.load(Relaxed) == up.generation {
+        crate::bink_planes::unchanged();
+        return true;
+    }
+    record_upload(list, resource, texture, staging, &up.buffer, up.base);
+    list.keep(&up.buffer);
+    list.hold(Box::new(up.held));
+    crate::bink_planes::uploaded(bytes as u64);
+    let (staging, generation) = (staging.clone(), up.generation);
+    list.defer_host(move || {
+        staging.uploaded.store(true, Relaxed);
+        staging.bink_seen.store(generation, Relaxed);
     });
     true
 }
@@ -3520,6 +3568,14 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     // it lies, whatever `VICTORY_GPU_DETILE` says.
     #[cfg(windows)]
     crate::arena::mirror::made_over(true, memory as u64, layout.size);
+    // On a Bink plane the card reads from the PC's memory
+    // (`crate::bink_planes`): uploaded from there, not over the mirror.
+    #[cfg(windows)]
+    let bink = if crate::cardpool::in_front(memory as u64, layout.size) {
+        None
+    } else {
+        crate::bink_planes::source(memory as usize, layout.size as usize)
+    };
     #[cfg(windows)]
     let card = if crate::cardpool::in_front(memory as u64, layout.size) {
         crate::cardpool::placed_in_front(memory as u64, layout.size).map(|p| p.gpu)
@@ -3533,7 +3589,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     let (card, mirrored) = match card {
         // (A texture read from a later level too: its levels are detiled
         // from where they lie as the whole texture's are.)
-        None if crate::arena::mirror::textures_at(memory as u64)
+        None if bink.is_none()
+            && crate::arena::mirror::textures_at(memory as u64)
             // (Not one the card writes, a render target, depth or unordered
             // access: what it renders would be detiled over from the mirror.)
             && (d.Flags.0
@@ -3592,6 +3649,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     // memory: why (`crate::arena::homes::RAM_WHY`).
     #[cfg(windows)]
     let ram_why: u8 = if card.is_some()
+        || bink.is_some()
         || !crate::arena::mirror::pages()
         || !crate::arena::range().is_some_and(|(lo, hi)| (memory as usize) >= lo && (memory as usize) < hi)
     {
@@ -3614,6 +3672,29 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     };
     #[cfg(not(windows))]
     let ram_why: u8 = 0;
+    // `VICTORY_BINK_READS=1`: a texture over a Bink plane, and how it is read.
+    #[cfg(windows)]
+    crate::bink_planes::texture_made(memory as usize, layout.size as usize, || {
+        format!(
+            "{}x{} f{} levels {} flags {:#x}, title pitch {} bytes, host pitch {}, {}",
+            d.Width,
+            d.Height,
+            d.Format.0,
+            d.MipLevels,
+            d.Flags.0,
+            layout.mips.first().map_or(0, |m| m.pitch as u64 * layout.desc.element_bytes as u64),
+            footprints.first().map_or(0, |f| f.Footprint.RowPitch),
+            if bink.is_some() {
+                "on a plane in the PC's memory (a movie plane is uploaded from there)"
+            } else if mirrored {
+                "detiled on the card from the arena's mirror (the homes)"
+            } else if card.is_some() {
+                "detiled on the card from the card's memory"
+            } else {
+                "filled from title memory"
+            }
+        )
+    });
     if card.is_some() && !mirrored {
         CARD_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -3682,6 +3763,10 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         card_seen: std::sync::atomic::AtomicU64::new(u64::MAX),
         pool_asked: std::sync::atomic::AtomicU64::new(0),
         ram_why,
+        #[cfg(windows)]
+        bink,
+        #[cfg(windows)]
+        bink_seen: std::sync::atomic::AtomicU64::new(0),
     });
     map.insert(resource as usize, s.clone());
     live_add(resource as usize, memory as usize);
