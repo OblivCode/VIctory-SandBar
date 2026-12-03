@@ -183,6 +183,12 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=1");
             bytes.push(0);
         }
+        // And the VOP3 forms of 16-bit VOP1/VOP2 operations ignoring op_sel
+        // (`VICTORY_OPSEL_VOP3=1`), only while it is on, as above.
+        if victory_shader::emit::opsel_vop3() {
+            bytes.extend_from_slice(b"VICTORY_OPSEL_VOP3=1");
+            bytes.push(0);
+        }
         // And sampled-slot marks (`VICTORY_SAMPLED_MARKS=1`): shaders translated
         // with root UAV `u251` (`SLOT_SAMPLED`) must never be served when the
         // switch is off, or `draw` leaves the root UAV unbound and the GPU faults.
@@ -1067,6 +1073,8 @@ mod tests {
             "VICTORY_HW_RT",
             // Keyed only when 0 and hardware ray tracing is on (no loop lifted).
             "VICTORY_HW_RT_LIFT",
+            // Keyed only when on, as VICTORY_EARLY_DEPTH.
+            "VICTORY_OPSEL_VOP3",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,
