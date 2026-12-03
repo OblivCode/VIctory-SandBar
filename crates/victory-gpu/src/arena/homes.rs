@@ -1144,6 +1144,9 @@ pub(crate) fn outside_write(rip: usize, at: usize) {
     }
     SITE_FAULTS[0].fetch_add(1, Relaxed);
     ages(at & !(PAGE - 1), lo, hi);
+    // Where they land, by the title's reservation (`VICTORY_TITLE_WRITE_PLACES`,
+    // `VICTORY_TITLE_READS`).
+    super::titleviews::written(at, rip);
     let mut i = (rip.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 7) % SITES;
     for _ in 0..SITES {
         match SITE_RIP[i].compare_exchange(0, rip, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire) {

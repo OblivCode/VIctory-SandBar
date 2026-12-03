@@ -4646,6 +4646,8 @@ pub struct KernelWrite(
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     // Before anything else: the kernel's write must find them open.
     let held = crate::arena::probe::hold(at, len);
+    // (Pages the title views' read probe sampled there: opened, left out.)
+    crate::arena::titleviews::open_range(at, len);
     #[cfg(windows)]
     if crate::copycount::copies_on() {
         crate::copycount::noted_write("file reads", at as u64, len as u64);
@@ -5477,6 +5479,12 @@ pub(crate) fn install() {
         // opened and counted, before anything here sends a copy of ours to
         // its failing exit.
         if crate::arena::probe::fault(info) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // The title views' read probe (`VICTORY_TITLE_READS`): its sampled
+        // pages' touches and steps, before anything here sends a copy of ours
+        // to its failing exit.
+        if crate::arena::titleviews::fault(info) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         // SAFETY: the system passes the exception being dispatched.

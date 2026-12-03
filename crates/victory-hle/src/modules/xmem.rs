@@ -348,6 +348,11 @@ pub extern "system" fn XMemVirtualAlloc(
     protect: u32,
 ) -> *mut c_void {
     let got = virtual_alloc_traced(base, size, kind, flags, protect);
+    // Where the title's stores land, by reservation (`VICTORY_TITLE_WRITE_PLACES`).
+    #[cfg(windows)]
+    if !got.is_null() {
+        victory_gpu::title_reserved(got as usize, size, kind, flags, protect);
+    }
     #[cfg(windows)]
     if !got.is_null() && victory_gpu::copycount::copies_on() {
         victory_gpu::copycount::noted_alloc(got as u64, size as u64, kind, protect);
