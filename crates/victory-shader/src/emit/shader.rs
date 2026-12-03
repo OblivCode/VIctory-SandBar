@@ -190,8 +190,13 @@ pub(crate) mod rq_op {
     pub const COMMITTED_STATUS: u32 = 184;
     pub const CANDIDATE_TYPE: u32 = 185;
     pub const CANDIDATE_OBJ_TO_WORLD_3X4: u32 = 186;
-    pub const COMMITTED_OBJ_TO_WORLD_3X4: u32 = 187;
-    pub const CANDIDATE_WORLD_TO_OBJ_3X4: u32 = 188;
+    // DXIL.rst / DxilConstants.h: both candidate matrices (186 object-to-world,
+    // 187 world-to-object), then both committed ones (188, 189). 187 and 188
+    // were swapped here, so a committed hit's object-to-world rows read the
+    // candidate's world-to-object matrix (Darner 5b6e3ef: interior light
+    // flicker with hardware RT).
+    pub const CANDIDATE_WORLD_TO_OBJ_3X4: u32 = 187;
+    pub const COMMITTED_OBJ_TO_WORLD_3X4: u32 = 188;
     pub const COMMITTED_WORLD_TO_OBJ_3X4: u32 = 189;
     pub const CANDIDATE_TRIANGLE_FRONT_FACE: u32 = 191;
     pub const COMMITTED_TRIANGLE_FRONT_FACE: u32 = 192;
@@ -1374,6 +1379,15 @@ fn reconcile_row_interp(elems: &mut [SigElement]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ray_query_matrices_have_the_dxil_opcodes() {
+        // DXIL.rst: the candidate's two matrices, then the committed hit's.
+        assert_eq!(rq_op::CANDIDATE_OBJ_TO_WORLD_3X4, 186);
+        assert_eq!(rq_op::CANDIDATE_WORLD_TO_OBJ_3X4, 187);
+        assert_eq!(rq_op::COMMITTED_OBJ_TO_WORLD_3X4, 188);
+        assert_eq!(rq_op::COMMITTED_WORLD_TO_OBJ_3X4, 189);
+    }
 
     fn elem(name: &str, kind: u8, comp: u8, interp: u8, row: u32, col: u8, usage: u8) -> SigElement {
         SigElement {
