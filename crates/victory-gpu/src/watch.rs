@@ -1828,6 +1828,7 @@ fn writes_with<T>(
             let guarding = std::time::Instant::now();
             // (Each block whole, but for the pages write faults opened alone,
             // `VICTORY_GUARD_PAGES`.)
+            LEFT_UNGUARDED.set(false);
             let written = guard_parts(first * PAGE, last * PAGE);
             #[cfg(feature = "diagnostics")]
             {
@@ -1847,7 +1848,7 @@ fn writes_with<T>(
         // Nothing to note: the others may go on reading. Still publish clean
         // and known-hole blocks so subsequent refreshes take the lock-free
         // `published()` fast path instead of re-entering `guard()`.
-        if guards_asked && light() {
+        if guards_asked && light() && !nothing_to_publish(first, last) {
             #[cfg(feature = "diagnostics")]
             let publishing = std::time::Instant::now();
             publish_range(first, last);
@@ -3456,6 +3457,88 @@ pub(crate) fn guarded(start: usize, end: usize) -> bool {
     PROTECTED.any(start / BLOCK, end.div_ceil(BLOCK))
 }
 
+/// `VICTORY_NO_GUARDS_NO_PUBLISH=1` (off by default; with
+/// `VICTORY_NO_GUARDS`): an asking that the guards answered by leaving its
+/// range unguarded does not go on to publish it ([`publish_range`]), when
+/// nothing of it can be published.
+///
+/// Why: with `VICTORY_NO_GUARDS` every asking about view memory outside the
+/// heaps and card pools comes back from [`guard_parts`] at once, with
+/// nothing written, and then took the guards' lock to publish the range: 257
+/// such askings a frame for the copies in the card's memory that shaders
+/// write, 6.1 ms a frame in that lock and its walk (city save, RT on, unwatch
+/// census, 2026-12-03), with nothing to publish.
+///
+/// Why nothing changes: [`publish_range`] sets [`PUBLISHED`] for blocks that
+/// are clean or held, and does nothing else (but settle what faults opened
+/// without the lock, [`settle`], which whoever next takes the lock does, and
+/// every reader of those notes takes it first). A clean block is a guarded
+/// one ([`PROTECTED`]: both are noted together under the lock, and taken away
+/// together); a held block is one [`protect_here`] found to be a placeholder,
+/// and [`HELD_SEEN`] has its bit from then on. With neither bit in the range
+/// no block of it can be published, so the call is left out.
+fn no_publish() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| no_guards() && std::env::var_os("VICTORY_NO_GUARDS_NO_PUBLISH").is_some_and(|v| v == "1"))
+}
+
+thread_local! {
+    /// The last [`guard_parts`] on this thread left its range unguarded
+    /// (`VICTORY_NO_GUARDS`).
+    static LEFT_UNGUARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Blocks ever noted held ([`Guards::held`]), never cleared: a bit set only
+/// makes [`nothing_to_publish`] say no.
+static HELD_SEEN: Bits = Bits::new();
+
+/// With [`no_publish`]: whether the asking of pages `[first, last)` that
+/// the guards just answered has nothing [`publish_range`] could publish.
+fn nothing_to_publish(first: usize, last: usize) -> bool {
+    no_publish() && LEFT_UNGUARDED.get() && !PROTECTED.any(first, last) && !HELD_SEEN.any(first, last)
+}
+
+/// Whether the askings of `[start, end)` are answered by the journal alone:
+/// view memory (or holes in its place) that `VICTORY_NO_GUARDS` leaves
+/// unguarded, outside the heaps and card pools, none of it guarded. What
+/// [`writes`] reports of it is what writers told the journal
+/// (`crate::shaderonly`'s view copies).
+pub(crate) fn journal_only(start: usize, end: usize) -> bool {
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    no_guards()
+        && !in_heaps(start, end)
+        && !in_card_pools(start, end)
+        && !PROTECTED.any(first, last)
+        && !owned(first, last)
+        && is_view(start, end)
+}
+
+/// Of [`journal_only`] memory: whether a refresh of `[start, end)` by a copy
+/// with the notes `copied_at` (the asking after which each page from page
+/// `base` on was taken) and `ranged` (the asking after which a range that
+/// holds this one was taken whole, or 0) would copy nothing. Its asking
+/// would report the pages the journal noted ([`guard_parts`] leaves them
+/// unguarded), and the refresh copies those noted after the copy took them
+/// (`Shadow::copy_stale`'s rule, here with the journal's lock-free numbers,
+/// [`WRITTEN_EPOCHS`]). `false` if any of it is guarded now, or the arena's
+/// due blocks are in it (the asking notes them). Acquires no lock.
+pub(crate) fn journal_says_nothing(
+    start: usize,
+    end: usize,
+    base: usize,
+    copied_at: &[std::sync::atomic::AtomicU64],
+    ranged: u64,
+) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if !no_guards() || PROTECTED.any(first, last) || arena_due_any(first, last) {
+        return false;
+    }
+    let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
+        return false;
+    };
+    WRITTEN_EPOCHS.all_within(first, last, taken, ranged)
+}
+
 /// Blocks of write-watched title memory (not views) made read-only as a
 /// trip-wire for a host copy that no longer asks about them
 /// (`crate::shaderonly`, `VICTORY_UNWATCH_SHADER_ONLY=1`; [`trip_arm`]).
@@ -4257,6 +4340,7 @@ fn guard_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
     // broke and the heaps' sweep took 1.4 s a frame).
     if left_unguarded(no_guards(), || in_heaps(start, end), || in_card_pools(start, end)) {
         asked_by(path::NO_GUARDS);
+        LEFT_UNGUARDED.set(true);
         return Some(Vec::new());
     }
     // (Blocks written through our view by the heap hooks are told first.)
@@ -4760,6 +4844,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)])
         if block < uncommitted_until {
             g.absent.insert(block);
             if known_holes() && placeholder(block) {
+                HELD_SEEN.set(block);
                 g.held.insert(block);
             }
         }

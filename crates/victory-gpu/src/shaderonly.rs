@@ -56,7 +56,7 @@
 //! let go.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 /// `VICTORY_UNWATCH_SHADER_ONLY=1`.
 pub(crate) fn on() -> bool {
@@ -147,6 +147,9 @@ pub(crate) struct Track {
     shader: AtomicU64,
     /// Made at the first asking looked at.
     seen: Mutex<Option<Box<Seen>>>,
+    /// Let go as a view copy (no trip-wire; the journal says when it must be
+    /// refreshed). Set before [`ARMED`], never cleared.
+    view: AtomicBool,
 }
 
 impl Track {
@@ -220,6 +223,18 @@ impl Track {
         *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
+    /// Armed as a view copy: let go while the journal notes nothing in it.
+    pub(crate) fn arm_view(&self) {
+        self.view.store(true, Ordering::Relaxed);
+        self.arm_done();
+    }
+
+    /// Whether the copy was let go as a view copy.
+    #[inline]
+    pub(crate) fn view(&self) -> bool {
+        self.view.load(Ordering::Relaxed)
+    }
+
     /// Asked about and refreshed as ever, for good.
     pub(crate) fn never(&self) {
         self.state.store(NEVER, Ordering::Release);
@@ -233,28 +248,41 @@ impl Track {
 }
 
 /// Copies let go now and their bytes; let go since the start, sprung since
-/// the start, let go when the copy went.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// the start, let go when the copy went; view copies let go since the start;
+/// since the last line, refreshes of view copies let go that were left out
+/// and that went on (the journal noted something in them).
+static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// Trips since the last line: address, bytes (the first [`TRIPS_KEPT`]).
 static TRIPS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 const TRIPS_KEPT: usize = 16;
 
-/// `[start, start + len)`'s copy was let go.
-pub(crate) fn armed(start: u64, len: u64) {
+/// `[start, start + len)`'s copy was let go (`view`: a view copy, without
+/// a trip-wire).
+pub(crate) fn armed(start: u64, len: u64, view: bool) {
     COUNTS[0].fetch_add(1, Ordering::Relaxed);
     COUNTS[1].fetch_add(len, Ordering::Relaxed);
     COUNTS[2].fetch_add(1, Ordering::Relaxed);
+    if view {
+        COUNTS[5].fetch_add(1, Ordering::Relaxed);
+    }
     #[cfg(feature = "diagnostics")]
     tracing::info!(
         address = format_args!("{start:#x}"),
         bytes = len,
         frame = crate::frame::current(),
+        view,
         "unwatch shader-only (VICTORY_UNWATCH_SHADER_ONLY): a copy shaders alone write is no longer asked about or \
-         refreshed; its blocks are a trip-wire"
+         refreshed; its blocks are a trip-wire (a view copy: refreshed only where the journal notes a write)"
     );
     #[cfg(not(feature = "diagnostics"))]
-    let _ = start;
+    let _ = (start, view);
     tick();
+}
+
+/// A refresh of a view copy let go: left out (`held`), or gone on with.
+#[inline]
+pub(crate) fn view_refresh(held: bool) {
+    COUNTS[if held { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
 }
 
 /// `[start, start + len)`'s trip-wire sprung: it is asked about again.
@@ -297,9 +325,13 @@ pub(crate) fn tick() {
         let_go_since_start = n(2),
         sprung_since_start = n(3),
         went_while_let_go = n(4),
+        view_copies_since_start = n(5),
+        view_refreshes_left_out = COUNTS[6].swap(0, Ordering::Relaxed),
+        view_refreshes_taken = COUNTS[7].swap(0, Ordering::Relaxed),
         trips_lately = trips_lately.join(", "),
         "unwatch shader-only (VICTORY_UNWATCH_SHADER_ONLY): copies only shaders write, not asked about or refreshed \
-         while their trip-wire stands"
+         while their trip-wire stands (view copies: while the journal notes nothing in them; refreshes since the \
+         last line)"
     );
 }
 
