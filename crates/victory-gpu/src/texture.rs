@@ -3032,6 +3032,12 @@ fn full_fingerprint() -> bool {
 /// of it a megabyte at a time with [`full_fingerprint`]. Read through the
 /// kernel, so pages not there count as zeros.
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
+    // In the arena with its pages at home on the card: the count of write
+    // notices over it, not its bytes (`crate::arena::homes::noticed_print`).
+    #[cfg(windows)]
+    if let Some(print) = crate::arena::homes::noticed_print(at, len) {
+        return print;
+    }
     const WINDOW: usize = 16 << 10;
     const PIECE: usize = 1 << 20;
     thread_local! {
@@ -3182,6 +3188,13 @@ fn by_views() -> bool {
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
 /// unmapped until their pages arrive).
 pub(crate) fn committed(at: *const u8, len: usize) -> bool {
+    // In the arena with its pages at home on the card: from the runtime's
+    // books of the views it mapped there, not from Windows or the pages
+    // (`crate::arena::homes::shown_in_arena`).
+    #[cfg(windows)]
+    if let Some(there) = crate::arena::homes::shown_in_arena(at as usize, len) {
+        return there;
+    }
     if crate::watch::soft().is_some() {
         // Views the runtime keeps in its books alone (`VICTORY_SOFT_VIEWS`)
         // are committed as far as the title goes, and stay as they are;

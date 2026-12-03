@@ -293,6 +293,51 @@ fn make_heap() -> Option<Heap> {
     Some(Heap { heap, _buffer: buffer, cpu: at as usize })
 }
 
+/// A texture's fingerprint (`crate::texture::fingerprint`) in the arena with
+/// its pages at home on the card: the count of write notices over
+/// `[at, at + len)` (`crate::cardpool::card_generation`), so the check
+/// reads nothing of title memory. Every change there is told: the title's
+/// code never writes the arena (its no-access probe, 2026-12-02), and every
+/// writer of ours and every remap raises the count (`super::wrote_by`).
+/// `None` outside the arena, or with the pages not on the card.
+pub(crate) fn noticed_print(at: u64, len: u64) -> Option<u64> {
+    if !super::mirror::pages() {
+        return None;
+    }
+    let (lo, hi) = super::range()?;
+    if (at as usize) < lo || (at as usize).saturating_add(len as usize) > hi {
+        return None;
+    }
+    NOTICED_PRINTS.fetch_add(1, Relaxed);
+    Some(crate::cardpool::card_generation(at, len).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+}
+
+/// Whether `[at, at + len)` is all shown by views of physical pages, from
+/// the runtime's books (`crate::inplace`), in the arena with its pages at
+/// home on the card: what `crate::texture`'s `committed` asks there, with
+/// no question to Windows about the pages and no touch of them. In the arena
+/// every page the title sees is a view the runtime mapped and told of
+/// (`title_memory_view`, unmapped by `title_memory_remapped`). `None`
+/// outside the arena, or with the pages not on the card.
+pub(crate) fn shown_in_arena(at: usize, len: usize) -> Option<bool> {
+    if !super::mirror::pages() {
+        return None;
+    }
+    let (lo, hi) = super::range()?;
+    if at < lo || at.saturating_add(len) > hi {
+        return None;
+    }
+    SHOWN_ASKED.fetch_add(1, Relaxed);
+    let len = len.max(1);
+    Some(crate::inplace::shown_bytes(at, len).is_some_and(|there| there >= len as u64))
+}
+
+/// [`shown_in_arena`]'s answers, since the last line.
+static SHOWN_ASKED: AtomicU64 = AtomicU64::new(0);
+
+/// [`noticed_print`]s given, since the last line.
+static NOTICED_PRINTS: AtomicU64 = AtomicU64::new(0);
+
 /// Why an arena texture is detiled from title memory with the pages at home
 /// on the card (`crate::texture`'s `ram_why`, from 1).
 pub(crate) const RAM_WHY: [&str; 5] = [
@@ -327,7 +372,12 @@ fn ram_line(frames: f64) -> String {
             })
         })
         .collect();
-    format!("; arena textures detiled from title memory a frame: [{}]", parts.join(", "))
+    format!(
+        "; arena textures detiled from title memory a frame: [{}]; texture fingerprints from write notices, not title memory, a frame: {:.1}; mapped checks from the runtime's books, not Windows, a frame: {:.1}",
+        parts.join(", "),
+        NOTICED_PRINTS.swap(0, Relaxed) as f64 / frames.max(1.0),
+        SHOWN_ASKED.swap(0, Relaxed) as f64 / frames.max(1.0)
+    )
 }
 
 /// The busiest tellers of [`copy_in`]'s bytes, MB a frame.
