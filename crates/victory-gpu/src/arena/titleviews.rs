@@ -44,10 +44,15 @@
 //!
 //! The guards stay as they are: they protect whole 64 KiB blocks, so a
 //! guard set or opened over a sampled page takes the probe's no-access with
-//! it (the page is closed again every 2 ms of the window, counted as lost to
-//! the guards); a store into a page the guards hold read-only faults again
-//! once given its protection back, and is theirs (`crate::watch`'s handler,
-//! after this one). A kernel write into a sampled page
+//! it. Only a page read-write now is closed (when the window begins, after
+//! each step, and every 2 ms of the window); a page the guards hold
+//! read-only is left alone, so touches of written pages while guarded are
+//! not seen. A store into a page that became read-only meanwhile faults
+//! again once given its protection back, and is theirs (`crate::watch`'s
+//! handler, after this one); a page closed under their handler's feet by
+//! another thread's step is given back ([`rescue`]): the first run
+//! (2026-12-03) closed read-only pages too, and three threads storing into
+//! one such page died there. A kernel write into a sampled page
 //! (`crate::watch::kernel_writing`), and our own or the title's questions
 //! to Windows about one, open it and leave it out of the sample for good
 //! ([`open_range`]).
@@ -358,6 +363,35 @@ fn report_places(p: &Places) {
             100.0 * again as f64 / of_all.max(1) as f64,
             sites.join(", ")
         );
+        // A large reservation (the title's 16 GiB processor view, 2026-12-03)
+        // by 256 MiB parts: whether the writes keep to a few.
+        if key.is_some_and(|k| k.1 > 1 << 30) {
+            const PART: usize = 256 << 20;
+            let mut parts: BTreeMap<usize, (usize, HashSet<usize>, HashMap<usize, u64>)> = BTreeMap::new();
+            for &page in g.per_frame.iter().flatten() {
+                let e = parts.entry(page / PART).or_default();
+                e.0 += 1;
+                e.1.insert(page);
+            }
+            for (&(page, rip), &n) in &p.sites {
+                if of[&page] == key
+                    && let Some(e) = parts.get_mut(&(page / PART))
+                {
+                    *e.2.entry(rip).or_default() += n;
+                }
+            }
+            let mut parts: Vec<_> = parts.into_iter().collect();
+            parts.sort_by_key(|e| std::cmp::Reverse(e.1.0));
+            let named: Vec<String> = parts
+                .iter()
+                .take(10)
+                .map(|(part, (n, distinct, rips))| {
+                    let top = rips.iter().max_by_key(|e| *e.1).map_or_else(|| "?".into(), |(&rip, _)| crate::copycount::code_at(rip as u64));
+                    format!("{:#x}: {:.1} pages a frame, {} distinct, mostly {top}", part * PART, *n as f64 / frames, distinct.len())
+                })
+                .collect();
+            tracing::info!("  [{i}] by 256 MiB parts ({} written), most first: [{}]", parts.len(), named.join("; "));
+        }
     }
 }
 
@@ -426,12 +460,9 @@ pub(crate) fn fault(info: *mut EXCEPTION_POINTERS) -> bool {
             let window = WINDOW.load(Relaxed);
             let sample = SAMPLE.read().unwrap_or_else(|e| e.into_inner());
             for p in pages {
-                if let Some(slot) = sample.get(&p).filter(|s| s.window == window)
-                    && let Some(was) = protect(p, PAGE_NOACCESS)
-                    && matches!(was, PAGE_READONLY | PAGE_READWRITE)
-                {
-                    // (What it had meanwhile: the guards may have opened it.)
-                    slot.prot.store(was, Relaxed);
+                // (Not if the guards took it meanwhile: theirs then.)
+                if let Some(slot) = sample.get(&p).filter(|s| s.window == window) {
+                    close_open(p, slot);
                 }
             }
         }
@@ -494,6 +525,52 @@ pub(crate) fn fault(info: *mut EXCEPTION_POINTERS) -> bool {
     context.EFlags |= 0x100;
     true
 }
+
+/// Closes sampled page `p` if it is read-write now (the guards' read-only
+/// pages are left alone: a store there is theirs to take, and a no-access
+/// page under their handler's feet would be a fault nobody takes). The
+/// protection is looked at first, and given back if the guards changed it
+/// between the look and the change.
+fn close_open(p: usize, slot: &Slot) -> bool {
+    if !query(p).is_some_and(|m| m.State == MEM_COMMIT && m.Protect == PAGE_READWRITE) {
+        return false;
+    }
+    match protect(p, PAGE_NOACCESS) {
+        Some(PAGE_READWRITE) => {
+            slot.prot.store(PAGE_READWRITE, Relaxed);
+            true
+        }
+        Some(was) => {
+            let _ = protect(p, was);
+            false
+        }
+        None => false,
+    }
+}
+
+/// `crate::watch`'s handler is about to give up on a store at `at` it
+/// found neither guarded nor writable: if that is a sampled page the probe
+/// closed meanwhile (another thread's step closed it again while this one
+/// was in the guards' handler), it is given its protection back and the
+/// store made again.
+pub(crate) fn rescue(at: usize) -> bool {
+    if !ANY.load(Relaxed) {
+        return false;
+    }
+    let page = at & !(SUB - 1);
+    let sample = SAMPLE.read().unwrap_or_else(|e| e.into_inner());
+    let Some(slot) = sample.get(&page) else {
+        return false;
+    };
+    if !query(page).is_some_and(|m| m.State == MEM_COMMIT && m.Protect == PAGE_NOACCESS) {
+        return false;
+    }
+    RESCUED.fetch_add(1, Relaxed);
+    protect(page, slot.prot.load(Relaxed)).is_some()
+}
+
+/// [`rescue`]s since the start.
+static RESCUED: AtomicU64 = AtomicU64::new(0);
 
 unsafe extern "system" fn on_exception(info: *mut EXCEPTION_POINTERS) -> i32 {
     if fault(info) { EXCEPTION_CONTINUE_EXECUTION } else { EXCEPTION_CONTINUE_SEARCH }
@@ -576,20 +653,9 @@ impl Reads {
         let sample = SAMPLE.read().unwrap_or_else(|e| e.into_inner());
         let window = WINDOW.load(Relaxed);
         for &(p, _) in pages.iter() {
-            let Some(slot) = sample.get(&p).filter(|s| s.window == window) else {
-                continue;
-            };
-            if let Some(m) = query(p)
-                && m.State == MEM_COMMIT
-                && matches!(m.Protect, PAGE_READONLY | PAGE_READWRITE)
-                && let Some(was) = protect(p, PAGE_NOACCESS)
+            if let Some(slot) = sample.get(&p).filter(|s| s.window == window)
+                && close_open(p, slot)
             {
-                if matches!(was, PAGE_READONLY | PAGE_READWRITE) {
-                    slot.prot.store(was, Relaxed);
-                } else {
-                    // Changed between the look and the change: given back.
-                    let _ = protect(p, was);
-                }
                 self.lost += 1;
             }
         }
@@ -657,14 +723,8 @@ impl Reads {
         {
             let sample = SAMPLE.read().unwrap_or_else(|e| e.into_inner());
             for &(p, _, _) in &chosen {
-                if let Some(slot) = sample.get(&p)
-                    && let Some(was) = protect(p, PAGE_NOACCESS)
-                {
-                    if matches!(was, PAGE_READONLY | PAGE_READWRITE) {
-                        slot.prot.store(was, Relaxed);
-                    } else {
-                        let _ = protect(p, was);
-                    }
+                if let Some(slot) = sample.get(&p) {
+                    close_open(p, slot);
                 }
             }
         }
@@ -751,9 +811,10 @@ impl Reads {
             .map(|&(rip, [a, b])| format!("{} ({}) {a}/{b}", crate::copycount::code_at(rip as u64), WHO[crate::gpureads::who(rip)]))
             .collect();
         tracing::info!(
-            "title reads (VICTORY_TITLE_READS): window {window}, {frames:.0} frames, a 4 KiB page of each 64 KiB page sampled made no-access; {} closed again after the guards took it, {} left out (kernel writes, questions to Windows) since the start; {}; busiest reading code (written lately / not): [{}]",
+            "title reads (VICTORY_TITLE_READS): window {window}, {frames:.0} frames, a 4 KiB page of each 64 KiB page sampled made no-access; {} closed again when read-write (the guards' read-only pages are left alone), {} left out (kernel writes, questions to Windows) and {} given back to a store the guards' handler gave up on since the start; {}; busiest reading code (written lately / not): [{}]",
             self.lost,
             LEFT_OUT.load(Relaxed),
+            RESCUED.load(Relaxed),
             groups.join("; "),
             top.join(", ")
         );

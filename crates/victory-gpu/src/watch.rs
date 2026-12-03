@@ -5681,6 +5681,11 @@ pub(crate) fn install() {
         if writable(at) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
+        // A page the title views' read probe closed under this handler's
+        // feet (`VICTORY_TITLE_READS`): given back, the store made again.
+        if crate::arena::titleviews::rescue(at) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         match ours {
             Some(exit) => fail(exit),
             None if came_back(at, true) => EXCEPTION_CONTINUE_EXECUTION,
