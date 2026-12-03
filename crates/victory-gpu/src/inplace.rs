@@ -900,6 +900,8 @@ pub(crate) fn page_at(at: usize) -> Option<(usize, u64)> {
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    let _span = crate::timeline::span("title memory: a view noted");
+    let _timer = crate::arena::remapcost::timer(crate::arena::remapcost::RemapPart::View);
     {
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
@@ -944,7 +946,11 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     // `VICTORY_PAGES_ON_CARD=1`: the mirror's tiles there show these pages'
     // homes. (Outside the views' lock: the mirror's commit takes its own lock,
     // then that one.)
-    crate::arena::mirror::shown(at, len, section, offset);
+    {
+        let _span = crate::timeline::span("mirror: homes for a view");
+        let _timer = crate::arena::remapcost::timer(crate::arena::remapcost::RemapPart::Shown);
+        crate::arena::mirror::shown(at, len, section, offset);
+    }
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
@@ -1389,6 +1395,35 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
             }
             v.whole.push((section, base));
             base
+        }
+    };
+    (base != 0).then(|| base + offset as usize)
+}
+
+/// Our own address of byte `offset` of `section`, in our view of the whole
+/// section ([`beside`]'s, made now if there is none): `None` if the runtime
+/// does not hold the section (gone), or the view could not be made. For a
+/// reader that knows the physical page and not where the title shows it now
+/// (`crate::arena::mirror`'s deferred remaps): the bytes are the page's
+/// whatever the title maps meanwhile.
+pub(crate) fn section_at(section: usize, offset: u64) -> Option<usize> {
+    let known = views().whole.iter().find(|w| w.0 == section).map(|w| w.1);
+    let base = match known {
+        Some(base) => base,
+        None => {
+            let mut v = views_mut();
+            match v.whole.iter().find(|w| w.0 == section) {
+                Some(w) => w.1,
+                None => {
+                    let &(_, bytes, _, _) = v.sections.iter().find(|s| s.0 == section)?;
+                    // SAFETY: the whole of a section the runtime made and
+                    // still holds (it is among `sections`), so its handle is
+                    // open.
+                    let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
+                    v.whole.push((section, base));
+                    base
+                }
+            }
         }
     };
     (base != 0).then(|| base + offset as usize)

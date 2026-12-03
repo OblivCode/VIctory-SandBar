@@ -359,6 +359,16 @@ pub use shadow::{
 };
 #[cfg(windows)]
 pub use arena::arena_reserved;
+/// What the title's `XMemMapPhysicalPages` costs, by part
+/// (`VICTORY_REMAP_STATS=1`, diagnostics builds; `arena::remapcost`).
+#[cfg(windows)]
+pub use arena::remapcost::{RemapPart, Scope as RemapScope, Timer as RemapTimer, in_remap, on as remap_stats, pages as remap_pages, scope as remap_scope, tick as remap_tick, timer as remap_timer};
+/// Whether the mirror's tiles follow the title's remaps from the submitting
+/// thread (`VICTORY_REMAP_DEFERRED=1`; `arena::mirror`'s `deferred`).
+#[cfg(windows)]
+pub fn remap_deferred() -> bool {
+    arena::mirror::deferred()
+}
 /// Whether the title's physical pages the card reads are at home on the card
 /// (`VICTORY_PAGES_ON_CARD=1`): their writers copy what they write into the
 /// homes too ([`physical_page_written`]).

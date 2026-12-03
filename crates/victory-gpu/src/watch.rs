@@ -5162,6 +5162,8 @@ pub fn title_memory_reading_of_now(at: usize, len: usize) -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    let _span = crate::timeline::span("title memory: remapped noted");
+    let _timer = crate::arena::remapcost::timer(crate::arena::remapcost::RemapPart::Remapped);
     #[cfg(windows)]
     if crate::copycount::copies_on() {
         crate::copycount::noted_write("remaps (pages newly shown)", at as u64, len as u64);
@@ -5190,10 +5192,16 @@ pub fn title_memory_notes_gathered<R>(f: impl FnOnce() -> R) -> R {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    let _span = crate::timeline::span("title memory: unmapping noted");
+    let _timer = crate::arena::remapcost::timer(crate::arena::remapcost::RemapPart::Unmapping);
     crate::arena::probe::unmapped(at, len);
     crate::texback::remapped(at, len);
     #[cfg(windows)]
-    crate::hwrt::title_memory_freed(at, len);
+    {
+        let _span = crate::timeline::span("hwrt: unmapped memory forgotten");
+        let _timer = crate::arena::remapcost::timer(crate::arena::remapcost::RemapPart::Hwrt);
+        crate::hwrt::title_memory_freed(at, len);
+    }
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
         CHANGING.set((true, true));

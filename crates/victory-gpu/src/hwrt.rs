@@ -5665,7 +5665,11 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     let Some(mgr) = manager() else { return };
     let lo = at as u64;
     let hi = lo.saturating_add(len as u64);
-    let mut map = mgr.as_map.write().unwrap_or_else(|e| e.into_inner());
+    let mut map = {
+        let _span = crate::timeline::span("hwrt: waiting for the structures' map");
+        let _waiting = crate::arena::remapcost::timer(crate::arena::remapcost::RemapPart::HwrtLock);
+        mgr.as_map.write().unwrap_or_else(|e| e.into_inner())
+    };
     let before = map.len();
     map.retain(|&va, _| !(lo <= va && va < hi));
     let mut removed = before - map.len();
