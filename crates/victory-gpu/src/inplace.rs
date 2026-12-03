@@ -2157,6 +2157,154 @@ pub(crate) fn tick() {
 pub(crate) mod tests {
     use super::*;
 
+    /// Whether a reserved buffer's tiles can be mapped onto a heap opened on
+    /// a section (`OpenExistingHeapFromFileMapping`), so that the arena's
+    /// mirror could read a page the card seldom uses straight from title
+    /// memory, with no home (`crate::arena::evict`). The module notes say
+    /// such a mapping removes the device; this asks the adapter itself, on a
+    /// device of its own (a removal takes that one only), and prints what it
+    /// finds: the tiled resources tier, the opened heap, whether the call
+    /// removed the device, and whether the card then reads the section's
+    /// bytes through the tiles. Never beside the game: a fault the driver
+    /// takes may reset the card.
+    ///
+    /// RTX 3080, 2026-12-03: tiled resources tier 4; the section (`SEC_COMMIT`)
+    /// opens as a custom write-back heap in the PC's memory, shared and
+    /// cross-adapter (flags 0x421); a reserved buffer is made; the one
+    /// `UpdateTileMappings` onto the heap removes the device
+    /// (`DXGI_ERROR_INVALID_CALL`, 0x887A0001). So the mirror's tiles cannot
+    /// read title memory in place: a page the card reads needs a home.
+    /// The call homes given back make (`crate::arena::mirror`'s
+    /// `unmap_tiles`): a reserved buffer's tiles mapped onto a heap of the
+    /// homes' kind (`D3D12_HEAP_TYPE_GPU_UPLOAD`), then to nothing with no
+    /// heap named (`D3D12_TILE_RANGE_FLAG_NULL`); the card reads the heap's
+    /// bytes, then zeros, and the device stands.
+    #[test]
+    #[ignore = "needs a GPU with resizable BAR (GPU upload heaps)"]
+    fn tiles_mapped_to_nothing_read_zeros() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        const SIZE: usize = 2 * K64;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: the default adapter; the out pointer is ours.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            return;
+        }
+        let Some(device) = device else { return };
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: SIZE as u64,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: a valid description; the out pointer is ours.
+        if unsafe { device.CreateHeap(&desc, &mut heap) }.is_err() {
+            println!("no GPU upload heap on this adapter");
+            return;
+        }
+        let heap = heap.expect("made above");
+        let (mut placed, mut reserved): (Option<ID3D12Resource>, Option<ID3D12Resource>) = (None, None);
+        // SAFETY: a buffer over the whole heap and a reserved one as big;
+        // the out pointers are ours.
+        unsafe {
+            device.CreatePlacedResource(&heap, 0, &buffer_desc(SIZE as u64, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut placed).expect("placed");
+            device.CreateReservedResource(&buffer_desc(SIZE as u64, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut reserved).expect("reserved");
+        }
+        let (placed, reserved) = (placed.expect("made"), reserved.expect("made"));
+        let mut at = std::ptr::null_mut();
+        // SAFETY: our buffer, mapped whole, written with `SIZE` bytes.
+        unsafe {
+            placed.Map(0, None, Some(&mut at)).expect("mapped");
+            fill(at.cast(), SIZE, 9);
+        }
+        let ours: Vec<u8> = (0..SIZE).map(|i| (i as u8).wrapping_mul(31).wrapping_add(9)).collect();
+        let mut rig = Rig::new(&device).expect("a rig");
+        let start = D3D12_TILED_RESOURCE_COORDINATE::default();
+        let size = D3D12_TILE_REGION_SIZE { NumTiles: 2, UseBox: false.into(), Width: 2, Height: 1, Depth: 1 };
+        // SAFETY: the reserved buffer's two tiles onto the heap's two; our
+        // own queue.
+        unsafe {
+            rig.queue.UpdateTileMappings(&reserved, 1, Some(&start), Some(&size), &heap, 1, Some(&D3D12_TILE_RANGE_FLAG_NONE), Some(&0), Some(&2), D3D12_TILE_MAPPING_FLAG_NONE)
+        };
+        assert_eq!(rig.fetch(&reserved, 0, SIZE).expect("read through the tiles"), ours);
+        // SAFETY: the same two tiles to nothing, no heap named; our queue.
+        unsafe {
+            rig.queue.UpdateTileMappings(&reserved, 1, Some(&start), Some(&size), None::<&ID3D12Heap>, 1, Some(&D3D12_TILE_RANGE_FLAG_NULL), Some(&0), Some(&2), D3D12_TILE_MAPPING_FLAG_NONE)
+        };
+        assert!(rig.fetch(&reserved, 0, SIZE).expect("read through the tiles to nothing").iter().all(|&b| b == 0));
+        // SAFETY: a plain query.
+        assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    #[ignore = "a measurement on the adapter, which may remove its own device: run alone, never beside the game"]
+    fn tiles_onto_a_heap_opened_from_a_section() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        const SIZE: usize = 4 * K64;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: the default adapter; the out pointer is ours.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            println!("no adapter");
+            return;
+        }
+        let Some(device) = device else { return };
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        // SAFETY: the structure the query fills, of its size.
+        let _ = unsafe {
+            device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, std::ptr::from_mut(&mut options).cast(), size_of_val(&options) as u32)
+        };
+        println!("tiled resources tier {}", options.TiledResourcesTier.0);
+        let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        // SAFETY: a section of our own, committed, with a view of it whole.
+        let (handle, view) = unsafe {
+            let handle = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, 0, SIZE as u32, std::ptr::null());
+            assert!(!handle.is_null());
+            let view = mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, 0, SIZE);
+            assert!(!view.Value.is_null());
+            (handle, view)
+        };
+        fill(view.Value.cast(), SIZE, 7);
+        let opened = open(&device, From::Section(handle as usize));
+        println!("opened from the section: {}", hr(&opened));
+        if let Ok(heap) = &opened {
+            println!("  {}", describe(heap));
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: a valid description; the out pointer is ours.
+            let made = unsafe {
+                device.CreateReservedResource(&buffer_desc(SIZE as u64, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+            };
+            println!("a reserved buffer: {made:?}");
+            if let (Ok(()), Some(buffer), Ok(mut rig)) = (made, buffer, Rig::new(&device)) {
+                let start = D3D12_TILED_RESOURCE_COORDINATE::default();
+                let size = D3D12_TILE_REGION_SIZE { NumTiles: 4, UseBox: false.into(), Width: 4, Height: 1, Depth: 1 };
+                // SAFETY: one region of the buffer's four tiles onto the
+                // heap's first four, which it has; our own queue.
+                unsafe {
+                    rig.queue.UpdateTileMappings(&buffer, 1, Some(&start), Some(&size), heap, 1, Some(&D3D12_TILE_RANGE_FLAG_NONE), Some(&0), Some(&4), D3D12_TILE_MAPPING_FLAG_NONE)
+                };
+                // SAFETY: a plain query.
+                let removed = unsafe { device.GetDeviceRemovedReason() };
+                println!("UpdateTileMappings onto it: the device after it {removed:?}");
+                if removed.is_ok() {
+                    let read = rig.fetch(&buffer, 0, SIZE);
+                    println!(
+                        "the card reads through the tiles: {}",
+                        match &read {
+                            Ok(bytes) => format!("{} the section's bytes", if same(view.Value.cast(), bytes) { "the same as" } else { "NOT" }),
+                            Err(e) => format!("failed: {e}"),
+                        }
+                    );
+                }
+            }
+        }
+        drop(opened);
+        // SAFETY: our view and section.
+        unsafe {
+            mem::UnmapViewOfFile(view);
+            windows_sys::Win32::Foundation::CloseHandle(handle);
+        }
+    }
+
     /// `VICTORY_LAND_IN_PLACE` places only memory that is all cached and GPU-writable (the
     /// console's `0x2004` and `0x22004`): not write-combined memory, not memory the GPU only
     /// reads, not memory of unknown protection, and not a range that is only partly such memory.

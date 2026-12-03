@@ -10774,7 +10774,8 @@ impl Host {
         // prelude. After the lists' steps, which may write title memory (and
         // tell it).
         let timed = std::time::Instant::now();
-        let mut mirror_list = runs.first().and_then(|&first| arena_uploads::send(self, first));
+        let signalled = *submitted;
+        let mut mirror_list = runs.first().and_then(|&first| arena_uploads::send(self, first, signalled));
         crate::arena::mirror::timed(0, timed);
         let timed = std::time::Instant::now();
         // The pool's mirror (`VICTORY_POOL_MIRROR`): what shaders may write in
@@ -13575,6 +13576,10 @@ impl HostList {
                 }
                 Step::Placed(p) => {
                     let started = std::time::Instant::now();
+                    // Homes given back (`crate::arena::evict`): the card
+                    // reads the source and writes the destination.
+                    crate::arena::mirror::used(p.src, p.len);
+                    crate::arena::mirror::card_writes(p.dst, p.len);
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(p.dst, p.len) {
                         crate::heap_marks::prep_wrote();
                     }
@@ -13601,6 +13606,11 @@ impl HostList {
                     {
                         refreshes += 1;
                         refreshed += *len as u64;
+                    }
+                    // Homes given back (`crate::arena::evict`): read by
+                    // this submission, as far as we see.
+                    if shadow.in_place() {
+                        crate::arena::mirror::used(*address, *len);
                     }
                     // Over the pool's mirror: what the title's CPU wrote is
                     // sent into the mirror (`arena_uploads::send`), found by
@@ -13638,6 +13648,11 @@ impl HostList {
                     continue;
                 }
                 Step::GpuWrite(shadow, address, len) => {
+                    // Homes given back (`crate::arena::evict`): only the
+                    // home has what the card writes, never given back.
+                    if shadow.in_place() {
+                        crate::arena::mirror::card_writes(*address, *len);
+                    }
                     // Over the pool's mirror: read out of it around the
                     // submission, to be landed (`arena_uploads::pool_back`).
                     if shadow.in_place() && crate::arena::mirror::in_pool(*address) {
@@ -13661,6 +13676,11 @@ impl HostList {
                     continue;
                 }
                 Step::Texture(staging) => {
+                    // Homes given back (`crate::arena::evict`): a texture
+                    // over the mirror is detiled from its homes.
+                    if let Some((at, len)) = staging.mirror_span() {
+                        crate::arena::mirror::used(at, len);
+                    }
                     if batch.texture_due(staging) {
                         batch.due.push(staging.clone());
                         if !wide_textures() {

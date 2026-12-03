@@ -32,7 +32,7 @@
 //!   it; textures are not on homes (their raw bytes took the card's budget,
 //!   `super::mirror`'s `textures`).
 //!
-//! The homes are given out in heaps of [`HEAP`] bytes, each mapped for the
+//! The homes are given out in heaps of [`heap_bytes`] bytes, each mapped for the
 //! CPU once, as the mirror's ranges ask for them, up to
 //! `VICTORY_ARENA_MIRROR_MB`; the pages of a section the title gives back
 //! give theirs back ([`section_gone`]).
@@ -41,13 +41,19 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 /// A page of the title's, and a home.
 pub(crate) const PAGE: usize = 64 << 10;
 /// The homes' heaps: few, so few mappings for the CPU take the title's
-/// address window.
-const HEAP: u64 = 256 << 20;
-pub(crate) const HEAP_PAGES: u32 = (HEAP / PAGE as u64) as u32;
+/// address window. With homes given back (`super::evict`) 64 MiB, so that a
+/// heap does empty and can be released.
+fn heap_bytes() -> u64 {
+    if super::evict::on() { 64 << 20 } else { 256 << 20 }
+}
+pub(crate) fn heap_pages() -> u32 {
+    (heap_bytes() / PAGE as u64) as u32
+}
 
 /// Whether the pages are at home on the card (`VICTORY_PAGES_ON_CARD=1`).
 pub(crate) fn asked() -> bool {
@@ -58,25 +64,110 @@ pub(crate) fn asked() -> bool {
 /// A heap of homes: mapped for the CPU at `cpu`.
 struct Heap {
     heap: ID3D12Heap,
-    /// Kept mapped for the process's life.
+    /// Kept mapped for the heap's life.
     _buffer: ID3D12Resource,
     cpu: usize,
+    /// Homes given out of it so far, from its start.
+    bumped: u32,
+    /// Its homes given back, to be given out again.
+    free: Vec<u32>,
+    /// Its homes not free: a page's, or given back and still held
+    /// ([`Homes::held`]).
+    live: u32,
+}
+
+/// A page's home: the heap and the page in it; the frame it was last told
+/// of (made, found, written; `super::evict::now`); whether the card writes
+/// it (never given back, `super::evict`).
+#[derive(Clone, Copy)]
+struct Home {
+    heap: u32,
+    page: u32,
+    touched: u32,
+    pinned: bool,
 }
 
 struct Homes {
-    heaps: Vec<Heap>,
-    /// Homes of the last heap given out.
-    used: u32,
-    /// Homes given back, to be given out again.
-    free: Vec<(u32, u32)>,
-    /// A physical page (section, byte offset) and its home (heap, page in it).
-    of: BTreeMap<(usize, u64), (u32, u32)>,
+    /// By number (a released heap's place stays empty, `super::evict`).
+    heaps: Vec<Option<Heap>>,
+    /// A physical page (section, byte offset) and its home.
+    of: BTreeMap<(usize, u64), Home>,
+    /// With homes given back: each page's home by its number ([`index`]).
+    back: BTreeMap<u32, (usize, u64)>,
+    /// Homes given back and not free yet: the home's number, the host
+    /// fence's value signalled before its tiles were mapped to nothing (0:
+    /// not yet), the frame it was given back.
+    held: Vec<(u32, u64, u32)>,
+    /// Pages given back by eviction, and the frame: one made a home again
+    /// is a miss.
+    evicted: BTreeMap<(usize, u64), u32>,
+}
+
+impl Homes {
+    fn heap(&self, h: u32) -> &Heap {
+        self.heaps[h as usize].as_ref().expect("a home's heap stands while the home does")
+    }
+
+    /// Where home `home` is mapped for the CPU.
+    fn cpu(&self, home: &Home) -> usize {
+        self.heap(home.heap).cpu + home.page as usize * PAGE
+    }
+
+    /// A home to give out: a free one (with homes given back, in the heap
+    /// with the most homes in use, so the others empty), else the next of a
+    /// heap not given out whole, else one of a new heap.
+    fn take_slot(&mut self) -> Option<(u32, u32)> {
+        let mut free = self.heaps.iter().enumerate().filter_map(|(i, h)| h.as_ref().filter(|h| !h.free.is_empty()).map(|h| (i, h.live)));
+        let pick = if super::evict::on() { free.max_by_key(|&(_, live)| live) } else { free.next_back() };
+        if let Some((i, _)) = pick {
+            let heap = self.heaps[i].as_mut().expect("picked above");
+            let page = heap.free.pop().expect("picked with one");
+            heap.live += 1;
+            return Some((i as u32, page));
+        }
+        let pages = heap_pages();
+        if let Some(i) = self.heaps.iter().rposition(|h| h.as_ref().is_some_and(|h| h.bumped < pages)) {
+            let heap = self.heaps[i].as_mut().expect("found above");
+            let page = heap.bumped;
+            heap.bumped += 1;
+            heap.live += 1;
+            return Some((i as u32, page));
+        }
+        let mut heap = make_heap()?;
+        heap.bumped = 1;
+        heap.live = 1;
+        let i = match self.heaps.iter().position(Option::is_none) {
+            Some(i) => {
+                self.heaps[i] = Some(heap);
+                i
+            }
+            None => {
+                self.heaps.push(Some(heap));
+                self.heaps.len() - 1
+            }
+        };
+        Some((i as u32, 0))
+    }
+
+    /// Home `(heap, page)` is free again.
+    fn free(&mut self, heap: u32, page: u32) {
+        if let Some(h) = self.heaps.get_mut(heap as usize).and_then(Option::as_mut) {
+            h.free.push(page);
+            h.live -= 1;
+        }
+    }
+}
+
+/// A home's number: its heap's and its place there, together.
+fn index(heap: u32, page: u32) -> u32 {
+    heap * heap_pages() + page
 }
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Homes {}
 
-static HOMES: Mutex<Homes> = Mutex::new(Homes { heaps: Vec::new(), used: 0, free: Vec::new(), of: BTreeMap::new() });
+static HOMES: Mutex<Homes> =
+    Mutex::new(Homes { heaps: Vec::new(), of: BTreeMap::new(), back: BTreeMap::new(), held: Vec::new(), evicted: BTreeMap::new() });
 
 /// Counters for the line: homes made, given back, bytes of DirectStorage
 /// copied into homes, tile mappings asked for by remaps, refused (full or no
@@ -104,34 +195,25 @@ pub(crate) fn home(section: usize, offset: u64, from: usize, most: u64) -> Optio
         let _waiting = super::remapcost::timer(super::remapcost::RemapPart::ShownLock);
         HOMES.lock().unwrap_or_else(|e| e.into_inner())
     };
-    if let Some(&(h, p)) = homes.of.get(&(section, offset)) {
+    let now = super::evict::now();
+    if let Some(home) = homes.of.get_mut(&(section, offset)) {
+        home.touched = now;
+        let home = *home;
         if check() != 0 {
-            check_page(homes.heaps[h as usize].cpu + p as usize * PAGE, from);
+            check_page(homes.cpu(&home), from);
         }
-        return Some((homes.heaps[h as usize].heap.clone(), p));
+        return Some((homes.heap(home.heap).heap.clone(), home.page));
     }
     if homes.of.len() as u64 >= most {
         COUNTS[REFUSED].fetch_add(1, Relaxed);
         return None;
     }
-    let (h, p) = match homes.free.pop() {
-        Some(free) => free,
-        None => {
-            if homes.heaps.is_empty() || homes.used == HEAP_PAGES {
-                let Some(heap) = make_heap() else {
-                    COUNTS[REFUSED].fetch_add(1, Relaxed);
-                    return None;
-                };
-                homes.heaps.push(heap);
-                homes.used = 0;
-            }
-            let at = (homes.heaps.len() as u32 - 1, homes.used);
-            homes.used += 1;
-            at
-        }
+    let Some((h, p)) = homes.take_slot() else {
+        COUNTS[REFUSED].fetch_add(1, Relaxed);
+        return None;
     };
-    let heap = &homes.heaps[h as usize];
-    let to = heap.cpu + p as usize * PAGE;
+    let home = Home { heap: h, page: p, touched: now, pinned: false };
+    let to = homes.cpu(&home);
     // The page's bytes as the PC has them now. (A page that cannot be read
     // is left as the heap had it: the title has not written it.)
     // SAFETY: a home of ours, mapped for the CPU, a page long.
@@ -139,8 +221,16 @@ pub(crate) fn home(section: usize, offset: u64, from: usize, most: u64) -> Optio
     if crate::host::read_into(from as *const u8, dst) {
         COUNTS[FILLED_BYTES].fetch_add(PAGE as u64, Relaxed);
     }
-    let heap = heap.heap.clone();
-    homes.of.insert((section, offset), (h, p));
+    let heap = homes.heap(h).heap.clone();
+    homes.of.insert((section, offset), home);
+    homes.back.insert(index(h, p), (section, offset));
+    // A page given back before (`super::evict`): a miss.
+    if let Some(at) = homes.evicted.remove(&(section, offset)) {
+        super::evict::counted(super::evict::MISSES, 1);
+        if now.wrapping_sub(at) < super::evict::EARLY {
+            super::evict::counted(super::evict::EARLY_MISSES, 1);
+        }
+    }
     COUNTS[MADE].fetch_add(1, Relaxed);
     Some((heap, p))
 }
@@ -183,15 +273,48 @@ fn check_page(home: usize, from: usize) {
     }
 }
 
-/// The heap of any home (for a copy in place over tiles with no page yet).
+/// The heap of any home (for a copy in place over tiles with no page yet,
+/// to hold). With homes given back (`super::evict`) a small heap of its
+/// own, so that the copies in place hold no heap of homes, which could then
+/// never be released.
 pub(crate) fn any_heap() -> Option<ID3D12Heap> {
-    let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
-    if homes.heaps.is_empty() {
-        let heap = make_heap()?;
-        homes.heaps.push(heap);
-        homes.used = 0;
+    if super::evict::on() {
+        return keep_heap();
     }
-    Some(homes.heaps[0].heap.clone())
+    let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(heap) = homes.heaps.iter().flatten().next() {
+        return Some(heap.heap.clone());
+    }
+    let mut heap = make_heap()?;
+    heap.bumped = 0;
+    let held = heap.heap.clone();
+    homes.heaps.push(Some(heap));
+    Some(held)
+}
+
+/// [`any_heap`]'s heap with homes given back: one of 64 KiB, made once.
+fn keep_heap() -> Option<ID3D12Heap> {
+    struct Kept(Option<ID3D12Heap>);
+    // SAFETY: D3D12 objects are free-threaded.
+    unsafe impl Send for Kept {}
+    // SAFETY: as above.
+    unsafe impl Sync for Kept {}
+    static KEPT: OnceLock<Kept> = OnceLock::new();
+    KEPT.get_or_init(|| {
+        let host = crate::host::host();
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: PAGE as u64,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: a valid description; the out pointer is ours.
+        let made = host.map(|host| unsafe { host.device.CreateHeap(&desc, &mut heap) });
+        Kept(heap.filter(|_| made.is_some_and(|m| m.is_ok())))
+    })
+    .0
+    .clone()
 }
 
 /// DirectStorage wrote `bytes` bytes at `within` of physical page `(section,
@@ -206,12 +329,14 @@ pub fn written(section: usize, offset: u64, within: usize, from: *const u8, byte
     if !asked() || bytes == 0 || within + bytes > PAGE || path >= DS.len() {
         return;
     }
-    let homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(&(h, p)) = homes.of.get(&(section, offset)) else {
+    let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(found) = homes.of.get_mut(&(section, offset)) else {
         DS[path][DS_RAM_ONLY].fetch_add(bytes as u64, Relaxed);
         return;
     };
-    let home = homes.heaps[h as usize].cpu + p as usize * PAGE;
+    found.touched = super::evict::now();
+    let found = *found;
+    let home = homes.cpu(&found);
     // SAFETY: `bytes` bytes of the writer's, read; a home of ours past
     // `within`, inside its page (checked above).
     unsafe { std::ptr::copy_nonoverlapping(from, (home + within) as *mut u8, bytes) };
@@ -668,6 +793,8 @@ static CARD_PAGES: Mutex<std::collections::BTreeSet<(usize, u64)>> = Mutex::new(
 /// place is done, `crate::shadow`'s `copy_back_done`): with
 /// [`direct_check`] on, its pages are left out of the check from now on.
 pub(crate) fn card_wrote(at: usize, len: usize) {
+    // (Homes given back, `super::evict`: never these.)
+    pin(at, len);
     if direct_check() == 0 || !asked() || len == 0 {
         return;
     }
@@ -796,7 +923,7 @@ fn recheck() {
         let homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
         // Still this page's home, and title memory still shows the page
         // there (a plain write's title address may show another by now).
-        let Some(&(h, p)) = homes.of.get(&l.key) else {
+        let Some(&found) = homes.of.get(&l.key) else {
             DIRECT_CHECKED[CHECK_GONE].fetch_add(1, Relaxed);
             continue;
         };
@@ -804,7 +931,7 @@ fn recheck() {
             DIRECT_CHECKED[CHECK_GONE].fetch_add(1, Relaxed);
             continue;
         }
-        let home = homes.heaps[h as usize].cpu + p as usize * PAGE;
+        let home = homes.cpu(&found);
         let Some((ours, title)) = both(home, l.ram) else {
             DIRECT_CHECKED[CHECK_GONE].fetch_add(1, Relaxed);
             continue;
@@ -936,13 +1063,16 @@ pub(crate) fn copy_in(at: usize, len: usize, by: &'static std::panic::Location<'
     while page < to {
         let (a, b) = (from.max(page), to.min(page + PAGE));
         if let Some((section, offset)) = crate::inplace::page_at(page) {
-            let homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
-            let home = homes.of.get(&(section, offset));
+            let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+            let home = homes.of.get_mut(&(section, offset)).map(|home| {
+                home.touched = super::evict::now();
+                *home
+            });
             if let Some(ds) = ds {
                 DS[ds][if home.is_some() { DS_VIA_RAM } else { DS_RAM_ONLY }].fetch_add((b - a) as u64, Relaxed);
             }
-            if let Some(&(h, p)) = home {
-                let dst = homes.heaps[h as usize].cpu + p as usize * PAGE + (a - page);
+            if let Some(home) = home {
+                let dst = homes.cpu(&home) + (a - page);
                 // SAFETY: a home of ours, mapped for the CPU; `b - a` bytes
                 // inside its page.
                 let dst = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, b - a) };
@@ -956,7 +1086,7 @@ pub(crate) fn copy_in(at: usize, len: usize, by: &'static std::panic::Location<'
                     if let Some(ds) = ds
                         && direct_check_due()
                     {
-                        let home = homes.heaps[h as usize].cpu + p as usize * PAGE;
+                        let home = homes.cpu(&home);
                         direct_compare(section, offset, home, page, a - page, b - a, ds);
                     }
                 }
@@ -1106,25 +1236,208 @@ static BY: Mutex<BTreeMap<(&'static str, u32), u64>> = Mutex::new(BTreeMap::new(
 /// The title gave back a section: its pages' homes are given out again. (The
 /// mirror's tiles that show them are mapped anew when the title shows other
 /// pages there; until then they read what the homes' next pages hold, as
-/// unmapped title memory reads nothing the title may rely on.)
+/// unmapped title memory reads nothing the title may rely on.) With homes
+/// given back (`super::evict`) they are held first, their tiles mapped to
+/// nothing at the next submission, and free once the card is done with them.
 pub(crate) fn section_gone(section: usize) {
     if !asked() {
         return;
     }
     let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
     let gone: Vec<(usize, u64)> = homes.of.keys().filter(|k| k.0 == section).copied().collect();
+    let now = super::evict::now();
     for key in gone {
         if let Some(home) = homes.of.remove(&key) {
-            homes.free.push(home);
+            homes.back.remove(&index(home.heap, home.page));
+            if super::evict::on() {
+                homes.held.push((index(home.heap, home.page), 0, now));
+                super::evict::counted(super::evict::GONE, 1);
+            } else {
+                homes.free(home.heap, home.page);
+            }
             COUNTS[GIVEN_BACK].fetch_add(1, Relaxed);
         }
     }
+    if super::evict::on() {
+        homes.evicted.retain(|k, _| k.0 != section);
+    }
+}
+
+/// The card writes `[at, at + len)` of the arena (declared shader writes,
+/// its copies, `super::mirror`'s `card_writes`): with homes given back
+/// (`super::evict`) the homes of those pages are never given back, title
+/// memory not having what the card writes there.
+pub(crate) fn pin(at: usize, len: usize) {
+    if !super::evict::on() || len == 0 {
+        return;
+    }
+    let Some((lo, hi)) = super::range() else {
+        return;
+    };
+    let (at, end) = (at.max(lo), at.saturating_add(len).min(hi));
+    if at >= end {
+        return;
+    }
+    let len = end - at;
+    let keys: Vec<(usize, u64)> = pieces(at, len).into_iter().filter_map(|(page, ..)| crate::inplace::page_at(page)).collect();
+    let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+    for key in keys {
+        if let Some(home) = homes.of.get_mut(&key)
+            && !home.pinned
+        {
+            home.pinned = true;
+            super::evict::counted(super::evict::PINNED, 1);
+        }
+    }
+}
+
+/// Of the mappings `(heap, page)` about to go to the queue, the numbers of
+/// the homes that are still a page's (`None`: given back meanwhile, its
+/// section gone; its tile is to be mapped to nothing instead).
+pub(super) fn live_numbers(mappings: &[(usize, u32)]) -> Vec<Option<u32>> {
+    let homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+    mappings
+        .iter()
+        .map(|&(raw, page)| {
+            let h = homes.heaps.iter().position(|h| h.as_ref().is_some_and(|h| h.heap.as_raw() as usize == raw))? as u32;
+            let n = index(h, page);
+            homes.back.contains_key(&n).then_some(n)
+        })
+        .collect()
+}
+
+/// Bytes of homes free or held: room the homes have without a new heap
+/// (`super::evict`'s look at the card's memory).
+pub(super) fn spare_bytes() -> u64 {
+    let homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+    let free: usize = homes.heaps.iter().flatten().map(|h| h.free.len()).sum();
+    ((free + homes.held.len()) * PAGE) as u64
+}
+
+/// Held homes the card is done with are free (their tiles were mapped to
+/// nothing in front of a submission the host fence has passed since, and
+/// two frames went by); a heap all of whose homes are free is released.
+pub(super) fn free_held() {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let now = super::evict::now();
+    let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+    if homes.held.is_empty() {
+        return;
+    }
+    let pages = heap_pages();
+    let held = std::mem::take(&mut homes.held);
+    let mut freed = false;
+    for (n, fence, at) in held {
+        if fence != 0 && host.fence_reached(fence + 1) && now.wrapping_sub(at) >= 2 {
+            homes.free(n / pages, n % pages);
+            freed = true;
+        } else {
+            homes.held.push((n, fence, at));
+        }
+    }
+    if !freed {
+        return;
+    }
+    for slot in &mut homes.heaps {
+        if slot.as_ref().is_some_and(|h| h.live == 0 && h.bumped != 0) {
+            *slot = None;
+            super::evict::counted(super::evict::RELEASED, 1);
+        }
+    }
+}
+
+/// `super::evict`'s look: up to `want` homes not used for `frames` frames
+/// are given back (pinned ones never), those of the heaps with the fewest
+/// homes in use first, then the longest unused. Their tiles are taken out
+/// of the mirror's and their last use looked at once more (a buffer, view or
+/// refresh over them since keeps them: `super::mirror`'s `touch` and
+/// `uncommit`); the homes are held. Then every held home not yet unmapped
+/// (these, and those whose section went) has its tiles named, to be mapped
+/// to nothing in front of this submission, and is held until the host
+/// fence passes `fence`, its value signalled last (and one more).
+pub(super) fn give_back(want: usize, frames: u32, fence: u64) -> Vec<u32> {
+    let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+    if want == 0 && homes.held.iter().all(|h| h.1 != 0) {
+        return Vec::new();
+    }
+    let now = super::evict::now();
+    let tiles = super::mirror::tiles_by_home();
+    if want != 0 {
+        let cutoff = now.saturating_sub(frames);
+        let last = |home: &Home| tiles.get(&index(home.heap, home.page)).map_or(home.touched, |t| t.0.max(home.touched));
+        let mut idle: Vec<(u32, u32, (usize, u64))> =
+            homes.of.iter().filter(|(_, h)| !h.pinned && last(h) <= cutoff).map(|(k, h)| (h.heap, last(h), *k)).collect();
+        // Homes in use by heap, less the idle ones: the heaps that would empty.
+        let mut busy: Vec<i64> = homes.heaps.iter().map(|h| h.as_ref().map_or(0, |h| h.live as i64)).collect();
+        for &(heap, ..) in &idle {
+            busy[heap as usize] -= 1;
+        }
+        idle.sort_by_key(|&(heap, last, _)| (busy[heap as usize], last));
+        idle.truncate(want);
+        // Out of the mirror's tiles first; then, after them, their uses
+        // looked at again (a use in between finds them out and makes them
+        // again, or is seen here).
+        for (_, _, key) in &idle {
+            let home = homes.of[key];
+            if let Some((_, t)) = tiles.get(&index(home.heap, home.page)) {
+                super::mirror::uncommit(t);
+            }
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        for (_, _, key) in idle {
+            let home = homes.of[&key];
+            let n = index(home.heap, home.page);
+            let t = tiles.get(&n).map_or(&[][..], |t| &t.1[..]);
+            if super::mirror::used_since(t, cutoff) {
+                super::mirror::recommit(t);
+                super::evict::counted(super::evict::KEPT, 1);
+                continue;
+            }
+            homes.of.remove(&key);
+            homes.back.remove(&n);
+            homes.held.push((n, 0, now));
+            homes.evicted.insert(key, now);
+            COUNTS[GIVEN_BACK].fetch_add(1, Relaxed);
+            super::evict::counted(super::evict::EVICTED, 1);
+        }
+        // Pages given back long ago: their misses are no longer counted.
+        let old = super::evict::EARLY.saturating_mul(10);
+        homes.evicted.retain(|_, at| now.wrapping_sub(*at) < old);
+    }
+    let fence = fence.max(1);
+    let mut nulls = Vec::new();
+    for held in homes.held.iter_mut().filter(|h| h.1 == 0) {
+        if let Some((_, t)) = tiles.get(&held.0) {
+            nulls.extend_from_slice(t);
+        }
+        held.1 = fence;
+    }
+    nulls
+}
+
+/// The homes' state for `super::evict`'s line: homes, heaps, free, held,
+/// pinned.
+pub(super) fn evict_state() -> String {
+    let homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+    let heaps = homes.heaps.iter().flatten().count();
+    let free: usize = homes.heaps.iter().flatten().map(|h| h.free.len()).sum();
+    let pinned = homes.of.values().filter(|h| h.pinned).count();
+    format!(
+        "{} homes ({} MB) in {heaps} heaps of {} MB ({} MB), {free} free, {} held, {pinned} pinned",
+        homes.of.len(),
+        (homes.of.len() * PAGE) >> 20,
+        heap_bytes() >> 20,
+        (heaps as u64 * heap_bytes()) >> 20,
+        homes.held.len()
+    )
 }
 
 fn make_heap() -> Option<Heap> {
     let host = crate::host::host()?;
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: heap_bytes(),
         Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -1142,7 +1455,7 @@ fn make_heap() -> Option<Heap> {
     let mut buffer: Option<ID3D12Resource> = None;
     // SAFETY: a buffer over the whole heap; the out pointer is ours.
     let placed = unsafe {
-        host.device.CreatePlacedResource(&heap, 0, &crate::cardpool::buffer_desc(HEAP), D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+        host.device.CreatePlacedResource(&heap, 0, &crate::cardpool::buffer_desc(heap_bytes()), D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
     };
     let Some(buffer) = buffer.filter(|_| placed.is_ok()) else {
         tracing::warn!(error = ?placed.err(), "pages on the card: no buffer over a heap of homes");
@@ -1154,8 +1467,8 @@ fn make_heap() -> Option<Heap> {
         tracing::warn!(%e, "pages on the card: a heap of homes could not be mapped for the CPU");
         return None;
     }
-    tracing::info!(at = format_args!("{:#x}", at as usize), mb = HEAP >> 20, "pages on the card: a heap of homes made");
-    Some(Heap { heap, _buffer: buffer, cpu: at as usize })
+    tracing::info!(at = format_args!("{:#x}", at as usize), mb = heap_bytes() >> 20, "pages on the card: a heap of homes made");
+    Some(Heap { heap, _buffer: buffer, cpu: at as usize, bumped: 0, free: Vec::new(), live: 0 })
 }
 
 /// A texture's fingerprint (`crate::texture::fingerprint`) in the arena with
@@ -1284,7 +1597,7 @@ pub(crate) fn line(frames: f64) -> String {
         "; pages on the card (VICTORY_PAGES_ON_CARD): {} homes ({} MB in {} heaps); a frame {:.1} made, {:.1} given back, {:.1} remaps as tile mappings, {:.2} MB from DirectStorage, {:.2} MB filled from title memory, {:.2} MB of other writers' notices copied in, {:.1} refused",
         homes.of.len(),
         (homes.of.len() * PAGE) >> 20,
-        homes.heaps.len(),
+        homes.heaps.iter().flatten().count(),
         d[MADE],
         d[GIVEN_BACK],
         d[REMAPS],
