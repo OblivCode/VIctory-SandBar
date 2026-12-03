@@ -2221,6 +2221,11 @@ fn arena_due_noted(first: usize, last: usize) {
             if !ARENA_DUE.take(block) {
                 continue;
             }
+            // (A page nothing guards: not noted, nobody needs it.)
+            if unwatched(block) {
+                UNWATCHED_COUNTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
             let mut views = crate::inplace::pages_of(block * BLOCK);
             views.push(block * BLOCK);
             let closed = views.iter().map(|&view| view / BLOCK).all(|view| {
@@ -2303,6 +2308,12 @@ fn arena_cover(first: usize, last: usize) {
     for block in blocks {
         // Before the look at the views: one mapped after it sets it again.
         let changed = ARENA_COVER.take(block);
+        // A page nothing guards (a Bink plane read from the PC's memory).
+        if unwatched(block) {
+            ARENA_DUE.clear(block);
+            UNWATCHED_COUNTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            continue;
+        }
         let views = crate::inplace::pages_of(block * BLOCK);
         let outside: Vec<usize> = views.iter().map(|&view| view / BLOCK).filter(|&view| !crate::arena::holds_block(view)).collect();
         if outside.is_empty() {
@@ -2361,6 +2372,118 @@ pub(crate) fn arena_due_blocks(at: usize, end: usize) -> u64 {
         return 0;
     }
     (first / 64..=(last - 1) / 64).map(|word| (ARENA_DUE.word(word) & in_word(word * 64, first, last)).count_ones() as u64).sum()
+}
+
+/// Physical pages (section, byte offset of the 64 KiB page) nothing guards
+/// at any view of theirs, with how many asked it: the planes of Bink movies
+/// the card reads from the PC's memory (`crate::bink_planes`). The decoder
+/// writes them through the title's pool view and the arena shows them; with
+/// the card reading them where the decoder writes, nothing needs to hear of
+/// the stores, so no view of them is made read-only ([`protect_here`],
+/// [`protect_alias`], [`arena_cover`]) and the arena's due notes leave them
+/// out ([`arena_due_noted`]). Keyed by the page, not the address: a view
+/// mapped later is left alone too. A copy of ours over such a page (a
+/// shadow's guard asked) is not clean then, and takes the page again at
+/// every asking, as one over a view that could not be guarded does.
+static UNWATCHED: RwLock<BTreeMap<(usize, u64), u32>> = RwLock::new(BTreeMap::new());
+/// How many pages [`UNWATCHED`] holds: 0, nothing is looked up.
+static UNWATCHED_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Since the last line: guard faults at blocks of those pages, guards asked
+/// over them and not put, arena blocks of them left out of the cover and the
+/// due notes, blocks opened when they were let go.
+static UNWATCHED_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Whether block `block`'s page is one nothing guards ([`UNWATCHED`]).
+#[inline]
+fn unwatched(block: usize) -> bool {
+    UNWATCHED_N.load(std::sync::atomic::Ordering::Acquire) != 0 && unwatched_page(block)
+}
+
+#[cold]
+fn unwatched_page(block: usize) -> bool {
+    let is = crate::inplace::page_at(block * BLOCK).is_some_and(|page| UNWATCHED.read().unwrap_or_else(|e| e.into_inner()).contains_key(&page));
+    if is {
+        UNWATCHED_SEEN.set(block);
+    }
+    is
+}
+
+/// Blocks found to show a page of [`UNWATCHED`], for the fault handler's
+/// count (a bit, no lock); cleared when the pages are guarded again.
+static UNWATCHED_SEEN: Bits = Bits::new();
+
+/// Nothing guards `pages` from now on, at any view ([`UNWATCHED`]): the views
+/// of them guarded now are opened, once (their copies take them as written).
+pub(crate) fn unwatch_pages(pages: &[(usize, u64)]) {
+    if pages.is_empty() {
+        return;
+    }
+    {
+        let mut set = UNWATCHED.write().unwrap_or_else(|e| e.into_inner());
+        for &page in pages {
+            *set.entry(page).or_default() += 1;
+        }
+        UNWATCHED_N.store(set.len(), std::sync::atomic::Ordering::Release);
+    }
+    // The views of them now; one mapped later is never guarded.
+    let blocks: Vec<usize> = pages
+        .iter()
+        .flat_map(|&(section, offset)| crate::inplace::views_of_section(section, offset, BLOCK))
+        .flat_map(|(at, n)| at / BLOCK..(at + n).div_ceil(BLOCK))
+        .collect();
+    if blocks.is_empty() {
+        return;
+    }
+    let mut g = guards();
+    let mut opened = 0;
+    for &block in &blocks {
+        UNWATCHED_SEEN.set(block);
+        ARENA_COVER.clear(block);
+        if g.protected.contains(block) {
+            opened += open(&mut g, block * BLOCK, (block + 1) * BLOCK);
+        }
+    }
+    UNWATCHED_COUNTS[3].fetch_add(opened as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `pages` are guarded again as before ([`unwatch_pages`] undone): their
+/// views in the arena are covered at the next asking and due until then, as
+/// for a view just mapped ([`arena_views_mapped`]); a copy over them guards
+/// them when it next takes them.
+pub(crate) fn watch_pages_again(pages: &[(usize, u64)]) {
+    if pages.is_empty() {
+        return;
+    }
+    {
+        let mut set = UNWATCHED.write().unwrap_or_else(|e| e.into_inner());
+        for page in pages {
+            if let Some(n) = set.get_mut(page) {
+                *n -= 1;
+                if *n == 0 {
+                    set.remove(page);
+                }
+            }
+        }
+        UNWATCHED_N.store(set.len(), std::sync::atomic::Ordering::Release);
+    }
+    for &(section, offset) in pages {
+        for (at, n) in crate::inplace::views_of_section(section, offset, BLOCK) {
+            for block in at / BLOCK..(at + n).div_ceil(BLOCK) {
+                UNWATCHED_SEEN.clear(block);
+                if crate::arena::holds_block(block) {
+                    ARENA_DUE.set(block);
+                    ARENA_COVER.set(block);
+                }
+            }
+        }
+    }
+}
+
+/// [`UNWATCHED`]'s counts since the last call: pages now, guard faults at
+/// them, guards asked and not put, arena blocks left out, blocks opened.
+pub(crate) fn unwatched_counts() -> [u64; 5] {
+    let [faults, refused, skipped, opened] = std::array::from_fn(|i| UNWATCHED_COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    [UNWATCHED_N.load(std::sync::atomic::Ordering::Relaxed) as u64, faults, refused, skipped, opened]
 }
 
 /// A block a write fault opened without the guards' lock, when, the other
@@ -4134,6 +4257,11 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
 /// One that is clean stays so: had the page been written since its copies
 /// took it, [`open`] would have opened it. Whether it is read-only now.
 fn protect_alias(g: &mut Guards, block: usize) -> bool {
+    // A page nothing guards ([`UNWATCHED`]): not read-only, so not covered.
+    if unwatched(block) {
+        UNWATCHED_COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
     // (Landing on demand: bytes waiting there go in before the guard.)
     crate::land::lazy::settle(block * BLOCK, BLOCK);
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
@@ -4248,6 +4376,24 @@ fn protect_here(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)])
     // ([`title_memory_made_real`]).
     let any_soft = soft.iter().any(|&(at, n)| at < to * BLOCK && at + n > from * BLOCK);
     let in_books = |block: usize| soft.iter().any(|&(at, n)| at <= block * BLOCK && (block + 1) * BLOCK <= at + n);
+    // Pages nothing guards ([`UNWATCHED`]): left writable and not clean.
+    let any_unwatched = UNWATCHED_N.load(std::sync::atomic::Ordering::Acquire) != 0 && (from..to).any(unwatched);
+    if any_unwatched {
+        // The runs between them guarded as ever.
+        let mut block = from;
+        while block < to {
+            if unwatched(block) {
+                PROTECTED.clear(block);
+                UNWATCHED_COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                block += 1;
+                continue;
+            }
+            let end = (block + 1..to).find(|&b| unwatched(b)).unwrap_or(to);
+            protect_here(g, block, end, soft);
+            block = end;
+        }
+        return;
+    }
     if !any_soft && set(from, to) {
         note(g, from, to);
         return;
@@ -5362,6 +5508,11 @@ pub(crate) fn install() {
         // (`crate::arena::homes`'s `outside_write`).
         if crate::arena::homes::outside_writes_on() && ALIASED.any(block, block + 1) && PROTECTED.any(block, block + 1) {
             crate::arena::homes::outside_write(r.ExceptionAddress as usize, at);
+        }
+        // A guard fault at a page nothing should guard ([`UNWATCHED`]):
+        // counted, it should be none.
+        if PROTECTED.any(block, block + 1) && UNWATCHED_SEEN.any(block, block + 1) {
+            UNWATCHED_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         // The arena uploaded on write, written at its own address (its view
         // was guarded with another of the page's): due until guarded again,
