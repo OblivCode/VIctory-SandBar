@@ -122,7 +122,7 @@ pub(crate) fn noted_guard_fault(at: u64, rip: u64) {
 /// loader maps the title's images under `victory-image-<hash>.dll` names, and
 /// not every one is the title's own (`victory-image-cb71456919aada87.dll` is
 /// the video codec's, `Bink2Scarlett.dll`), so none is called "title".
-fn code_at(rip: u64) -> String {
+pub(crate) fn code_at(rip: u64) -> String {
     use windows_sys::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
     };

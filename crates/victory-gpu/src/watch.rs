@@ -5357,6 +5357,12 @@ pub(crate) fn install() {
         if crate::copycount::copies_on() && PROTECTED.any(block, block + 1) {
             crate::copycount::noted_guard_fault(at as u64, r.ExceptionAddress as u64);
         }
+        // `VICTORY_ARENA_DIRECT_CHECK` with the pages at home on the card: who
+        // writes the arena's pages through the title's views outside it
+        // (`crate::arena::homes`'s `outside_write`).
+        if crate::arena::homes::outside_writes_on() && ALIASED.any(block, block + 1) && PROTECTED.any(block, block + 1) {
+            crate::arena::homes::outside_write(r.ExceptionAddress as usize, at);
+        }
         // The arena uploaded on write, written at its own address (its view
         // was guarded with another of the page's): due until guarded again,
         // whichever way this fault goes on. Before anything makes it writable.
