@@ -5262,8 +5262,11 @@ impl Drop for Shadow {
         }
         crate::residency::fallback_freed(self.fallback.0, self.fallback.1);
         if self.unwatch.trip() {
-            // Let go (`crate::shaderonly`): its trip-wire goes with it.
-            crate::watch::trip_disarm(self.start as usize, (self.start + self.len) as usize);
+            // Let go (`crate::shaderonly`): its trip-wire goes with it (a
+            // view copy has none).
+            if !self.unwatch.view() {
+                crate::watch::trip_disarm(self.start as usize, (self.start + self.len) as usize);
+            }
             crate::shaderonly::gone(self.len);
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
@@ -6614,19 +6617,56 @@ impl Shadow {
     /// copy is let go and its trip-wire stands, so nothing of it is asked
     /// about or refreshed. Looks only (bits, no lock): a sprung trip-wire is
     /// taken away by the refresh this leads to ([`Shadow::unwatch_skips`]).
+    ///
+    /// A view copy ([`Shadow::unwatch_view_holds`]) holds for
+    /// `[address, address + len)` while the journal noted nothing there
+    /// after the copy last took it.
     #[inline]
-    fn unwatch_holds(&self) -> bool {
-        self.unwatch.armed() && !crate::watch::trip_sprung(self.start as usize, (self.start + self.len) as usize)
+    fn unwatch_holds(&self, address: usize, len: usize) -> bool {
+        if !self.unwatch.armed() {
+            return false;
+        }
+        if self.unwatch.view() {
+            return self.unwatch_view_holds(address, len);
+        }
+        !crate::watch::trip_sprung(self.start as usize, (self.start + self.len) as usize)
+    }
+
+    /// A view copy let go (`crate::shaderonly`, under `VICTORY_NO_GUARDS`):
+    /// whether a refresh of `[address, address + len)` would take nothing.
+    /// Its askings are answered by the journal alone
+    /// (`crate::watch::journal_only`, found when it was let go), and a
+    /// refresh copies the pages the journal noted after the copy last took
+    /// them: none, by the journal's lock-free page numbers against the
+    /// copy's own (`crate::watch::journal_says_nothing`), and the refresh
+    /// would copy nothing, and cut nothing from it for the card's inputs.
+    /// Looks only (bits and atomics, no lock).
+    fn unwatch_view_holds(&self, address: usize, len: usize) -> bool {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), address.saturating_add(len).min(end));
+        if from >= to {
+            return true;
+        }
+        crate::watch::journal_says_nothing(from, to, start / PAGE, &self.copied, self.ranged_lockfree(from, to))
     }
 
     /// At a refresh: [`Shadow::unwatch_holds`]. A sprung trip-wire is taken
     /// away here, and the copy is asked about and refreshed as before from
     /// then on: the asking reports every page written since the copy last
     /// took it.
+    ///
+    /// A view copy is let go for good: where the journal noted something
+    /// after the copy took it, the refresh goes on as any (asks, and takes
+    /// the pages noted, not the whole copy).
     #[inline]
-    fn unwatch_skips(&self) -> bool {
+    fn unwatch_skips(&self, address: usize, len: usize) -> bool {
         if !self.unwatch.armed() {
             return false;
+        }
+        if self.unwatch.view() {
+            let holds = self.unwatch_view_holds(address, len);
+            crate::shaderonly::view_refresh(holds);
+            return holds;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         if !crate::watch::trip_sprung(start, end) {
@@ -6675,6 +6715,20 @@ impl Shadow {
             return;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        // View memory `VICTORY_NO_GUARDS` leaves unguarded: no trip-wire can
+        // be made there, and none is needed. What its askings report is what
+        // writers told the journal, and the copy is let go only while the
+        // journal noted nothing after the copy took it
+        // ([`Shadow::unwatch_view_holds`]).
+        if crate::watch::journal_only(start, end) {
+            if self.unwatch.cpu_seen() {
+                self.unwatch.never();
+                return;
+            }
+            self.unwatch.arm_view();
+            crate::shaderonly::armed(self.start, self.len, true);
+            return;
+        }
         if !crate::watch::trip_arm(start, end) {
             #[cfg(feature = "diagnostics")]
             tracing::info!(
@@ -6693,7 +6747,7 @@ impl Shadow {
             return;
         }
         self.unwatch.arm_done();
-        crate::shaderonly::armed(self.start, self.len);
+        crate::shaderonly::armed(self.start, self.len, false);
     }
 
     /// Whether all of the copy's title memory was asked for write-combined
@@ -7664,7 +7718,7 @@ impl Shadow {
             return 0;
         }
         // Let go: what the card holds is the truth (`crate::shaderonly`).
-        if self.unwatch_skips() {
+        if self.unwatch_skips(address, len) {
             return 0;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -7712,7 +7766,7 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
-        if self.place.is_some() || self.unwatch_holds() {
+        if self.place.is_some() || self.unwatch_holds(address, len) {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -7752,7 +7806,7 @@ impl Shadow {
     /// with others'. Notes copied out can only be older than the copy's, so
     /// the answer can only be `false` more often.
     fn new_look(&self, from: usize, to: usize) -> Result<(usize, usize, Vec<u64>, u64), bool> {
-        if self.place.is_some() || self.unwatch_holds() {
+        if self.place.is_some() || self.unwatch_holds(from, to.saturating_sub(from)) {
             return Err(true);
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -7781,7 +7835,7 @@ impl Shadow {
     /// common (no pending shader writes) path.
     #[allow(dead_code)] // the lock-free ask, not wired into the sweep yet
     pub(crate) fn nothing_new_with(&self, ahead: &[(usize, usize)], address: usize, len: usize) -> bool {
-        if self.place.is_some() || self.unwatch_holds() {
+        if self.place.is_some() || self.unwatch_holds(address, len) {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -9275,7 +9329,15 @@ impl Shadow {
             return false;
         };
         let cur = slot.load(Ordering::Relaxed);
-        let held = cur != 0 && cur >= before && crate::watch::block_published(block);
+        // A view copy let go under `VICTORY_NO_GUARDS` (`crate::shaderonly`):
+        // its blocks are never guarded, so never published, and what is
+        // written there is known only as its writers tell the journal, whose
+        // numbers `before` and `now` are. A write told after the copy took
+        // the block and before the landing makes `before` above `cur`; one
+        // told after the landing has a number above `now`.
+        let held = cur != 0
+            && cur >= before
+            && (crate::watch::block_published(block) || (self.unwatch.armed() && self.unwatch.view()));
         if held {
             slot.store(cur.max(now), Ordering::Release);
         }
