@@ -984,6 +984,10 @@ static SITE_RIP: [std::sync::atomic::AtomicUsize; SITES] = [const { std::sync::a
 static SITE_N: [AtomicU64; SITES] = [const { AtomicU64::new(0) }; SITES];
 /// The last address each site wrote.
 static SITE_AT: [std::sync::atomic::AtomicUsize; SITES] = [const { std::sync::atomic::AtomicUsize::new(0) }; SITES];
+/// The last [`RECENT`] addresses each site wrote, for [`site_use`].
+const RECENT: usize = 8;
+static SITE_RECENT: [[std::sync::atomic::AtomicUsize; RECENT]; SITES] =
+    [const { [const { std::sync::atomic::AtomicUsize::new(0) }; RECENT] }; SITES];
 /// Faults counted since the last line, and those the full table dropped.
 static SITE_FAULTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -1016,8 +1020,9 @@ pub(crate) fn outside_write(rip: usize, at: usize) {
                 continue;
             }
         }
-        SITE_N[i].fetch_add(1, Relaxed);
+        let n = SITE_N[i].fetch_add(1, Relaxed);
         SITE_AT[i].store(at, Relaxed);
+        SITE_RECENT[i][n as usize % RECENT].store(at, Relaxed);
         return;
     }
     SITE_FAULTS[1].fetch_add(1, Relaxed);
@@ -1036,8 +1041,11 @@ fn sites_line(frames: f64) -> String {
         })
         .collect();
     sites.sort_by_key(|s| std::cmp::Reverse(s.0));
-    let named: Vec<String> =
-        sites.iter().take(12).map(|&(n, rip, at)| format!("{} {n} (last at {at:#x})", crate::copycount::code_at(rip as u64))).collect();
+    let named: Vec<String> = sites
+        .iter()
+        .take(12)
+        .map(|&(n, rip, at)| format!("{} {n} (last at {at:#x}{})", crate::copycount::code_at(rip as u64), site_use(rip)))
+        .collect();
     format!(
         "; the title's writes faulting at views outside the arena of pages the card reads at home (VICTORY_ARENA_DIRECT_CHECK): {:.1} a frame{}, {} sites, by code since the start: [{}]",
         faults as f64 / frames.max(1.0),
@@ -1045,6 +1053,48 @@ fn sites_line(frames: f64) -> String {
         sites.len(),
         named.join(", ")
     )
+}
+
+/// Whether the card reads what site `rip` wrote, at its last [`RECENT`]
+/// addresses: with `VICTORY_ARENA_COVER_STATS=1`, how many of them the card
+/// reads 8 bytes of at their arena view (`R`: a buffer, view or texture of
+/// the mirror over them, `r`: none; `super::mirror`'s `card_reads`), and
+/// the 8 bytes 16 below each (an object's first, where a C++ object keeps
+/// its table of functions: named if it lies in an image). To tell a field
+/// the card reads from a processor's object that only shares its 64 KiB
+/// page with what the card reads (the title's reference counts, +0x10 of
+/// their objects, 2026-12-03).
+fn site_use(rip: usize) -> String {
+    let Some(i) = (0..SITES).find(|&i| SITE_RIP[i].load(Relaxed) == rip) else {
+        return String::new();
+    };
+    let Some((lo, hi)) = super::range() else {
+        return String::new();
+    };
+    let (mut read, mut unread, mut tables) = (0, 0, BTreeMap::<String, u32>::new());
+    for slot in &SITE_RECENT[i] {
+        let at = slot.load(Relaxed);
+        if at == 0 {
+            continue;
+        }
+        let page = at & !(PAGE - 1);
+        for view in crate::inplace::pages_of(page).into_iter().filter(|a| (lo..hi).contains(a)) {
+            let x = view + (at - page);
+            match super::mirror::card_reads(x, x + 8) {
+                Some(true) => read += 1,
+                Some(false) => unread += 1,
+                None => {}
+            }
+        }
+        let mut first = [0u8; 8];
+        if at >= 16 && crate::host::read_into((at - 16) as *const u8, &mut first) {
+            let word = u64::from_le_bytes(first);
+            let name = crate::copycount::code_at(word);
+            *tables.entry(if name.contains('+') { name } else { "not in an image".into() }).or_default() += 1;
+        }
+    }
+    let tables: Vec<String> = tables.into_iter().map(|(name, n)| format!("{name} x{n}")).collect();
+    format!("; card reads R {read} r {unread}; 16 below: [{}]", tables.join(", "))
 }
 
 /// Bytes [`copy_in`] copied, by the code that told of the write.
