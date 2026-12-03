@@ -450,7 +450,17 @@ pub(crate) mod stale {
     /// BLAS refits waiting at TLAS table fills (summed), and fills with any.
     pub(crate) const REFITS_WAITING: usize = READS + 14;
     pub(crate) const FILLS_REFITS: usize = READS + 15;
-    const ALL: usize = READS + 16;
+    /// Decoded meshlet buffers found in the cache (`hwrt::meshlet_still`):
+    /// looked at and title memory still holding their bytes, trusted (looked
+    /// at earlier in the frame), title memory holding others (decoded again
+    /// with `VICTORY_HWRT_MESHLET_CHECK`, used as they were with it `=0`);
+    /// bytes stamped for the looks, and microseconds spent on them.
+    pub(crate) const MIB_CHECKED: usize = READS + 16;
+    pub(crate) const MIB_TRUSTED: usize = READS + 17;
+    pub(crate) const MIB_CHANGED: usize = READS + 18;
+    pub(crate) const MIB_CHECK_BYTES: usize = READS + 19;
+    pub(crate) const MIB_CHECK_US: usize = READS + 20;
+    const ALL: usize = READS + 21;
 
     static COUNTS: [AtomicU64; ALL] = [const { AtomicU64::new(0) }; ALL];
 
@@ -661,6 +671,17 @@ pub(crate) mod stale {
                 per(TLAS_HEAP_VIEWS),
                 per(REFITS_WAITING),
                 per(FILLS_REFITS),
+            );
+            tracing::info!(
+                frames,
+                "hardware RT stale stats, meshlet cache (VICTORY_HWRT_MESHLET_CHECK {}), a frame's average: found and                  still the same {}, trusted (looked at earlier in the frame) {}, changed in title memory {} ({}),                  stamped {} KB in {} us",
+                if crate::toggled!("VICTORY_HWRT_MESHLET_CHECK") { "on" } else { "off" },
+                per(MIB_CHECKED),
+                per(MIB_TRUSTED),
+                per(MIB_CHANGED),
+                if crate::toggled!("VICTORY_HWRT_MESHLET_CHECK") { "decoded again" } else { "used stale" },
+                kb(MIB_CHECK_BYTES),
+                per(MIB_CHECK_US),
             );
             let k: [u64; 9 * CLASS_FIELDS] = std::array::from_fn(|i| BY_CLASS[i].swap(0, Ordering::Relaxed));
             let classes: Vec<String> = CLASSES
