@@ -1116,6 +1116,7 @@ fn place_again(switch: &str, spread: bool) {
     };
     let asked = ASKED_PROCESSORS.lock().unwrap_or_else(|e| e.into_inner());
     let mut placed = 0;
+    let mut given = Vec::new();
     for &(_, thread, mask) in asked.iter() {
         let mapped = if spread { spread_mask(mask, order, fast) } else { remap_mask(mask, order) };
         if mapped == 0 {
@@ -1124,8 +1125,12 @@ fn place_again(switch: &str, spread: bool) {
         let affinity = GROUP_AFFINITY { Mask: mapped, Group: 0, Reserved: [0; 3] };
         // SAFETY: our duplicate of a title thread's handle, and an affinity of ours.
         placed += usize::from(unsafe { host_set(thread as _, &affinity, std::ptr::null_mut()) } != 0);
+        given.push(mapped);
     }
     tracing::info!(spread, threads = asked.len(), placed, "the title's threads placed again (VICTORY_TITLE_SLOW_SPREAD)");
+    drop(asked);
+    // Ours placed again beside them.
+    victory_gpu::title_affinities_again(&given);
 }
 
 /// [`remap_mask`], except that a pool of title processors (more than one)
@@ -1185,7 +1190,12 @@ pub extern "system" fn SetThreadGroupAffinity(
     let mode = title_affinity();
     if affinity.is_null() || mode == TitleAffinity::Keep {
         // SAFETY: the title's arguments, as given.
-        return unsafe { host_set(thread, affinity, previous) };
+        let ok = unsafe { host_set(thread, affinity, previous) };
+        // SAFETY: not null when it was done.
+        if ok != 0 && let Some(given) = unsafe { affinity.as_ref() } {
+            victory_gpu::title_affinity(given.Mask, given.Group);
+        }
+        return ok;
     }
     if mode == TitleAffinity::Free {
         // As if it were done: the thread keeps what it has, and the title is
@@ -1224,7 +1234,13 @@ pub extern "system" fn SetThreadGroupAffinity(
         }
     }
     // SAFETY: the title's thread handle and out pointer, our copy of its affinity.
-    unsafe { host_set(thread, &asked, previous) }
+    let ok = unsafe { host_set(thread, &asked, previous) };
+    // What its thread runs on now, after the remap: our own threads are
+    // placed beside it (`victory_gpu`'s `cores`).
+    if ok != 0 {
+        victory_gpu::title_affinity(asked.Mask, asked.Group);
+    }
+    ok
 }
 
 pub(crate) fn module() -> HleModule {
