@@ -3,11 +3,13 @@
 //! constants moved to memory, 16 and 32 bytes of the vector registers.
 //!
 //! The title's threads raise flags in their objects at every use ("drawn this frame"): `or byte
-//! [object+n], bit`. The objects lie in memory that copies for the card are kept of, and each such
-//! write was a fault on a guarded page, a copy of its block and a guard again, for a byte that
-//! stayed as it was (a fifth of a frame's write faults at one place, run faults-3). Here the
-//! instruction becomes a jump to code of ours that reads the byte, leaves the flags the instruction
-//! leaves, and runs the instruction only if the byte would change.
+//! [object+n], bit`, and lower others that are down already: `and byte [object+n], ~bit` (at
+//! +0x4ff4b68 of the game's image, `and byte [rax+9ch], 0fbh`, every frame; it was left alone
+//! before, `places=2` of 3). The objects lie in memory that copies for the card are kept of, and
+//! each such write was a fault on a guarded page, a copy of its block and a guard again, for a
+//! byte that stayed as it was (a fifth of a frame's write faults at one place, run faults-3).
+//! Here the instruction becomes a jump to code of ours that reads the byte, leaves the flags the
+//! instruction leaves, and runs the instruction only if the byte would change.
 //!
 //! The places are not ours to know: `victory-gpu` (`titlewrite`) finds them while the title runs,
 //! by their faults, and writes them into that file, a line each: the image file's name, the place's
@@ -16,8 +18,9 @@
 
 use std::path::Path;
 
-/// An `or byte [m], constant` at the start of `code`: its length, the bytes that name its address
-/// (prefix or 0, ModRM without its register field, what follows up to the constant), the constant.
+/// An `or byte [m], constant` or an `and byte [m], constant` at the start of `code`: its length,
+/// the bytes that name its address (prefix or 0, ModRM, what follows up to the constant), the
+/// constant. The ModRM's register field tells which: 1 `or`, 4 `and`.
 fn or_byte(code: &[u8]) -> Option<(usize, u8, u8, &[u8], u8)> {
     let mut at = 0;
     let mut rex = 0;
@@ -26,7 +29,7 @@ fn or_byte(code: &[u8]) -> Option<(usize, u8, u8, &[u8], u8)> {
         at = 1;
     }
     let (&op, &modrm) = (code.get(at)?, code.get(at + 1)?);
-    if op != 0x80 || modrm >> 3 & 7 != 1 {
+    if op != 0x80 || !matches!(modrm >> 3 & 7, 1 | 4) {
         return None;
     }
     let (mode, rm) = (modrm >> 6, modrm & 7);
@@ -186,7 +189,7 @@ fn stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>)> {
     vector_stub(code, at, stub).or_else(|| move_stub(code, at, stub)).or_else(|| or_stub(code, at, stub))
 }
 
-/// [`stub`] for the `or` of a byte with a constant.
+/// [`stub`] for the `or` or `and` of a byte with a constant.
 fn or_stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>)> {
     let (len, rex, modrm, rest, constant) = or_byte(code)?;
     if len < 5 {
@@ -200,9 +203,14 @@ fn or_stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>)> {
     out.extend([0x0f, 0xb6, modrm & 0xc7]);
     out.extend(rest);
     out.extend([0x89, 0xc1]); // mov ecx, eax
-    out.extend([0xf7, 0xd1]); // not ecx
-    out.extend([0x81, 0xe1, constant, 0, 0, 0]); // and ecx, constant: the bits to be set
-    out.extend([0x0c, constant]); // or al, constant: the flags
+    if modrm >> 3 & 7 == 4 {
+        out.extend([0x81, 0xe1, !constant, 0, 0, 0]); // and ecx, ~constant: the bits to be cleared
+        out.extend([0x24, constant]); // and al, constant: the flags
+    } else {
+        out.extend([0xf7, 0xd1]); // not ecx
+        out.extend([0x81, 0xe1, constant, 0, 0, 0]); // and ecx, constant: the bits to be set
+        out.extend([0x0c, constant]); // or al, constant: the flags
+    }
     let back = |out: &mut Vec<u8>| {
         let from = stub + out.len();
         out.extend(crate::console_insn::jump(from, at + len)?);
@@ -309,11 +317,15 @@ mod tests {
         assert_eq!(or_byte(&[0x41, 0x80, 0x49, 0x31, 0x80]).unwrap().0, 5);
         assert_eq!(or_byte(&[0x80, 0x4c, 0xc8, 5, 1]).unwrap().0, 5);
         assert_eq!(or_byte(&[0x41, 0x80, 0x4c, 0x24, 5, 1]).unwrap().0, 6);
-        // Of the stack, beside the instruction, a register's, another operation.
+        // and byte [rax+9ch], 0fbh (the game image's +0x4ff4b68)
+        let (len, rex, modrm, rest, constant) = or_byte(&[0x80, 0xa0, 0x9c, 0, 0, 0, 0xfb, 0x80]).unwrap();
+        assert_eq!((len, rex, modrm, rest, constant), (7, 0, 0xa0, &[0x9c, 0, 0, 0][..], 0xfb));
+        // Of the stack, beside the instruction, a register's, other operations (add, xor).
         assert!(or_byte(&[0x80, 0x4c, 0x24, 5, 1]).is_none());
         assert!(or_byte(&[0x80, 0x0d, 1, 0, 0, 0, 1]).is_none());
         assert!(or_byte(&[0x80, 0xc9, 1]).is_none());
-        assert!(or_byte(&[0x80, 0x61, 5, 1, 0]).is_none());
+        assert!(or_byte(&[0x80, 0x41, 5, 1, 0]).is_none());
+        assert!(or_byte(&[0x80, 0x71, 5, 1, 0]).is_none());
     }
 
     /// The instruction in code of a test's, changed, run: the byte, the registers and the flags
@@ -323,17 +335,23 @@ mod tests {
     fn a_changed_write_does_what_it_did() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect};
         type F = unsafe extern "system" fn(*mut u8, *mut [u64; 3]);
-        for (constant, with) in [(0x80u8, 0x49u8), (1, 0x49), (0x7f, 0x49), (0xff, 0x48), (0x10, 0x49)] {
-            // mov rax, rcx ; mov r9, rcx ; mov rcx, 1234h ; xor r10, r10 ; or byte [r9+31h | rax+31h], constant ;
+        // The instruction, the byte's offset: or byte [r9+31h], or byte [rax+31h] (with a long
+        // address, for the five bytes), and byte [r9+31h], and byte [rax+9ch] (the game image's
+        // +0x4ff4b68, with its constant).
+        let mut writes: Vec<(Vec<u8>, usize)> = Vec::new();
+        for constant in [0x80u8, 1, 0x7f, 0x10] {
+            writes.push((vec![0x41, 0x80, 0x49, 0x31, constant], 0x31));
+            writes.push((vec![0x41, 0x80, 0x61, 0x31, !constant], 0x31));
+        }
+        writes.push((vec![0x80, 0x88, 0x31, 0, 0, 0, 0xff], 0x31));
+        writes.push((vec![0x80, 0xa0, 0x31, 0, 0, 0, 0], 0x31));
+        writes.push((vec![0x80, 0xa0, 0x9c, 0, 0, 0, 0xfb], 0x9c));
+        for (write, offset) in writes {
+            // mov rax, rcx ; mov r9, rcx ; mov rcx, 1234h ; xor r10, r10 ; the write ;
             // pushfq ; pop r10 ; mov [rdx], r10 ; mov [rdx+8], rax ; mov [rdx+16], rcx ; ret
             let mut code = vec![0x48, 0x89, 0xc8, 0x49, 0x89, 0xc9, 0x48, 0xc7, 0xc1, 0x34, 0x12, 0, 0, 0x4d, 0x31, 0xd2];
             let at = code.len();
-            if with == 0x49 {
-                code.extend([0x41, 0x80, 0x49, 0x31, constant]);
-            } else {
-                // (With a long address, for the five bytes.)
-                code.extend([0x80, 0x88, 0x31, 0, 0, 0, constant]);
-            }
+            code.extend(&write);
             code.extend([0x9c, 0x41, 0x5a, 0x4c, 0x89, 0x12, 0x48, 0x89, 0x42, 0x08, 0x48, 0x89, 0x4a, 0x10, 0xc3]);
             // SAFETY: fresh memory for code, twice, one of them changed before it runs; the
             // transmuted usize addresses are the committed executable pages the code was copied
@@ -351,19 +369,19 @@ mod tests {
                 assert_eq!(std::ptr::read((second + at) as *const u8), 0xe9);
                 let (plain, changed) = (std::mem::transmute::<usize, F>(place), std::mem::transmute::<usize, F>(second));
                 for was in 0..=255u8 {
-                    let mut bytes = [[0u8; 0x40]; 2];
-                    bytes[0][0x31] = was;
-                    bytes[1][0x31] = was;
+                    let mut bytes = [[0u8; 0xa0]; 2];
+                    bytes[0][offset] = was;
+                    bytes[1][offset] = was;
                     let mut out = [[0u64; 3]; 2];
                     plain(bytes[0].as_mut_ptr(), &mut out[0]);
                     changed(bytes[1].as_mut_ptr(), &mut out[1]);
-                    assert_eq!(bytes[0], bytes[1], "{was:x} | {constant:x}");
+                    assert_eq!(bytes[0], bytes[1], "{was:x}, {write:x?}");
                     out[0][1] = out[0][1].wrapping_sub(bytes[0].as_ptr() as u64);
                     out[1][1] = out[1][1].wrapping_sub(bytes[1].as_ptr() as u64);
                     // (AF is left as it likes.)
                     out[0][0] &= 0x8c5;
                     out[1][0] &= 0x8c5;
-                    assert_eq!(out[0], out[1], "{was:x} | {constant:x}");
+                    assert_eq!(out[0], out[1], "{was:x}, {write:x?}");
                 }
             }
         }
@@ -464,21 +482,25 @@ mod tests {
     /// A byte that would not change is not written.
     #[test]
     fn a_byte_that_stays_is_not_written() {
+        // mov rax, rcx ; and byte [rax+9ch], 0fbh (the game image's +0x4ff4b68) ; ret
+        let lowered = [0x48, 0x89, 0xc8, 0x80, 0xa0, 0x9c, 0, 0, 0, 0xfb, 0xc3];
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_READONLY, VirtualAlloc, VirtualProtect};
         // mov r9, rcx ; or byte [r9+31h], 80h ; ret
-        let code = [0x49, 0x89, 0xc9, 0x41, 0x80, 0x49, 0x31, 0x80, 0xc3];
-        // SAFETY: fresh memory for code and for a byte, which is read-only when the code runs.
-        unsafe {
-            let place = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
-            std::ptr::copy_nonoverlapping(code.as_ptr(), place as *mut u8, code.len());
-            assert_eq!(apply("t.dll", place, 0x10000, "t.dll 3"), 1);
-            let data = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
-            data.add(0x31).write(0x83);
-            let mut old = 0;
-            VirtualProtect(data.cast(), 4096, PAGE_READONLY, &mut old);
-            let f: unsafe extern "system" fn(*mut u8) = std::mem::transmute(place);
-            f(data);
-            assert_eq!(data.add(0x31).read(), 0x83);
+        let raised = [0x49, 0x89, 0xc9, 0x41, 0x80, 0x49, 0x31, 0x80, 0xc3];
+        for (code, offset, was) in [(&raised[..], 0x31, 0x83u8), (&lowered[..], 0x9c, 0x83)] {
+            // SAFETY: fresh memory for code and for a byte, which is read-only when the code runs.
+            unsafe {
+                let place = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+                std::ptr::copy_nonoverlapping(code.as_ptr(), place as *mut u8, code.len());
+                assert_eq!(apply("t.dll", place, 0x10000, "t.dll 3"), 1);
+                let data = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+                data.add(offset).write(was);
+                let mut old = 0;
+                VirtualProtect(data.cast(), 4096, PAGE_READONLY, &mut old);
+                let f: unsafe extern "system" fn(*mut u8) = std::mem::transmute(place);
+                f(data);
+                assert_eq!(data.add(offset).read(), was);
+            }
         }
     }
 }
