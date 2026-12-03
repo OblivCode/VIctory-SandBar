@@ -2089,6 +2089,17 @@ enum Call {
 
 /// Runs `f`, a system call, and counts it while the streaming log is on.
 fn counted<T>(call: Call, f: impl FnOnce() -> T) -> T {
+    // The title's `XMemMapPhysicalPages`, by part (`VICTORY_REMAP_STATS=1`,
+    // and the timeline's spans; diagnostics builds).
+    #[cfg(windows)]
+    let _span = victory_gpu::timeline::span(match call {
+        Call::Unmap => "mapping: the system's unmap",
+        Call::Split => "mapping: the system's split",
+        Call::Map => "mapping: the system's map",
+        Call::Commit => "mapping: the system's commit",
+    });
+    #[cfg(windows)]
+    let _timer = victory_gpu::remap_timer(victory_gpu::RemapPart::System);
     if !super::dstorage::stream_log::on() {
         return f();
     }
@@ -2419,7 +2430,18 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     }
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
+    // Its parts (`VICTORY_REMAP_STATS=1`, diagnostics builds): the GPU
+    // side's notices count theirs inside the scope.
+    #[cfg(windows)]
+    let (_scope, _timed) = (victory_gpu::remap_scope(), victory_gpu::remap_timer(victory_gpu::RemapPart::Call));
+    #[cfg(windows)]
+    {
+        victory_gpu::remap_pages(n);
+        victory_gpu::remap_tick();
+    }
     let _busy = Busy::begin();
+    #[cfg(windows)]
+    let waiting = (victory_gpu::timeline::span("remap: waiting for the change of mapping and the views"), victory_gpu::remap_timer(victory_gpu::RemapPart::MappingLock));
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
@@ -2427,6 +2449,8 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     // the views, as everywhere: a reader that holds it may fault into a
     // lazy view and need the views to make it real ([`materialize`]).
     let (_changing, mut physical) = remapping_and_views(&[(base, n * PAGE)]);
+    #[cfg(windows)]
+    drop(waiting);
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
@@ -2444,6 +2468,7 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
         return address;
     }
     let Some(pages) = pages else {
+        let _unmapping = victory_gpu::timeline::span("remap: unmapping");
         unmap(&mut physical, base, n * PAGE);
         return address;
     };
@@ -2460,7 +2485,9 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
         tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page, nothing changed");
         return std::ptr::null_mut();
     }
+    let mut part = victory_gpu::timeline::span("remap: unmapping");
     unmap(&mut physical, base, n * PAGE);
+    part.next("remap: mapping");
     let mut i = 0;
     while i < n {
         let Some(first) = slices[i].clone() else {

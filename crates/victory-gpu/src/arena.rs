@@ -33,6 +33,7 @@
 pub(crate) mod homes;
 pub(crate) mod mirror;
 pub(crate) mod probe;
+pub(crate) mod remapcost;
 pub(crate) mod remaps;
 
 use std::sync::Mutex;

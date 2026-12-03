@@ -100,7 +100,10 @@ pub(crate) const COUNT_REMAPS: usize = REMAPS;
 /// now): its heap and the page in it. `None`: no room (`most` homes at
 /// most), or no heap to be had.
 pub(crate) fn home(section: usize, offset: u64, from: usize, most: u64) -> Option<(ID3D12Heap, u32)> {
-    let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut homes = {
+        let _waiting = super::remapcost::timer(super::remapcost::RemapPart::ShownLock);
+        HOMES.lock().unwrap_or_else(|e| e.into_inner())
+    };
     if let Some(&(h, p)) = homes.of.get(&(section, offset)) {
         if check() != 0 {
             check_page(homes.heaps[h as usize].cpu + p as usize * PAGE, from);

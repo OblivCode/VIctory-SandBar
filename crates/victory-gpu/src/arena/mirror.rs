@@ -819,7 +819,9 @@ fn commit_homes(made: &Made, at: usize, len: usize) -> Result<ID3D12Heap, Refuse
 /// The title now shows `[at, at + len)` as `section` from `offset` on
 /// (`crate::inplace`'s `title_memory_view`): with the pages at home on the
 /// card ([`pages`]), the mirror's tiles there are mapped to those pages'
-/// homes (made now if they have none), at the next submission.
+/// homes (made now if they have none), at the next submission. With
+/// [`deferred`] only noted here; the submitting thread finds the homes
+/// ([`resolve_shown`]).
 pub(crate) fn shown(at: usize, len: usize, section: usize, offset: u64) {
     if !pages() || len == 0 {
         return;
@@ -829,6 +831,12 @@ pub(crate) fn shown(at: usize, len: usize, section: usize, offset: u64) {
     };
     let (lo, hi) = (at.max(made.at), (at + len).min(made.at + made.len));
     if lo >= hi {
+        return;
+    }
+    if deferred() {
+        let _timer = super::remapcost::timer(super::remapcost::RemapPart::ShownLock);
+        SHOWN.lock().unwrap_or_else(|e| e.into_inner()).push(Shown { at, len, section, offset, when: std::time::Instant::now() });
+        super::remapcost::queued();
         return;
     }
     let mut mappings = Vec::new();
@@ -847,6 +855,113 @@ pub(crate) fn shown(at: usize, len: usize, section: usize, offset: u64) {
         return;
     }
     super::homes::counted(super::homes::COUNT_REMAPS, mappings.len() as u64);
+    let _timer = super::remapcost::timer(super::remapcost::RemapPart::ShownLock);
+    HEAPS.lock().unwrap_or_else(|e| e.into_inner()).pending.extend(mappings);
+}
+
+/// Whether the mirror's tiles follow the title's remaps from the submitting
+/// thread (`VICTORY_REMAP_DEFERRED=1`, with `VICTORY_PAGES_ON_CARD=1`; off
+/// by default). The title's `XMemMapPhysicalPages` only notes what it now
+/// shows ([`shown`]: one lock, one push); finding each tile's home (made
+/// now, if the page has none, from our own view of its section) is done
+/// where the mappings go to the queue anyway, by the submitting thread, in
+/// front of the submission's copies and lists ([`map_pending`]). So the card
+/// sees the new mapping before any submission after the call, as before;
+/// the title's CPU sees its memory mapped when the call returns, as before
+/// (nothing of the CPU side is deferred).
+///
+/// What differs: a page's home is made at the submission, not at the call.
+/// Its bytes come from our view of its section, the page's own bytes
+/// whatever the title maps meanwhile (not from the title's address, which
+/// may show another page by then). A remap that the title replaced before
+/// the submission is left out (the address shows another page now: that
+/// remap's note maps the tile), so a stale page gets no home. DirectStorage
+/// writes into a page whose home is not made yet reach title memory alone,
+/// and the home is filled from it when made, as for a page that had none.
+///
+/// Off by default: it moves the homes' work onto the submitting thread,
+/// which was busy 57 of 58.7 ms a frame in that timeline, and the timeline
+/// could not yet say whether the homes are what costs the title's thread
+/// (`VICTORY_REMAP_STATS=1` and the call's finer spans say).
+pub(crate) fn deferred() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = super::homes::asked() && std::env::var_os("VICTORY_REMAP_DEFERRED").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("pages on the card: the mirror's tiles follow the title's remaps from the submitting thread (VICTORY_REMAP_DEFERRED=1)");
+        }
+        on
+    })
+}
+
+/// A remap noted for the submitting thread ([`deferred`]).
+struct Shown {
+    at: usize,
+    len: usize,
+    section: usize,
+    offset: u64,
+    when: std::time::Instant,
+}
+
+/// Remaps noted by the title's threads, in the order they were made.
+static SHOWN: Mutex<Vec<Shown>> = Mutex::new(Vec::new());
+
+/// The tiles of a remap noted at `[at, at + len)` (title addresses, one per
+/// tile in `[lo, hi)`) with the page offset each would show: `(address,
+/// page offset)`.
+fn shown_tiles(at: usize, offset: u64, lo: usize, hi: usize) -> Vec<(usize, u64)> {
+    let mut out = Vec::new();
+    let mut address = lo & !(TILE - 1);
+    while address < hi {
+        // (A tile starting below `at`: its page is the one shown at `at`'s
+        // tile, as [`shown`] takes it.)
+        out.push((address, offset.wrapping_add(address.wrapping_sub(at) as u64)));
+        address += TILE;
+    }
+    out
+}
+
+/// [`deferred`]: the remaps noted since the last submission become tile
+/// mappings ([`HEAPS`]' pending), in their order, each tile mapped to the
+/// home of the page the title shows there now. A tile whose address shows
+/// another page now (a later remap, noted after this one, maps it) or none
+/// is left out.
+fn resolve_shown() {
+    let noted = std::mem::take(&mut *SHOWN.lock().unwrap_or_else(|e| e.into_inner()));
+    if noted.is_empty() {
+        return;
+    }
+    let _span = crate::timeline::span("mirror: remaps resolved for the submission");
+    let _timer = super::remapcost::timer(super::remapcost::RemapPart::Deferred);
+    let Some(made) = MADE.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let mut mappings = Vec::new();
+    let mut waited = 0u64;
+    for s in &noted {
+        waited += s.when.elapsed().as_nanos() as u64;
+        let (lo, hi) = (s.at.max(made.at), (s.at + s.len).min(made.at + made.len));
+        if lo >= hi {
+            continue;
+        }
+        for (address, page) in shown_tiles(s.at, s.offset, lo, hi) {
+            let tile = (address - made.at) / TILE;
+            if !made.is_committed(tile) || crate::inplace::page_at(address) != Some((s.section, page)) {
+                continue;
+            }
+            let Some(from) = crate::inplace::section_at(s.section, page) else {
+                continue;
+            };
+            if let Some((heap, home)) = super::homes::home(s.section, page, from, most_tiles()) {
+                mappings.push((made.idx, tile as u32, 1, heap, home));
+            }
+        }
+    }
+    super::remapcost::resolved(mappings.len(), waited);
+    if mappings.is_empty() {
+        return;
+    }
+    super::homes::counted(super::homes::COUNT_REMAPS, mappings.len() as u64);
     HEAPS.lock().unwrap_or_else(|e| e.into_inner()).pending.extend(mappings);
 }
 
@@ -859,6 +974,10 @@ pub(crate) fn shown(at: usize, len: usize, section: usize, offset: u64) {
 /// and one heap. The device is asked after them, so that a removal they
 /// caused is named.
 pub(crate) fn map_pending(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
+    super::remapcost::tick();
+    if deferred() {
+        resolve_shown();
+    }
     let pending = std::mem::take(&mut HEAPS.lock().unwrap_or_else(|e| e.into_inner()).pending);
     if pending.is_empty() {
         return;
@@ -948,6 +1067,8 @@ fn map_region(device: &ID3D12Device, queue: &ID3D12CommandQueue, made: &Made, mu
         let offsets: Vec<u32> = group.iter().map(|g| g.3).collect();
         let counts: Vec<u32> = group.iter().map(|g| g.1).collect();
         let n = group.len() as u32;
+        let _span = crate::timeline::span("mirror: UpdateTileMappings");
+        let _timer = super::remapcost::timer(super::remapcost::RemapPart::UpdateTiles);
         // SAFETY: `n` regions and `n` ranges of the same sizes, inside the
         // window's buffer and the heap (checked above); the submitting
         // thread, which alone sends to the queue here.
@@ -3300,6 +3421,17 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A deferred remap's tiles: one per 64 KiB from the tile holding the
+    /// range's start, each with the page offset the title shows there.
+    #[test]
+    fn deferred_remaps_name_each_tile_and_its_page() {
+        let at = 0x1_0000_0000;
+        assert_eq!(shown_tiles(at, 0x30000, at, at + 3 * TILE), vec![(at, 0x30000), (at + TILE, 0x40000), (at + 2 * TILE, 0x50000)]);
+        // Clipped to the mirror at its lower end: the pages follow.
+        assert_eq!(shown_tiles(at, 0, at + TILE, at + 2 * TILE), vec![(at + TILE, TILE as u64)]);
+        assert!(shown_tiles(at, 0, at, at).is_empty());
+    }
 
     /// Committed tiles are told apart by what they were taken for, and
     /// texture tiles by whether shaders write them.
