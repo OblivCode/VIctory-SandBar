@@ -625,6 +625,13 @@ pub(crate) fn card_sees(at: usize) -> bool {
         .is_some_and(|made| (made.at..made.at + made.len).contains(&at) && made.is_committed((at - made.at) / TILE))
 }
 
+/// Whether the card reads any of title memory `[from, to)` in the arena
+/// through the mirror's buffers, views or textures, as far as the ranges
+/// noted with `VICTORY_ARENA_COVER_STATS=1` say; `None` without it.
+pub(crate) fn card_reads(from: usize, to: usize) -> Option<bool> {
+    stats_on().then(|| meets(&USED.lock().unwrap_or_else(|e| e.into_inner()), from, to))
+}
+
 /// A region's mirror by its index.
 fn made_by(idx: u8) -> Option<&'static Made> {
     match idx {
@@ -1429,16 +1436,11 @@ pub(crate) fn due(blocks: &[usize]) {
         if let Some(made) = made {
             mark(made, block * BLOCK, BLOCK);
         }
-        // With the pages at home on the card, `mark` sends nothing: what was
-        // written through another view of the page (the title's CPU writes
-        // there, which no writer tells of) goes into its home from title
-        // memory, the whole block, before the count goes up. Without it the
-        // home kept what it had (run direct2-B-check, 2026-12-03: pages
-        // with homes that the title also shows outside the arena differed
-        // from title memory by 1-2 KB of its data structures, 100 ms after).
-        if pages() {
-            super::homes::copy_in(block * BLOCK, BLOCK, std::panic::Location::caller());
-        }
+        // With the pages at home on the card, `mark` sends nothing: what the
+        // title writes through another view of the page is not in its home
+        // (no copy from title memory here, by design: those stores are to
+        // reach the home by a hook at the writing code, `homes::outside_write`
+        // names the sites). Only the count goes up.
         crate::cardpool::card_written((block * BLOCK) as u64, BLOCK as u64);
     }
     if !stats_on() {

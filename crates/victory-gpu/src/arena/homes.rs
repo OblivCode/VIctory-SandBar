@@ -547,7 +547,7 @@ fn recheck() {
         if SAID.fetch_add(1, Relaxed) < 24 {
             let first = first.unwrap_or(0);
             let last = (0..PAGE).rev().find(|&i| ours[i] != title[i]).unwrap_or(first);
-            let shown = shown_line(l.ram & !(PAGE - 1));
+            let shown = shown_line(l.ram & !(PAGE - 1), first, last + 1);
             tracing::info!(
                 way = DS_PATHS[l.path],
                 section = format_args!("{:#x}", l.key.0),
@@ -569,8 +569,10 @@ fn recheck() {
 /// and the page's others, at most 8), each marked `A` in the arena, `A*`
 /// there in a tile the card reads (the home), `D` with its block due
 /// (`crate::watch`'s `ARENA_DUE`: written through another view, not yet
-/// noted), `P` in the pool mirror; for the check's log.
-fn shown_line(page: usize) -> String {
+/// noted), `P` in the pool mirror, and with `VICTORY_ARENA_COVER_STATS=1`
+/// `R` if the card reads bytes `[lo, hi)` of the page there (the differing
+/// ones) or `r` if it reads none of them; for the check's log.
+fn shown_line(page: usize, lo: usize, hi: usize) -> String {
     let mut views = crate::inplace::pages_of(page);
     if !views.contains(&page) {
         views.push(page);
@@ -590,6 +592,11 @@ fn shown_line(page: usize) -> String {
                 }
                 if crate::watch::arena_due_blocks(at, at + PAGE) != 0 {
                     marks.push('D');
+                }
+                match super::mirror::card_reads(at + lo, at + hi) {
+                    Some(true) => marks.push('R'),
+                    Some(false) => marks.push('r'),
+                    None => {}
                 }
             }
             if super::mirror::in_pool(at) {
@@ -684,6 +691,90 @@ pub(crate) fn copy_in(at: usize, len: usize, by: &'static std::panic::Location<'
         }
         page += PAGE;
     }
+}
+
+/// `VICTORY_ARENA_DIRECT_CHECK` with the pages at home on the card: the
+/// title's writes that fault on the guard of a view outside the arena of a
+/// page the card reads at home (the arena shows it in a tile with memory,
+/// `super::mirror`'s `card_sees`), counted by the code that wrote. To name
+/// the writer of what the homes miss, and so what to hook or which view to
+/// map onto the homes: the title maps the same physical pages into the
+/// arena and into its CPU placeholder (0x100000000, 16 GiB, no GPU
+/// protection) and writes its own data structures there (run
+/// direct2-B-check, 2026-12-03: homes of such pages differed from title
+/// memory by 1-2 KB of pointers and counters). Only writes are seen (the
+/// guards are read-only), and only while the arena shows the page (only
+/// then are its other views guarded, `crate::watch`'s `arena_cover`).
+///
+/// A table of atomics, filled in the fault handler with no lock and no
+/// allocation beyond the views' read lock the handler takes anyway; named
+/// on the homes' line.
+const SITES: usize = 512;
+static SITE_RIP: [std::sync::atomic::AtomicUsize; SITES] = [const { std::sync::atomic::AtomicUsize::new(0) }; SITES];
+static SITE_N: [AtomicU64; SITES] = [const { AtomicU64::new(0) }; SITES];
+/// The last address each site wrote.
+static SITE_AT: [std::sync::atomic::AtomicUsize; SITES] = [const { std::sync::atomic::AtomicUsize::new(0) }; SITES];
+/// Faults counted since the last line, and those the full table dropped.
+static SITE_FAULTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether [`outside_write`] is wanted (cheap: for the fault handler).
+pub(crate) fn outside_writes_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| asked() && direct_check() != 0)
+}
+
+/// The title's code at `rip` faulted writing `at`, a guarded view that
+/// shares its page with another: counted if `at` is outside the arena and a
+/// view of the page in the arena is read by the card at home.
+pub(crate) fn outside_write(rip: usize, at: usize) {
+    let Some((lo, hi)) = super::range() else {
+        return;
+    };
+    if (lo..hi).contains(&at)
+        || !crate::inplace::pages_of(at & !(PAGE - 1)).iter().any(|&a| (lo..hi).contains(&a) && super::mirror::card_sees(a))
+    {
+        return;
+    }
+    SITE_FAULTS[0].fetch_add(1, Relaxed);
+    let mut i = (rip.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 7) % SITES;
+    for _ in 0..SITES {
+        match SITE_RIP[i].compare_exchange(0, rip, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire) {
+            Ok(_) => {}
+            Err(other) if other == rip => {}
+            Err(_) => {
+                i = (i + 1) % SITES;
+                continue;
+            }
+        }
+        SITE_N[i].fetch_add(1, Relaxed);
+        SITE_AT[i].store(at, Relaxed);
+        return;
+    }
+    SITE_FAULTS[1].fetch_add(1, Relaxed);
+}
+
+/// [`outside_write`]'s faults a frame and its busiest sites since the start.
+fn sites_line(frames: f64) -> String {
+    if !outside_writes_on() {
+        return String::new();
+    }
+    let [faults, dropped] = std::array::from_fn(|i| SITE_FAULTS[i].swap(0, Relaxed));
+    let mut sites: Vec<(u64, usize, usize)> = (0..SITES)
+        .filter_map(|i| {
+            let rip = SITE_RIP[i].load(Relaxed);
+            (rip != 0).then(|| (SITE_N[i].load(Relaxed), rip, SITE_AT[i].load(Relaxed)))
+        })
+        .collect();
+    sites.sort_by_key(|s| std::cmp::Reverse(s.0));
+    let named: Vec<String> =
+        sites.iter().take(12).map(|&(n, rip, at)| format!("{} {n} (last at {at:#x})", crate::copycount::code_at(rip as u64))).collect();
+    format!(
+        "; the title's writes faulting at views outside the arena of pages the card reads at home (VICTORY_ARENA_DIRECT_CHECK): {:.1} a frame{}, {} sites, by code since the start: [{}]",
+        faults as f64 / frames.max(1.0),
+        if dropped != 0 { format!(" ({dropped} past the table)") } else { String::new() },
+        sites.len(),
+        named.join(", ")
+    )
 }
 
 /// Bytes [`copy_in`] copied, by the code that told of the write.
@@ -878,7 +969,7 @@ pub(crate) fn line(frames: f64) -> String {
         d[FILLED_BYTES] / 1e6,
         d[COPIED_BYTES] / 1e6,
         d[REFUSED],
-    ) + &checked + &by_line(frames) + &ds_line(frames) + &ram_line(frames)
+    ) + &checked + &by_line(frames) + &ds_line(frames) + &sites_line(frames) + &ram_line(frames)
 }
 
 #[cfg(test)]
