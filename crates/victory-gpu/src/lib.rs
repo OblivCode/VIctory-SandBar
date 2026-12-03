@@ -230,7 +230,7 @@ mod unwatch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod cpunewer;
 #[cfg(windows)]
-mod cpujournal;
+mod cpudirect;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod writers;
 #[cfg(windows)]

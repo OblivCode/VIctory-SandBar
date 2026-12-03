@@ -411,6 +411,32 @@ fn note(at: usize, n: usize, note: u8) {
     }
 }
 
+/// `VICTORY_CPU_NEWER_DIRECT` (`crate::cpudirect`): the slots of the hooked
+/// heap in title memory `[from, to)` noted and not yet taken by a round of
+/// the sync, as runs `[a, b)` cut to the range. Takes no lock.
+pub(crate) fn noted_slots(from: usize, to: usize) -> Vec<(usize, usize)> {
+    let (base, len) = heap();
+    let (a, b) = (from.max(base), to.min(base.saturating_add(len)));
+    let slots = CELLS.slots.load(Acquire);
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    if len == 0 || a >= b || slots.is_null() {
+        return out;
+    }
+    for slot in (a - base) / SLOT..=(b - 1 - base) / SLOT {
+        // SAFETY: the table is leaked, a note per slot of the heap; `slot`
+        // is of a byte inside it.
+        if unsafe { (*slots.add(slot)).load(Relaxed) } == 0 {
+            continue;
+        }
+        let (x, y) = ((base + slot * SLOT).max(a), (base + (slot + 1) * SLOT).min(b));
+        match out.last_mut() {
+            Some((_, end)) if *end == x => *end = y,
+            _ => out.push((x, y)),
+        }
+    }
+    out
+}
+
 /// Our own record (`crate::descriptor` view creation) of `bytes` at `at`:
 /// written, and noted, if it is in the hooked heap. Whether it was (if not,
 /// the caller writes it as before).
@@ -721,6 +747,10 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
     let mut runs: Vec<(u32, u32)> = Vec::new();
     let mut seen = [0u64; 4];
     let mut blocks = 0;
+    // `VICTORY_CPU_NEWER_DIRECT`: every slot noted, whatever its note, told
+    // to `crate::cpudirect` (title addresses).
+    let direct = crate::cpudirect::on();
+    let mut written: Vec<(usize, usize)> = Vec::new();
     for block in 0..t.blocks {
         let mark = &t.marks[block * LINE];
         // Cleared before its slots are read: a note made meanwhile marks it again.
@@ -741,6 +771,13 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
             // this slot lies in was written.)
             if state != 0 {
                 parts_seen(t.start, block, part_of(i));
+                if direct {
+                    let at = t.start + (first + i) * SLOT;
+                    match written.last_mut() {
+                        Some((_, end)) if *end == at => *end += SLOT,
+                        _ => written.push((at, at + SLOT)),
+                    }
+                }
             }
             seen[usize::from(state.min(3))] += 1;
             if state != RECORD {
@@ -757,6 +794,7 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
             }
         }
     }
+    crate::cpudirect::note_slots(&written);
     for (count, n) in [
         (RECORDS, seen[1]),
         (OTHERS, seen[2]),

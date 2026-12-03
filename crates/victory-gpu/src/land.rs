@@ -765,14 +765,14 @@ unsafe fn piece_at(
         spent(stat::NOTES, opening);
     }
     let into = beside.unwrap_or(title);
-    // `VICTORY_CPU_NEWER_JOURNAL`: what is put where another copy in the
+    // `VICTORY_CPU_NEWER_DIRECT`: what is put where another copy in the
     // card's memory keeps the memory from its refreshes is kept, so that its
-    // take of what the CPU wrote leaves it out (`crate::cpujournal`).
-    let keep_landed = crate::cpujournal::on() && {
+    // take of what the CPU wrote leaves it out (`crate::cpudirect`).
+    let over = crate::cpudirect::on().then(|| {
         // SAFETY: the caller's copy, held for the landing (or none).
         let id = unsafe { copy.as_ref() }.map_or(0, crate::shadow::Shadow::id);
-        crate::cpujournal::kept_by_other(id, title, title + end)
-    };
+        crate::cpudirect::over(id, title, title + end)
+    });
     let since = crate::watch::changes();
     let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
     let mut span: Option<(usize, usize)> = None;
@@ -806,9 +806,11 @@ unsafe fn piece_at(
             // (What was new to the first try was new.)
             done.new = done.new.max(1);
         }
-        if done.new > 0 && keep_landed {
+        if done.new > 0
+            && let Some(over) = over
+        {
             // SAFETY: the caller's: `now` holds the piece's parts.
-            crate::cpujournal::record(title + from, unsafe { std::slice::from_raw_parts(now.add(from), n) });
+            crate::cpudirect::landed_over(over, title + from, unsafe { std::slice::from_raw_parts(now.add(from), n) });
         }
         #[cfg(feature = "diagnostics")]
         if done.new > 0 && crate::cpunewer::on() {

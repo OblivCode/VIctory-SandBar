@@ -316,6 +316,7 @@ pub(crate) fn owner_wrote(at: usize, len: usize) {
         j.ahead_asked = now;
     }
     noting(source::OWNER);
+    crate::cpudirect::note(at, len, crate::cpudirect::source::OWNER);
     for page in first..last {
         let (from, to) = (at.max(page * PAGE) - page * PAGE, (at + len).min((page + 1) * PAGE) - page * PAGE);
         let (a, b) = (from / KERNEL_PAGE, to.div_ceil(KERNEL_PAGE));
@@ -404,41 +405,11 @@ impl PageEpochs {
     }
 
     fn set(&self, page: usize, now: u64) {
-        // Exclusive `JOURNAL` write lock serializes writers; plain Release store avoids x86 CAS loop.
-        if let Some(slot) = self.slot(page) {
-            slot.store(now, std::sync::atomic::Ordering::Release);
-        }
-    }
-
-    /// `page`'s number becomes `now` if that is above it (any thread).
-    fn raise(&self, page: usize, now: u64) {
-        if let Some(slot) = self.slot(page) {
-            slot.fetch_max(now, std::sync::atomic::Ordering::AcqRel);
-        }
-    }
-
-    /// `page`'s number (0: none).
-    fn get(&self, page: usize) -> u64 {
-        use std::sync::atomic::Ordering::Acquire;
-        let Some(mid_ptr) = self.0.get(page >> Self::L0_SHIFT).map(|slot| slot.load(Acquire)).filter(|p| !p.is_null()) else {
-            return 0;
-        };
-        // SAFETY: non-null and permanently allocated.
-        let mid = unsafe { &*mid_ptr };
-        let leaf_ptr = mid[(page >> Self::L1_SHIFT) & (Self::L1_LEN - 1)].load(Acquire);
-        if leaf_ptr.is_null() {
-            return 0;
-        }
-        // SAFETY: non-null and permanently allocated.
-        let leaf = unsafe { &*leaf_ptr };
-        leaf[page & (Self::L2_LEN - 1)].load(Acquire)
-    }
-
-    /// `page`'s slot, made if it is not there yet.
-    fn slot(&self, page: usize) -> Option<&std::sync::atomic::AtomicU64> {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
         let l0 = page >> Self::L0_SHIFT;
-        let slot0 = self.0.get(l0)?;
+        let Some(slot0) = self.0.get(l0) else {
+            return;
+        };
         let mut mid_ptr = slot0.load(Acquire);
         if mid_ptr.is_null() {
             let fresh = Box::into_raw(Box::new([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Self::L1_LEN]));
@@ -468,8 +439,9 @@ impl PageEpochs {
             }
         }
         // SAFETY: `leaf_ptr` is non-null and permanently allocated.
+        // Exclusive `JOURNAL` write lock serializes writers; plain Release store avoids x86 CAS loop.
         let leaf = unsafe { &*leaf_ptr };
-        Some(&leaf[page & (Self::L2_LEN - 1)])
+        leaf[page & (Self::L2_LEN - 1)].store(now, Release);
     }
 
     fn all_within(&self, first: usize, last: usize, taken: &[std::sync::atomic::AtomicU64], ranged: u64) -> bool {
@@ -649,68 +621,6 @@ impl PageEpochs {
 }
 
 static WRITTEN_EPOCHS: PageEpochs = PageEpochs::new();
-
-/// `VICTORY_CPU_NEWER_JOURNAL` (`crate::cpujournal`): for each 64 KiB page,
-/// the number of the last write the journal does not hear of when no copy
-/// asks ([`raise`]).
-static RAISED: PageEpochs = PageEpochs::new();
-
-/// The last number given to an asking or a note: every note made after this
-/// is read has a number above it.
-pub(crate) fn asking_number() -> u64 {
-    ASKED.load(std::sync::atomic::Ordering::Acquire)
-}
-
-/// `VICTORY_CPU_NEWER_JOURNAL` (`crate::cpujournal`): a writer the journal
-/// hears of only when a copy asks (DirectStorage, the kernel's file reads,
-/// Bink, our writes at submission, the heap hooks' whole blocks) wrote or is
-/// about to write `[at, at + len)`: its pages get a number of their own,
-/// which `crate::cpujournal`'s takes read beside the journal's. Nothing when
-/// the switch is off.
-pub(crate) fn raise(at: usize, len: usize) {
-    if len == 0 || !crate::cpujournal::on() {
-        return;
-    }
-    let now = next_asking();
-    for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        RAISED.raise(page, now);
-    }
-}
-
-/// `crate::cpujournal`: for each 64 KiB page of `[from, to)` (from the one
-/// `from` lies in on), the number of the last note of each of its 4 KiB
-/// parts (the page's where the parts are not kept), with [`raise`]'s, at
-/// every address the title shows the page at (0: none).
-pub(crate) fn noted_parts(from: usize, to: usize) -> Vec<[u64; PARTS]> {
-    let (first, last) = (from / PAGE, to.div_ceil(PAGE));
-    if first >= last {
-        return Vec::new();
-    }
-    // (Asked before the journal: the views' lock is never taken under it.)
-    let aliases = crate::inplace::shown_elsewhere(first * PAGE, last * PAGE);
-    let j = journal();
-    let of = |page: usize| -> [u64; PARTS] {
-        let raised = RAISED.get(page);
-        let whole = j.written.get(&page).copied().unwrap_or(0).max(raised);
-        match j.parts.get(&page) {
-            Some(parts) => std::array::from_fn(|k| parts[k].max(raised)),
-            None => [whole; PARTS],
-        }
-    };
-    let mut out: Vec<[u64; PARTS]> = (first..last).map(of).collect();
-    for (block, others) in aliases {
-        let Some(here) = (block / PAGE).checked_sub(first).filter(|&i| i < out.len()) else {
-            continue;
-        };
-        for other in others.into_iter().filter(|&o| o / PAGE != block / PAGE) {
-            let there = of(other / PAGE);
-            for (a, b) in out[here].iter_mut().zip(there) {
-                *a = (*a).max(b);
-            }
-        }
-    }
-    out
-}
 
 /// Read by many threads at once (a submission's refreshes run on several),
 /// written only to note an answer: the kernel is asked, and view memory
@@ -1213,6 +1123,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     j.ahead = merged(asked);
     let now = j.ahead_asked;
     noting(source::KERNEL);
+    crate::cpudirect::note_pages(written.iter().copied(), crate::cpudirect::source::KERNEL_WATCH);
     for (page, parts) in written {
         j.note(page, parts, now);
     }
@@ -1437,6 +1348,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let now = next_asking();
     j.ahead_asked = now;
     noting(source::KERNEL);
+    crate::cpudirect::note_pages(written.iter().copied(), crate::cpudirect::source::KERNEL_WATCH);
     for (page, parts) in written {
         j.note(page, parts, now);
     }
@@ -1622,6 +1534,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     let now = next_asking();
     j.ahead_asked = now;
     noting(source::KERNEL);
+    crate::cpudirect::note_pages(written.iter().copied(), crate::cpudirect::source::KERNEL_WATCH);
     for (page, parts) in written {
         j.note(page, parts, now);
     }
@@ -1651,6 +1564,7 @@ pub(crate) fn title_wrote(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    crate::cpudirect::note(at, len, crate::cpudirect::source::TRIP_WIRE);
     let mut j = journal_mut();
     let now = next_asking();
     noting(source::GUARDS);
@@ -1663,13 +1577,13 @@ pub(crate) fn title_wrote(at: usize, len: usize) {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
-    raise(at, len);
     #[cfg(feature = "diagnostics")]
     if crate::cpunewer::on() {
         crate::cpunewer::hle_wrote(at, len, crate::cpunewer::who::OURS);
     }
     // The arena uploaded on write has no guards to find it otherwise.
     crate::arena::wrote(at, len);
+    crate::cpudirect::note(at, len, crate::cpudirect::source::SUBMISSION);
     if len == 0 || !is_kept() {
         return;
     }
@@ -1977,6 +1891,10 @@ fn writes_with<T>(
         let mut j = journal_mut();
         let now = next_asking();
         noting(if guards_asked { source::GUARDS } else { source::KERNEL });
+        {
+            use crate::cpudirect::source::{GUARD_ASKED, KERNEL_WATCH};
+            crate::cpudirect::note_pages(pages.iter().copied(), if guards_asked { GUARD_ASKED } else { KERNEL_WATCH });
+        }
         for &(page, parts) in &pages {
             j.note(page, parts, now);
         }
@@ -3283,7 +3201,6 @@ fn views_of_block(at: usize, pages_of: impl FnOnce(usize) -> Vec<usize>) -> Vec<
 /// at, as [`put_beside`] tells it: the guard stays, the block is no longer
 /// known by its bit, and the next asking takes it.
 pub(crate) fn written_beside(at: usize) {
-    raise(at / BLOCK * BLOCK, BLOCK);
     let views = views_of_block(at, crate::inplace::pages_of);
     for &view in &views {
         BESIDE.set(view / BLOCK);
@@ -5098,7 +5015,6 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
-    raise(at, len);
     #[cfg(windows)]
     if crate::copycount::copies_on() {
         crate::copycount::noted_write("DirectStorage (kernel)", at as u64, len as u64);
@@ -5141,7 +5057,7 @@ pub fn stream_written(at: usize, len: usize, all_views: bool) {
     }
     // (`crate::arena::wrote` tells it too, but only with the arena on.)
     crate::heapclass::written(at as u64, len as u64);
-    raise(at, len);
+    crate::cpudirect::note(at, len, crate::cpudirect::source::DSTORAGE);
     trip_note(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     // The arena uploaded on write: these bytes, and where the other views
     // of their pages are in it, the same bytes there.
@@ -5192,6 +5108,8 @@ pub struct KernelWrite(
     #[allow(dead_code)] crate::arena::Noting,
     /// `VICTORY_ARENA_NOACCESS_PROBE=1`: the arena's pages of it held open.
     #[allow(dead_code)] Option<crate::arena::probe::Hold>,
+    /// The bytes written, noted when the write is done (`crate::cpudirect`).
+    (usize, usize),
 );
 
 /// The runtime is about to have the kernel write title memory
@@ -5208,7 +5126,6 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     let held = crate::arena::probe::hold(at, len);
     // (Pages the title views' read probe sampled there: opened, left out.)
     crate::arena::titleviews::open_range(at, len);
-    raise(at, len);
     #[cfg(feature = "diagnostics")]
     if crate::cpunewer::on() {
         crate::cpunewer::hle_wrote(at, len, crate::cpunewer::who::FILES);
@@ -5241,7 +5158,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     // The arena uploaded on write: noted now and again when the read is
     // done (the bytes are in when this is dropped).
     crate::arena::wrote(at, len);
-    KernelWrite(first, if len == 0 { first } else { last }, crate::arena::Noting::new(at, len), held)
+    KernelWrite(first, if len == 0 { first } else { last }, crate::arena::Noting::new(at, len), held, (at, len))
 }
 
 impl Drop for KernelWrite {
@@ -5249,8 +5166,8 @@ impl Drop for KernelWrite {
         if self.0 == self.1 {
             return;
         }
-        // The bytes are in.
-        raise(self.0 * BLOCK, (self.1 - self.0) * BLOCK);
+        // The read is done: its bytes are in.
+        crate::cpudirect::note(self.4.0, self.4.1, crate::cpudirect::source::FILES);
         let mut g = guards();
         if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
             g.kernel.swap_remove(i);
@@ -5340,7 +5257,10 @@ fn written_by(_channel: &'static str, at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
-    raise(at, len);
+    {
+        use crate::cpudirect::source::{BINK, DSTORAGE};
+        crate::cpudirect::note(at, len, if _channel.starts_with("Bink") { BINK } else { DSTORAGE });
+    }
     trip_note(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     // The arena uploaded on write: the bytes are in (whatever
     // `VICTORY_PAGE_WRITES` says below, which is of the guards).
@@ -6119,6 +6039,12 @@ pub(crate) fn install() {
         // A trip-wire's block ([`trip_arm`]): written, whatever is done with
         // the fault below.
         trip_note(block, block + 1);
+        // `VICTORY_CPU_NEWER_DIRECT`: the 4 KiB page written, of a guarded
+        // block (before the write; the asking that guards it again tells it
+        // after).
+        if PROTECTED.any(block, block + 1) {
+            crate::cpudirect::note(at / KERNEL_PAGE * KERNEL_PAGE, KERNEL_PAGE, crate::cpudirect::source::GUARD_FAULT);
+        }
         // The copy counter: who wrote a guarded block, and where.
         #[cfg(windows)]
         if crate::copycount::copies_on() && PROTECTED.any(block, block + 1) {

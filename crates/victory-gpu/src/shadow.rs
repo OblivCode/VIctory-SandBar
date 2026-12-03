@@ -78,9 +78,9 @@ pub(crate) struct Shadow {
     landings: Mutex<Vec<u64>>,
     /// Whether any is.
     landing: std::sync::atomic::AtomicBool,
-    /// `VICTORY_CPU_NEWER_JOURNAL`: what [`Shadow::take_cpu_newer`] last
-    /// looked at, by 4 KiB part ([`crate::cpujournal`]); empty until then.
-    newer: crate::cpujournal::Seen,
+    /// `VICTORY_CPU_NEWER_DIRECT`: what [`Shadow::take_cpu_newer`] last
+    /// looked at, by 4 KiB part ([`crate::cpudirect`]); empty until then.
+    newer: crate::cpudirect::Seen,
     /// The bytes of `buffer`, once asked.
     width: std::sync::OnceLock<u64>,
     pub(crate) buffer: ID3D12Resource,
@@ -5518,10 +5518,10 @@ mod landing_tests {
         drop(room);
     }
 
-    /// `VICTORY_CPU_NEWER_JOURNAL`: a take reads only what the journal
-    /// noted since the copy looked, and leaves out what a landing put.
+    /// `VICTORY_CPU_NEWER_DIRECT`: a take reads only what writers told since
+    /// the copy looked, and leaves out what a landing put.
     #[test]
-    fn the_journal_take_reads_what_was_noted_and_leaves_landings() {
+    fn the_direct_take_reads_what_was_told_and_leaves_landings() {
         use super::PAGE;
         const PAGES: usize = 3;
         let mut room = vec![0x11u8; (PAGES + 1) * PAGE];
@@ -5531,24 +5531,25 @@ mod landing_tests {
         let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
         let all = (title, title + PAGES * PAGE);
         // First look: all read, nothing differs.
-        assert_eq!(copy.take_cpu_newer_journal(all.0, all.1), (PAGES * PAGE, 0));
-        // The CPU wrote pages 0 and 2, only page 2 noted: page 0 is not read.
+        assert_eq!(copy.take_cpu_newer_direct(all.0, all.1), (PAGES * PAGE, 0));
+        // The CPU wrote pages 0 and 2; only page 2's 4 KiB told: page 0 is not
+        // read.
         room[off + 8..off + 12].copy_from_slice(&[1, 2, 3, 4]);
         room[off + 2 * PAGE + 64..off + 2 * PAGE + 68].copy_from_slice(&[5, 6, 7, 8]);
-        crate::watch::title_wrote(title + 2 * PAGE, 4);
-        assert_eq!(copy.take_cpu_newer_journal(all.0, all.1).1, 4);
+        crate::cpudirect::note_for_test(title + 2 * PAGE, 4);
+        assert_eq!(copy.take_cpu_newer_direct(all.0, all.1).1, 4);
         assert_eq!(copy.take_dirty(), [(2 * PAGE + 64, 2 * PAGE + 68)]);
         assert_eq!(side[8], 0x11);
-        // A landing put bytes into page 1, noted, and the CPU wrote beside
-        // them: those are taken, the landed ones left out.
+        // A landing (of another copy) put bytes into page 1, and the CPU
+        // wrote beside them, told: those are taken, the landed ones left out.
         room[off + PAGE..off + PAGE + 8].copy_from_slice(&[9; 8]);
-        crate::cpujournal::record(title + PAGE, &[9; 4]);
-        crate::watch::title_wrote(title + PAGE, 8);
-        assert_eq!(copy.take_cpu_newer_journal(all.0, all.1).1, 4);
+        crate::cpudirect::landed_over(crate::cpudirect::Over::Other, title + PAGE, &[9; 4]);
+        crate::cpudirect::note_for_test(title + PAGE + 4, 4);
+        assert_eq!(copy.take_cpu_newer_direct(all.0, all.1).1, 4);
         assert_eq!(copy.take_dirty(), [(PAGE + 4, PAGE + 8)]);
         assert_eq!(side[PAGE], 0x11);
-        // Nothing noted since: nothing read, nothing taken.
-        assert_eq!(copy.take_cpu_newer_journal(all.0, all.1), (PAGES * PAGE, 0));
+        // Nothing told since: nothing read, nothing taken.
+        assert_eq!(copy.take_cpu_newer_direct(all.0, all.1), (PAGES * PAGE, 0));
         drop(room);
     }
 
@@ -8592,8 +8593,8 @@ impl Shadow {
         if self.card.is_none() {
             return (to - from, 0);
         }
-        if crate::cpujournal::on() {
-            return self.take_cpu_newer_journal(from, to);
+        if crate::cpudirect::on() {
+            return self.take_cpu_newer_direct(from, to);
         }
         let base = from - self.start as usize;
         let runs = self.with_title(from, to, |title, held| {
@@ -8616,47 +8617,41 @@ impl Shadow {
         (to - from - taken, taken)
     }
 
-    /// [`Shadow::take_cpu_newer`] with `VICTORY_CPU_NEWER_JOURNAL`
-    /// ([`crate::cpujournal`]): only the 4 KiB parts the journal noted since
-    /// the copy last looked at them (or that it never looked at) are read and
-    /// compared dword by dword; of the dwords that differ, those title memory
-    /// holds as a landing put them are left out. With the check
-    /// (`VICTORY_CPU_NEWER_JOURNAL_CHECK=1`) the old compare runs first,
-    /// taking nothing, and what it would take outside the parts read counts as
-    /// missed.
-    fn take_cpu_newer_journal(&self, from: usize, to: usize) -> (usize, usize) {
-        use crate::cpujournal::{PAGE as JPAGE, PARTS as JPARTS};
+    /// [`Shadow::take_cpu_newer`] with `VICTORY_CPU_NEWER_DIRECT`
+    /// ([`crate::cpudirect`]): only what writers told since the copy last
+    /// looked (4 KiB parts, the heap hooks' slots), and what it has not
+    /// looked at lately, is read and compared dword by dword; of the dwords
+    /// that differ, those title memory holds as a landing put them are left
+    /// out. With the check (`VICTORY_CPU_NEWER_DIRECT_CHECK=1`) the old
+    /// compare runs first, taking nothing, and what it would take outside what
+    /// was read counts as missed (and goes to `crate::cpunewer`'s sorting with
+    /// `VICTORY_CPU_NEWER_WHY=1`).
+    fn take_cpu_newer_direct(&self, from: usize, to: usize) -> (usize, usize) {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
-        let old = crate::cpujournal::check_on().then(|| {
+        let old = crate::cpudirect::check_on().then(|| {
             let t = std::time::Instant::now();
-            let (would, take, landed) = self.with_title(from, to, |title, held| {
+            let (would, take, landed, snapshot) = self.with_title(from, to, |title, held| {
                 let runs = word_runs(from, title, held);
-                let (take, landed) = crate::cpujournal::not_landed(from, title, &runs);
-                (runs.iter().map(|r| r.1 as u64).sum::<u64>(), take, landed)
+                let (take, landed) = crate::cpudirect::not_landed(from, title, &runs);
+                // (Only for the sorting of what was missed.)
+                let snapshot = crate::cpunewer::on().then(|| title.to_vec());
+                (runs.iter().map(|r| r.1 as u64).sum::<u64>(), take, landed, snapshot)
             });
             let take: Vec<(usize, usize)> = take.into_iter().map(|(a, n)| (from + a, from + a + n)).collect();
-            (would, take, landed, t.elapsed().as_nanos() as u64)
+            (would, take, landed, snapshot, t.elapsed().as_nanos() as u64)
         });
-        // Before the journal is read: a note it does not show yet has a
-        // number above this.
-        let now = crate::watch::asking_number();
-        let epochs = crate::watch::noted_parts(from, to);
-        let first_page = from / JPAGE;
-        let plan = {
-            let mut seen = self.newer.lock();
-            crate::cpujournal::plan(&mut seen, from, to, now, |part| {
-                epochs.get(part / JPARTS - first_page).map_or(u64::MAX, |p| p[part % JPARTS])
-            })
-        };
-        crate::cpujournal::keep(self.id, from, to);
+        // Notes for this range are kept from here on, before the look.
+        crate::cpudirect::keep(self.id, from, to);
+        let live = crate::heap_hooks::noted_slots(from, to);
+        let plan = crate::cpudirect::plan(&self.newer, from, to, &live);
         let start = self.start as usize;
         let mut taken_runs: Vec<(usize, usize)> = Vec::new();
         let mut left = 0u64;
         for &(a, b) in &plan.read {
             self.with_title(a, b, |title, held| {
                 let runs = word_runs(a, title, held);
-                let (take, landed) = crate::cpujournal::not_landed(a, title, &runs);
+                let (take, landed) = crate::cpudirect::not_landed(a, title, &runs);
                 left += landed;
                 for &(x, n) in &take {
                     held[x..x + n].copy_from_slice(&title[x..x + n]);
@@ -8669,12 +8664,17 @@ impl Shadow {
             self.changed_runs(taken_runs.iter().copied());
             self.card_changed_runs(taken_runs.into_iter());
         }
-        crate::cpujournal::took(to - from, &plan, taken, left, started.elapsed().as_nanos() as u64);
+        crate::cpudirect::took(to - from, &plan, taken, left, started.elapsed().as_nanos() as u64);
         #[cfg(feature = "diagnostics")]
-        if let Some((would, take, landed, ns)) = old {
-            let missed = crate::cpujournal::outside(&take, &plan.read);
-            let c = crate::cpujournal::Checked { compared: to - from, ns, would, landed, missed };
-            crate::cpujournal::checked(self.id, (self.start, self.len), c, || self.census_facts().home);
+        if let Some((would, take, landed, snapshot, ns)) = old {
+            let missed = crate::cpudirect::outside(&take, &plan.read);
+            let missed_bytes = missed.iter().map(|r| (r.1 - r.0) as u64).sum();
+            if let Some(title) = snapshot.filter(|_| missed_bytes != 0) {
+                let runs: Vec<(usize, usize)> = missed.iter().map(|&(a, b)| (a - from, b - a)).collect();
+                crate::cpunewer::compared(self.id, (self.start, self.len), from, &title, &runs, || self.census_facts().home);
+            }
+            let c = crate::cpudirect::Checked { compared: to - from, ns, would, landed, missed: missed_bytes };
+            crate::cpudirect::checked(self.id, (self.start, self.len), c, || self.census_facts().home);
         }
         (to - from - taken, taken)
     }
@@ -8959,8 +8959,8 @@ impl Shadow {
             let who = if path.starts_with("card") { crate::cpunewer::who::LANDED_CARD } else { crate::cpunewer::who::LANDED_PC };
             crate::cpunewer::landed(at, now, who);
         }
-        if crate::cpujournal::on() {
-            crate::cpujournal::landed(at, now, self.id);
+        if crate::cpudirect::on() {
+            crate::cpudirect::landed(at, now, self.id);
         }
         if crate::copycount::copies_on() {
             let (changed, pages) = crate::copycount::changed_of(at as u64, was, now);
