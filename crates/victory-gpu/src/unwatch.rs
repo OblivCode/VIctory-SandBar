@@ -146,12 +146,20 @@ struct Entry {
     mark: Cost,
     /// The line it was last refreshed or written in.
     seen: u64,
+    /// The frame it was first seen in: its costs a frame in the top list
+    /// are over the frames since. (Over all frames since the census began,
+    /// the menu's and the loading screen's ~50,000 at ~900 fps came before
+    /// any of these copies was made, and made their costs ~50 times too
+    /// small: the 20 top copies' 0.2 MB a frame against 12 MB for the class,
+    /// 2026-12-03.)
+    born: u64,
 }
 
 impl Entry {
-    fn new(facts: Facts) -> Self {
+    fn new(facts: Facts, born: u64) -> Self {
         Entry {
             facts,
+            born,
             watched: 0,
             shader: Spans::default(),
             pages: HashMap::new(),
@@ -225,8 +233,7 @@ struct Census {
     entries: HashMap<Key, Entry>,
     /// The line being gathered (counts up from 1).
     line: u64,
-    /// The frame the census began in, and the last line's.
-    first_frame: u64,
+    /// The frame of the last line.
     line_frame: u64,
 }
 
@@ -236,7 +243,7 @@ fn with<T>(f: impl FnOnce(&mut Census) -> T) -> T {
     let mut census = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
     let census = census.get_or_insert_with(|| {
         let frame = crate::frame::current();
-        Census { entries: HashMap::new(), line: 1, first_frame: frame, line_frame: frame }
+        Census { entries: HashMap::new(), line: 1, line_frame: frame }
     });
     f(census)
 }
@@ -249,7 +256,7 @@ fn entry<T>(key: Key, facts: impl FnOnce() -> Facts, f: impl FnOnce(&mut Entry, 
     with(|c| {
         let line = c.line;
         // (`made` is `None` only for an entry already there: none is removed.)
-        let entry = c.entries.entry(key).or_insert_with(|| Entry::new(made.unwrap_or_else(no_facts)));
+        let entry = c.entries.entry(key).or_insert_with(|| Entry::new(made.unwrap_or_else(no_facts), crate::frame::current()));
         entry.seen = line;
         f(entry, line)
     })
@@ -428,7 +435,6 @@ fn say(c: &mut Census, secs: u64, top: bool) {
 /// The 20 watched copies shaders write and the CPU does not whose
 /// refreshes copied most since the run began.
 fn say_top(c: &Census, secs: u64, frame: u64) {
-    let frames = frame.saturating_sub(c.first_frame).max(1);
     let mut all: Vec<(&Key, &Entry)> = c
         .entries
         .iter()
@@ -436,8 +442,9 @@ fn say_top(c: &Census, secs: u64, frame: u64) {
         .collect();
     let total = all.len();
     all.sort_by_key(|(k, e)| (std::cmp::Reverse(e.cost.copied), std::cmp::Reverse(k.1)));
-    tracing::info!(secs, copies = total, "unwatch census top: the {TOP} watched copies shaders write and the CPU was never seen to, by bytes refreshes copied since the run began");
+    tracing::info!(secs, copies = total, "unwatch census top: the {TOP} watched copies shaders write and the CPU was never seen to, by bytes refreshes copied since the run began (costs a frame: over the frames since each was first seen)");
     for (rank, (&(start, len), e)) in all.into_iter().take(TOP).enumerate() {
+        let frames = frame.saturating_sub(e.born).max(1);
         tracing::info!(
             rank = rank + 1,
             address = format_args!("{start:#x}"),
@@ -454,6 +461,7 @@ fn say_top(c: &Census, secs: u64, frame: u64) {
             refreshes_frame = format!("{:.2}", e.cost.refreshes as f64 / frames as f64),
             askings_frame = format!("{:.2}", e.cost.askings as f64 / frames as f64),
             ask_us_frame = format!("{:.1}", e.cost.ask_us as f64 / frames as f64),
+            frames,
             "unwatch census top"
         );
     }
@@ -464,7 +472,7 @@ mod tests {
     use super::*;
 
     fn entry() -> Entry {
-        Entry::new(no_facts())
+        Entry::new(no_facts(), 0)
     }
 
     #[test]

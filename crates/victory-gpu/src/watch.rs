@@ -178,8 +178,7 @@ fn owned(first: usize, last: usize) -> bool {
 }
 
 /// Whether all of `[start, end)` lies in memory [`own`]ed (for the unwatch
-/// census, `crate::unwatch`).
-#[cfg(feature = "diagnostics")]
+/// census, `crate::unwatch`, and `crate::shaderonly`).
 pub(crate) fn owned_range(start: usize, end: usize) -> bool {
     owned(start / PAGE, end.div_ceil(PAGE))
 }
@@ -1677,7 +1676,7 @@ fn writes_with<T>(
     // pages: the kernel refuses the asking, and the answer is `None` without
     // it. Textures in view memory ask so before asking guarded: 361 refused
     // askings a frame in a Linux run's gameplay (2026-11-29).
-    if !guarded && light() && PROTECTED.any(first, last) {
+    if !guarded && light() && view_protected(first, last) {
         return None;
     }
     // Asked, and the answer noted, with the range held: nothing else asks
@@ -3237,7 +3236,7 @@ fn not_write_watched(first: usize, last: usize) -> bool {
     }
     let start = first * PAGE;
     let len = (last - first) * PAGE;
-    PROTECTED.any(first, last)
+    view_protected(first, last)
         || crate::inplace::cover(start, len) != crate::inplace::Cover::None
         || reserved_placeholder_any(first, last)
 }
@@ -3320,6 +3319,154 @@ pub(crate) fn look_at_holes() {
 /// the kernel keeps no written pages of it and would refuse an asking.
 pub(crate) fn guarded(start: usize, end: usize) -> bool {
     PROTECTED.any(start / BLOCK, end.div_ceil(BLOCK))
+}
+
+/// Blocks of write-watched title memory (not views) made read-only as a
+/// trip-wire for a host copy that no longer asks about them
+/// (`crate::shaderonly`, `VICTORY_UNWATCH_SHADER_ONLY=1`; [`trip_arm`]).
+/// The guards' own blocks in all else: the handler opens them on a write
+/// fault, and our own writes open them as they open any guarded block
+/// ([`writing`], [`kernel_writing`], [`landing_open_guards`], frees). But
+/// the kernel keeps their written pages as before, so they are no view
+/// memory to the askings ([`view_protected`]): who asks about them asks the
+/// kernel, as before they were armed.
+static TRIP: Bits = Bits::new();
+/// Of [`TRIP`]'s blocks, those written since they were armed: by a write
+/// fault (whatever the handler does with it then), by our own write that
+/// opened them ([`unguard`]), or put in beside them or remapped
+/// ([`trip_note`]).
+static TRIPPED: Bits = Bits::new();
+/// Whether a trip-wire was ever armed: until then nothing looks at the bits.
+static TRIPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The blocks `[first, last)` were written, or are about to be: those of
+/// them that are a trip-wire's are noted tripped.
+#[inline]
+fn trip_note(first: usize, last: usize) {
+    if !TRIPS.load(std::sync::atomic::Ordering::Relaxed) || !TRIP.any(first, last) {
+        return;
+    }
+    for word in first / 64..last.div_ceil(64) {
+        for bit in BitsOf(TRIP.word(word) & in_word(word * 64, first, last)) {
+            TRIPPED.set(word * 64 + bit);
+        }
+    }
+}
+
+/// Whether a block of `[first, last)` is read-only by our hand as view
+/// memory: [`PROTECTED`] but for trip-wires ([`TRIP`]), which are
+/// write-watched memory the kernel answers for.
+fn view_protected(first: usize, last: usize) -> bool {
+    if !PROTECTED.any(first, last) {
+        return false;
+    }
+    if !TRIPS.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    (first / 64..last.div_ceil(64)).any(|word| PROTECTED.word(word) & !TRIP.word(word) & in_word(word * 64, first, last) != 0)
+}
+
+/// [`guarded`] but for trip-wires: whether a block of `[start, end)` is view
+/// memory read-only by our hand (a host copy's watch state, `crate::shadow`).
+pub(crate) fn view_guarded(start: usize, end: usize) -> bool {
+    view_protected(start / BLOCK, end.div_ceil(BLOCK))
+}
+
+/// Whether all of `[start, end)` (whole blocks) is committed private
+/// memory, read-write (or read-only as a standing trip-wire's).
+fn private_read_write(start: usize, end: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
+    };
+    let mut at = start;
+    while at < end {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        let ours = |from: usize, to: usize| {
+            let (first, last) = (from / BLOCK, to.min(end).div_ceil(BLOCK));
+            TRIP.all(first, last) && PROTECTED.all(first, last)
+        };
+        if n == 0
+            || info.State != MEM_COMMIT
+            || info.Type != MEM_PRIVATE
+            || info.Protect != PAGE_READWRITE && !(info.Protect == PAGE_READONLY && ours(at, next))
+        {
+            return false;
+        }
+        if next <= at {
+            return false;
+        }
+        at = next;
+    }
+    true
+}
+
+/// Makes the blocks of `[start, end)`, write-watched title memory that a
+/// host copy will no longer ask about, read-only: a trip-wire, whose first
+/// write is seen ([`trip_sprung`]). Only memory that is committed, private
+/// and read-write, none of whose blocks the guards hold (but as another
+/// standing trip-wire's) or know of in any way. Whether it was armed (all of
+/// it read-only now).
+pub(crate) fn trip_arm(start: usize, end: usize) -> bool {
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    if first >= last || !private_read_write(first * BLOCK, last * BLOCK) {
+        return false;
+    }
+    install();
+    TRIPS.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut g = guards();
+    // (A block another copy's trip-wire holds, standing, may be shared: the
+    // first of them taken away opens it, and the other is sprung by that.)
+    if view_protected(first, last)
+        || TRIPPED.any(first, last)
+        || BESIDE.any(first, last)
+        || PARTLY.any(first, last)
+        || OPENING.any(first, last)
+        || (first..last).any(|b| {
+            g.protected.contains(b) && !TRIP.any(b, b + 1) || g.absent.contains(b) || g.foreign.contains(&b) || g.left_alone(b)
+        })
+    {
+        return false;
+    }
+    // Ahead of the protection: no moment in which the blocks are read-only
+    // and taken for views.
+    (first..last).for_each(|block| TRIP.set(block));
+    protect(&mut g, first, last, &[]);
+    if PROTECTED.all(first, last) {
+        return true;
+    }
+    open(&mut g, first * BLOCK, last * BLOCK);
+    TRIP.clear_all(first, last);
+    TRIPPED.clear_all(first, last);
+    false
+}
+
+/// Whether the trip-wire over `[start, end)` was written since it was armed
+/// (or is no longer whole): lock-free.
+pub(crate) fn trip_sprung(start: usize, end: usize) -> bool {
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    TRIPPED.any(first, last) || !PROTECTED.all(first, last) || BESIDE.any(first, last) || PARTLY.any(first, last)
+}
+
+/// The trip-wire over `[start, end)` taken away: its blocks are writable
+/// again and asked about as before. (A block another copy's trip-wire
+/// shares is opened too, and that one is sprung.)
+pub(crate) fn trip_disarm(start: usize, end: usize) {
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    let mut g = guards();
+    // Opened while still a trip-wire's (so never read-only and taken for a
+    // view's), then no longer one.
+    open(&mut g, first * BLOCK, last * BLOCK);
+    TRIP.clear_all(first, last);
+    // (A fault that opened a block without the lock told it written beside
+    // the guards, for an asking of view memory to take: the kernel has this
+    // memory's writes.)
+    BESIDE.clear_all(first, last);
+    drop(g);
+    TRIPPED.clear_all(first, last);
 }
 
 /// Whether nothing of `[start, end)` can have been written since an asking
@@ -3803,6 +3950,7 @@ pub(crate) fn landed_direct(spans: &[(usize, usize)]) {
     }
     let frame = crate::frame::current();
     for &(at, len) in spans {
+        trip_note(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
         // The arena uploaded on write has no guard to open: the journal is
         // told (after the bytes for `crate::land`; `landing`'s caller tells
         // it again after them, `crate::shadow`'s `put_changed`).
@@ -3846,6 +3994,9 @@ pub(crate) fn landed_direct(spans: &[(usize, usize)]) {
 pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, Vec<(usize, u64)>) {
     let mut before = Vec::with_capacity(spans.len());
     let noted;
+    for &(at, len) in spans {
+        trip_note(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    }
     // The same pages at other addresses: copies of the memory there have not
     // what was put in either.
     let elsewhere = elsewhere_in(spans.iter().copied());
@@ -4511,6 +4662,8 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
     // write of the others' bytes.
     let mut need_vp: Vec<usize> = Vec::new();
     for &block in blocks {
+        // (A trip-wire's block opened by our own write: written.)
+        trip_note(block, block + 1);
         arena_due(block);
         g.protected.remove(block);
         g.clean.remove(block);
@@ -4592,6 +4745,7 @@ pub fn stream_written(at: usize, len: usize, all_views: bool) {
     }
     // (`crate::arena::wrote` tells it too, but only with the arena on.)
     crate::heapclass::written(at as u64, len as u64);
+    trip_note(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     // The arena uploaded on write: these bytes, and where the other views
     // of their pages are in it, the same bytes there.
     if crate::arena::range().is_some() {
@@ -4769,6 +4923,7 @@ fn written_by(_channel: &'static str, at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    trip_note(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     // The arena uploaded on write: the bytes are in (whatever
     // `VICTORY_PAGE_WRITES` says below, which is of the guards).
     crate::arena::wrote(at, len);
@@ -5342,6 +5497,7 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
     crate::inplace::title_memory_freeing(at, len);
     let mut g = guards();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    trip_note(range.start, range.end);
     // Nothing of the range is known any more: told as written at the next
     // asking anyway. (A bit left would keep a hole mapped there from being
     // known by its bits.)
@@ -5541,6 +5697,9 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        // A trip-wire's block ([`trip_arm`]): written, whatever is done with
+        // the fault below.
+        trip_note(block, block + 1);
         // The copy counter: who wrote a guarded block, and where.
         #[cfg(windows)]
         if crate::copycount::copies_on() && PROTECTED.any(block, block + 1) {
@@ -8722,5 +8881,119 @@ mod guard_choice_tests {
         assert_eq!(views, [page, 0x2_0000_0000 + 3 * BLOCK]);
         // none known: the block's own address
         assert_eq!(views_of_block(at, |_| Vec::new()), [page]);
+    }
+}
+
+#[cfg(test)]
+mod trip_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// Three blocks of write-watched memory, their first write-watch bits
+    /// asked away.
+    fn watched() -> usize {
+        // SAFETY: a fresh write-watched allocation, freed by the caller.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        let _ = writes(p, p + 3 * PAGE, false).expect("watched");
+        p
+    }
+
+    /// A trip-wire is read-only, still asked of the kernel (no view to the
+    /// askings), sprung by the first write, which goes through, and taken
+    /// away; the kernel kept the write for the next asking.
+    #[test]
+    fn a_trip_wire_is_sprung_by_the_first_write_and_the_kernel_keeps_it() {
+        let _one = crate::watch::one_view_test();
+        let p = watched();
+        // (Not to the end: the whole blocks it touches.)
+        let (start, end) = (p + 100, p + 3 * PAGE - 100);
+        assert!(trip_arm(start, end));
+        assert!(PROTECTED.all(p / BLOCK, p / BLOCK + 3) && !trip_sprung(start, end));
+        assert!(guarded(start, end) && !view_guarded(start, end));
+        let (before, _) = writes(p, p + 3 * PAGE, true).expect("asked of the kernel");
+        // SAFETY: committed pages of ours; the write faults and is let through.
+        unsafe { ((p + PAGE + 8) as *mut u8).write_volatile(5) };
+        // SAFETY: as above.
+        assert_eq!(unsafe { ((p + PAGE + 8) as *const u8).read_volatile() }, 5);
+        assert!(trip_sprung(start, end));
+        trip_disarm(start, end);
+        let (first, last) = (p / BLOCK, p / BLOCK + 3);
+        assert!(!PROTECTED.any(first, last) && !TRIP.any(first, last) && !TRIPPED.any(first, last));
+        let (_, written) = writes(p, p + 3 * PAGE, true).expect("watched");
+        assert!(written.iter().any(|&(page, at)| page == p / PAGE + 1 && at > before), "{written:?}");
+        // SAFETY: committed pages of ours, writable again.
+        unsafe { (p as *mut u8).write_volatile(1) };
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// Our own write that opens the blocks first (a kernel read, a
+    /// landing) springs it too.
+    #[test]
+    fn our_own_write_springs_a_trip_wire() {
+        let _one = crate::watch::one_view_test();
+        let p = watched();
+        let (start, end) = (p, p + 3 * PAGE);
+        assert!(trip_arm(start, end));
+        writing(p + 2 * PAGE + 10, 4);
+        assert!(trip_sprung(start, end));
+        trip_disarm(start, end);
+        assert!(trip_arm(start, end), "armed again once taken away");
+        landing(p + 10, 4);
+        assert!(trip_sprung(start, end));
+        trip_disarm(start, end);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// Two copies' trip-wires may share a block: the first taken away opens
+    /// it, and the other is sprung by that. Read-only memory not a
+    /// trip-wire's is never armed.
+    #[test]
+    fn a_shared_block_springs_both() {
+        let _one = crate::watch::one_view_test();
+        let p = watched();
+        let (a, b) = ((p, p + 2 * PAGE - 8), (p + PAGE + 8, p + 3 * PAGE));
+        assert!(trip_arm(a.0, a.1) && trip_arm(b.0, b.1));
+        // SAFETY: committed pages of ours; the write faults and is let through.
+        unsafe { (p as *mut u8).write_volatile(3) };
+        assert!(trip_sprung(a.0, a.1) && !trip_sprung(b.0, b.1));
+        trip_disarm(a.0, a.1);
+        assert!(trip_sprung(b.0, b.1));
+        trip_disarm(b.0, b.1);
+        assert!(!PROTECTED.any(p / BLOCK, p / BLOCK + 3));
+        // Read-only by the title's own hand: not ours to arm (nor to open).
+        let mut old = 0;
+        // SAFETY: our allocation's protection.
+        unsafe {
+            windows_sys::Win32::System::Memory::VirtualProtect(
+                (p + 2 * PAGE) as *const _,
+                PAGE,
+                windows_sys::Win32::System::Memory::PAGE_READONLY,
+                &mut old,
+            )
+        };
+        assert!(!trip_arm(p, p + 3 * PAGE));
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// Memory that is not committed is no trip-wire.
+    #[test]
+    fn only_committed_memory_is_armed() {
+        let _one = crate::watch::one_view_test();
+        // SAFETY: a fresh reservation, freed at the end.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(p, 0);
+        assert!(!trip_arm(p, p + 2 * PAGE));
+        assert!(!TRIP.any(p / BLOCK, p / BLOCK + 2));
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
 }
