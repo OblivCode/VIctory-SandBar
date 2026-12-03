@@ -285,6 +285,43 @@ pub fn early_depth() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_some_and(|v| v == "1"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`opsel_vop3`] for the tests of one thread.
+    pub(crate) static OPSEL_VOP3_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_OPSEL_VOP3=1`: the VOP3 forms of VOP1 and VOP2 16-bit operations
+/// (VOP3 opcodes 0x100-0x13f and 0x180-0x1ff) ignore op_sel: they read the
+/// low halves of their sources and write the low half of their destination,
+/// as op_sel 0 does. The VOP3-only 16-bit operations still honour it. RDNA2
+/// measured so upstream (Marvisak/VIctory #3364, gfx1036, the same
+/// instruction words); ported from the nvictory fork, which runs it on by
+/// default and saw no change of picture. Without it op_sel picks the high
+/// halves of those operations too, as before. Off by default. Part of the
+/// translation: the shader cache keys on it (`victory-gpu`'s does, while it
+/// is on).
+pub fn opsel_vop3() -> bool {
+    #[cfg(test)]
+    if let Some(on) = OPSEL_VOP3_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPSEL_VOP3").is_some_and(|v| v == "1"))
+}
+
+/// The op_sel bits a 16-bit VALU instruction honours ([`opsel_vop3`]): none
+/// on the VOP3 forms of VOP1 and VOP2 operations with the switch on, else
+/// `opsel` as written.
+pub(crate) fn half_opsel(inst: &crate::ir::Inst, opsel: u8) -> u8 {
+    let m = &inst.machine;
+    if opsel != 0 && m.encoding == crate::gfx10::Encoding::Vop3 && matches!(m.opcode, 0x100..0x140 | 0x180..0x200) && opsel_vop3() {
+        0
+    } else {
+        opsel
+    }
+}
+
 /// What a pixel program gets of its console code's early depth test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EarlyDepth {
