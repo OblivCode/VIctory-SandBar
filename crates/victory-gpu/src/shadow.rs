@@ -6903,6 +6903,8 @@ impl Shadow {
             #[cfg(windows)]
             for &(from, to) in ranges {
                 crate::cardpool::card_written(from as u64, to.saturating_sub(from) as u64);
+                // (`VICTORY_ARENA_DIRECT_CHECK`: only the home has it.)
+                crate::arena::homes::card_wrote(from, to.saturating_sub(from));
             }
             return;
         }

@@ -1909,7 +1909,21 @@ fn front_pages_touched(what: &str, pages: &[usize], bytes: usize, at: usize) {
 /// is copied again. Call when the bytes are there.
 /// `VICTORY_STREAM_NOTICE=0`: not told; what is then done is
 /// `VICTORY_PAGE_WRITES`' to say (`victory_gpu::title_memory_written`).
+///
+/// `source`: the writer's own copy of the bytes (`len` of them, from
+/// `offset`), which the pages' homes on the card are written from instead
+/// of our view of the section (`VICTORY_ARENA_DIRECT_WRITES=1`); `None`, or
+/// the switch off, from the view. `path`: DirectStorage's way, for the
+/// homes' counts (`victory_gpu::DS_WINDOW`, `DS_SCATTERED`).
+#[cfg(any(test, not(windows)))]
 pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
+    pages_written_from(pages, offset, len, None, 1);
+}
+
+/// [`pages_written`], with the writer's own bytes and its way.
+pub(crate) fn pages_written_from(pages: &[usize], offset: usize, len: usize, source: Option<&[u8]>, path: usize) {
+    #[cfg(not(windows))]
+    let _ = (source, path);
     #[cfg(windows)]
     front_pages_touched("a DirectStorage write", pages, len, offset);
     if len == 0 {
@@ -1925,20 +1939,31 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
             let table = page_table();
             pages.get(first..end.div_ceil(PAGE)).unwrap_or(&[]).iter().map(|page| table.pages.get(page).cloned()).collect()
         };
+        let source = source.filter(|s| s.len() >= len && victory_gpu::direct_writes());
         for (i, slice) in slices.iter().enumerate() {
             let Some(slice) = slice else { continue };
             let lo = if i == 0 { offset % PAGE } else { 0 };
             let hi = (end - (first + i) * PAGE).min(PAGE);
-            if let Some(view) = slice.section.window(slice.index, 1) {
-                victory_gpu::physical_page_written(
-                    slice.section.handle as usize,
-                    (slice.index * PAGE) as u64,
-                    lo,
-                    (view + lo) as *const u8,
-                    hi - lo,
-                );
-            }
+            let view = slice.section.window(slice.index, 1);
+            // The writer's bytes for this page, from where they start in
+            // `source`; else our view of the page.
+            let from = match (source, view) {
+                (Some(source), _) => source[(first + i) * PAGE + lo - offset..].as_ptr(),
+                (None, Some(view)) => (view + lo) as *const u8,
+                (None, None) => continue,
+            };
+            victory_gpu::physical_page_written(
+                slice.section.handle as usize,
+                (slice.index * PAGE) as u64,
+                lo,
+                from,
+                hi - lo,
+                path,
+                source.is_some(),
+                view.map_or(std::ptr::null(), |view| view as *const u8),
+            );
         }
+        victory_gpu::direct_fence();
     }
     for (at, bytes) in shown_at(pages, offset, len) {
         if stream_notice() {
