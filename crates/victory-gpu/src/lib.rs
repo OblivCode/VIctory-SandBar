@@ -155,6 +155,10 @@ pub fn take_settings_menu_wheel_notches() -> i32 {
 /// title's `XboxBvhBuilder` calls (`victory-hle`'s `xboxbvh` module).
 #[cfg(windows)]
 pub mod hwrt;
+/// Where the hardware ray-tracing path's inputs come from
+/// (`VICTORY_HWRT_SOURCES=1`, a measurement).
+#[cfg(windows)]
+mod rtsources;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]

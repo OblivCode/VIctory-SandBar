@@ -1745,6 +1745,9 @@ struct DecodedIb {
     buffer: ID3D12Resource,
     gpu_va: u64,
     icount: u32,
+    /// The write notices' count over its title memory when it was decoded
+    /// (`VICTORY_HWRT_SOURCES=1`, `crate::rtsources`; 0 otherwise).
+    noticed: u64,
 }
 
 type MeshletKey = (u64, u32, u32, bool);
@@ -1964,6 +1967,7 @@ pub(crate) fn report_line(frames: f64) {
     if !requested() {
         return;
     }
+    crate::rtsources::line(frames);
     let [whole, partly, none] = PROGRAMS.each_ref().map(|c| c.load(Ordering::Relaxed));
     let [dw, dp, dn] = DISPATCHES.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
     tracing::info!(
@@ -2795,13 +2799,16 @@ impl HwRtManager {
             let cache = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = cache.get(&key, frame) {
                 list.keep(&entry.buffer);
+                crate::rtsources::meshlet_hit(key.0, entry.noticed, u64::from(entry.icount) * 2);
                 return Some((entry.gpu_va, entry.icount));
             }
             cache.generation
         };
         let mut bytes = Vec::new();
+        let noticed = crate::rtsources::meshlet_generation(key.0);
         let (_, decoded_icount) =
             decode_title_meshlet_ib(ib_va, icount, vertex_count, flip_winding, &mut bytes)?;
+        crate::rtsources::cpu(crate::rtsources::CPU_MESHLET, key.0, u64::from(decoded_icount) * 2);
         STATS[15].fetch_add(bytes.len() as u64, Ordering::Relaxed);
         let width = (bytes.len() as u64).max(256).next_multiple_of(256);
         let mut res: Option<ID3D12Resource> = None;
@@ -2839,6 +2846,7 @@ impl HwRtManager {
                 buffer,
                 gpu_va,
                 icount: decoded_icount,
+                noticed,
             })
         };
         // A committed buffer uses a whole D3D12 placement unit even when
@@ -3395,6 +3403,24 @@ impl HwRtManager {
             return;
         };
         let started = std::time::Instant::now();
+        // The sanitising copies (`clamp_ib`, `copy_vb`) read the title's
+        // indices and vertices with a dispatch of ours as each geometry is
+        // prepared, before the barrier in `flush_blas_waves`: without one
+        // here they may run beside the title's dispatches before them that
+        // write those bytes (skinning), and the structure is built from
+        // vertices of the frame before, or of both. The title's own barrier
+        // before a build need not cover them: an enhanced barrier whose
+        // `SyncAfter` is the structure build alone does not hold a compute
+        // dispatch (2026-12-03, meshes jumping in the ray-traced image).
+        // `VICTORY_HWRT_SANITIZE_BARRIER=0`: not (A/B with `VICTORY_AB`).
+        if crate::toggled!("VICTORY_HWRT_SANITIZE_BARRIER") && builds.iter().any(|b| b.dest_va != 0 && !b.is_tlas) {
+            let uav_barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                ..Default::default()
+            };
+            // SAFETY: open list; a global UAV barrier names no resource.
+            unsafe { list4.ResourceBarrier(&[uav_barrier]) };
+        }
         let mut stage: Vec<u8> = Vec::new();
         let mut work = Work::default();
         let mut prepared: Vec<PreparedBlas<'_>> = Vec::with_capacity(builds.len().min(64));
@@ -3486,7 +3512,9 @@ impl HwRtManager {
             return None;
         }
         let bytes = count.saturating_mul(stride);
-        let sh = crate::shadow::find(start_address, bytes)?;
+        let sh = crate::shadow::find(start_address, bytes);
+        crate::rtsources::read(crate::rtsources::BOXES, sh.as_deref(), start_address, bytes);
+        let sh = sh?;
         sh.refresh(list, start_address, bytes);
         list.keep(&sh.buffer);
         let host_aabb = sh.gpu(start_address);
@@ -3570,6 +3598,11 @@ impl HwRtManager {
                 return None;
             };
             STATS[15].fetch_add(u64::from(vertex_count) * 12, Ordering::Relaxed);
+            crate::rtsources::cpu(
+                crate::rtsources::CPU_QUANT24,
+                vertex_buffer - 0x20,
+                0x20 + u64::from(vertex_count) * actual_stride.max(8),
+            );
             let qn = STATS[8].fetch_add(1, Ordering::Relaxed);
             if qn < 6 {
                 tracing::debug!(
@@ -3606,7 +3639,9 @@ impl HwRtManager {
                 .saturating_mul(vstride)
                 .saturating_add(fmt_sz.max(vstride))
                 .max(16);
-            let sh = crate::shadow::find(vertex_buffer, vbytes)?;
+            let sh = crate::shadow::find(vertex_buffer, vbytes);
+            crate::rtsources::read(crate::rtsources::VERTICES, sh.as_deref(), vertex_buffer, vbytes);
+            let sh = sh?;
             sh.refresh(list, vertex_buffer, vbytes);
             list.keep(&sh.buffer);
             let host_vb = sh.gpu(vertex_buffer);
@@ -3631,6 +3666,7 @@ impl HwRtManager {
                 // shared batch upload chunk without allocating per-mesh buffers.
                 decode_title_meshlet_ib(index_buffer, index_count, vertex_count, flip_winding, stage).map(
                     |(off, n)| {
+                        crate::rtsources::cpu(crate::rtsources::CPU_MESHLET, index_buffer & !3, u64::from(n) * 2);
                         STATS[9].fetch_add(1, Ordering::Relaxed);
                         STATS[15].fetch_add(u64::from(n) * 2, Ordering::Relaxed);
                         staged |= 2;
@@ -3665,7 +3701,9 @@ impl HwRtManager {
                 let icount = (index_count / 3) * 3;
                 let isize = if ifmt == DXGI_FORMAT_R16_UINT { 2u64 } else { 4u64 };
                 let ibytes = u64::from(icount).saturating_mul(isize).max(4);
-                let sh = crate::shadow::find(index_buffer, ibytes)?;
+                let sh = crate::shadow::find(index_buffer, ibytes);
+                crate::rtsources::read(crate::rtsources::INDICES, sh.as_deref(), index_buffer, ibytes);
+                let sh = sh?;
                 sh.refresh(list, index_buffer, ibytes);
                 list.keep(&sh.buffer);
                 let host_ib = sh.gpu(index_buffer);
@@ -3688,6 +3726,7 @@ impl HwRtManager {
                 let scanned_max = if let Some(m) = cached_max {
                     Some(m)
                 } else if title_readable(index_buffer, ibytes) {
+                    crate::rtsources::cpu(crate::rtsources::CPU_INDEX_SCAN, index_buffer, ibytes);
                     let m: u32 = if ifmt == DXGI_FORMAT_R16_UINT {
                         // SAFETY: `title_readable` verified `ibytes`.
                         unsafe { std::slice::from_raw_parts(index_buffer as *const u16, icount as usize) }
@@ -3721,6 +3760,7 @@ impl HwRtManager {
                         && let Some(sh_exp) = crate::shadow::find(vertex_buffer, exp_bytes)
                         && sh_exp.gpu(vertex_buffer) == host_vb
                     {
+                        crate::rtsources::read(crate::rtsources::VERTICES, Some(&sh_exp), vertex_buffer, exp_bytes);
                         sh_exp.refresh(list, vertex_buffer, exp_bytes);
                         list.keep(&sh_exp.buffer);
                         eff_vc = exp_vc;
@@ -3783,7 +3823,9 @@ impl HwRtManager {
         }
 
         let host_tx = if transform3x4 != 0 {
-            if let Some(sh) = crate::shadow::find(transform3x4, 48) {
+            let found = crate::shadow::find(transform3x4, 48);
+            crate::rtsources::read(crate::rtsources::TRANSFORM, found.as_deref(), transform3x4, 48);
+            if let Some(sh) = found {
                 sh.refresh(list, transform3x4, 48);
                 list.keep(&sh.buffer);
                 let tx = sh.gpu(transform3x4);
@@ -3792,6 +3834,7 @@ impl HwRtManager {
                 } else if title_readable(transform3x4, 48) {
                     let tx_off = align_stage(stage);
                     // SAFETY: `title_readable(transform3x4, 48)` verified.
+                    crate::rtsources::cpu(crate::rtsources::CPU_TRANSFORM, transform3x4, 48);
                     let slice = unsafe { std::slice::from_raw_parts(transform3x4 as *const u8, 48) };
                     stage.extend_from_slice(slice);
                     staged |= 4;
@@ -3863,7 +3906,9 @@ impl HwRtManager {
             let mut dst_inst_used: Option<ID3D12Resource> = None;
             if n > 0 && b.instance_descs_va != 0 {
                 let ibytes = u64::from(n) * 64;
-                let Some(src_shadow) = crate::shadow::find(b.instance_descs_va, ibytes) else {
+                let src_shadow = crate::shadow::find(b.instance_descs_va, ibytes);
+                crate::rtsources::read(crate::rtsources::INSTANCES, src_shadow.as_deref(), b.instance_descs_va, ibytes);
+                let Some(src_shadow) = src_shadow else {
                     tracing::warn!(
                         va = format_args!("{:#x}", b.instance_descs_va),
                         n,
@@ -4157,7 +4202,9 @@ impl HwRtManager {
             let (pc_type, bytes) = match postbuild_answer(info_type, told) {
                 PostbuildAnswer::Skip => continue,
                 PostbuildAnswer::Size(size) => {
-                    let Some(sh) = crate::shadow::find(dest_va, 8) else {
+                    let sh = crate::shadow::find(dest_va, 8);
+                    crate::rtsources::read(crate::rtsources::POSTBUILD, sh.as_deref(), dest_va, 8);
+                    let Some(sh) = sh else {
                         continue;
                     };
                     sh.refresh(list, dest_va, 8);
@@ -4177,7 +4224,9 @@ impl HwRtManager {
                 }
                 PostbuildAnswer::Host(t, bytes) => (t, bytes),
             };
-            let Some(sh) = crate::shadow::find(dest_va, bytes) else {
+            let sh = crate::shadow::find(dest_va, bytes);
+            crate::rtsources::read(crate::rtsources::POSTBUILD, sh.as_deref(), dest_va, bytes);
+            let Some(sh) = sh else {
                 continue;
             };
             sh.refresh(list, dest_va, bytes);

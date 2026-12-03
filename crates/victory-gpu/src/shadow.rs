@@ -5958,6 +5958,12 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// Whether it is over the card pool's front with copies of its own for
+    /// the parts before or behind it ([`Shadow::parts`]).
+    pub(crate) fn has_parts(&self) -> bool {
+        !self.parts.is_empty()
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
@@ -6158,6 +6164,10 @@ impl Shadow {
             }
             return;
         }
+        // What the hardware ray-tracing path's reads are measured against
+        // (`VICTORY_HWRT_SOURCES=1`).
+        #[cfg(windows)]
+        crate::rtsources::declared(self.id, self.place.is_some(), address, len.min(self.left(address)));
         // A slot made before a longer window took the place of this one's
         // window may be what the shaders write through.
         self.forward(address, len, |before, address, len| before.gpu_writes(list, address, len));
@@ -6242,6 +6252,8 @@ impl Shadow {
             }
             return;
         }
+        #[cfg(windows)]
+        crate::rtsources::declared(self.id, self.place.is_some(), address, len.min(self.left(address)));
         let _ = pipeline;
         #[cfg(windows)]
         crate::arena::mirror::census_wrote(address, len);
