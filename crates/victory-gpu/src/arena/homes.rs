@@ -969,7 +969,7 @@ pub(crate) fn line(frames: f64) -> String {
         d[FILLED_BYTES] / 1e6,
         d[COPIED_BYTES] / 1e6,
         d[REFUSED],
-    ) + &checked + &by_line(frames) + &ds_line(frames) + &sites_line(frames) + &ram_line(frames)
+    ) + &checked + &by_line(frames) + &crate::bink_planes::line(frames) + &ds_line(frames) + &sites_line(frames) + &ram_line(frames)
 }
 
 #[cfg(test)]

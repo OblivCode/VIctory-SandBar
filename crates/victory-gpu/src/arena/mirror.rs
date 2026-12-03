@@ -1012,6 +1012,11 @@ fn take(start: u64, len: u64) -> Option<(&'static Window, u64, ID3D12Heap)> {
         refused(Refused::TooBig);
         return None;
     }
+    // A Bink plane read from the PC's memory under it is read from its homes
+    // now: copied from here on (`crate::bink_planes`).
+    if arena.is_some() {
+        crate::bink_planes::over_mirror(start, len, if TAKING_TEXTURE.get() { "texture" } else { "buffer or view" });
+    }
     if (start - lo) / WINDOW != (start + len - 1 - lo) / WINDOW {
         refused(Refused::AcrossWindows);
         return None;
@@ -1062,10 +1067,19 @@ pub(crate) fn placed(start: u64, len: u64) -> Option<crate::inplace::Placed> {
 /// A texture's memory `[start, start + len)` in the arena: the card's
 /// address of it in the mirror, for its detiling there.
 pub(crate) fn texture(start: u64, len: u64) -> Option<u64> {
-    let (window, offset, _) = take(start, len)?;
+    TAKING_TEXTURE.set(true);
+    let taken = take(start, len);
+    TAKING_TEXTURE.set(false);
+    let (window, offset, _) = taken?;
     COUNTS[TEXTURES].fetch_add(1, Relaxed);
     note_kind(&TEXTURE_TILES, start, len);
     Some(window.gpu + offset)
+}
+
+thread_local! {
+    /// Whether this thread's [`take`] is for a texture (for `crate::bink_planes`'s
+    /// words).
+    static TAKING_TEXTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A texture of the mirror's was detiled anew ([`texture`]).
@@ -1097,6 +1111,9 @@ static ARENA_BUFFERS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new()
 /// A buffer or view (`texture` false) or a texture over title memory
 /// `[start, start + len)` was made: noted by tile if it lies in the arena.
 pub(crate) fn made_over(texture: bool, start: u64, len: u64) {
+    if !texture {
+        crate::bink_planes::buffer_made(start, len);
+    }
     if !kinds_on() || len == 0 {
         return;
     }
@@ -1131,6 +1148,7 @@ static ROOT_ASKS: Mutex<BTreeMap<(String, u8, &'static str), (u64, std::collecti
 /// A draw or dispatch bound a root view at title `address` for shader `hash`,
 /// root slot `slot`, of `kind` (cbv, srv or uav).
 pub(crate) fn root_asked(address: u64, hash: &str, slot: u8, kind: &'static str) {
+    crate::bink_planes::root_bound(address, hash, slot, kind);
     if !kinds_on() || kinds_file().is_none() {
         return;
     }

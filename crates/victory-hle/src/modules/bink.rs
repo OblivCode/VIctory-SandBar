@@ -245,6 +245,7 @@ extern "system" fn register_frame_buffers(movie: *mut Movie, buffers: usize, b: 
             planes.sort_unstable();
             planes.dedup();
         }
+        let exact = exact_planes(&bytes[..got.min(bytes.len())]);
         // (The layout is a Bink version's: the first registrations are
         // shown whole, to read it from.)
         static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -262,6 +263,9 @@ extern "system" fn register_frame_buffers(movie: *mut Movie, buffers: usize, b: 
             "Bink frame buffers registered"
         );
         PLANES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(movie as usize, planes);
+        // With the pages at home on the card, the card reads them from the
+        // PC's memory where the decoder writes them (`VICTORY_BINK_FROM_RAM`).
+        victory_gpu::bink_planes_registered(movie as usize, &exact);
     }
     let address = REGISTER.load(Ordering::Acquire);
     // SAFETY: bound only once its original is stored; two arguments, passed
@@ -270,11 +274,48 @@ extern "system" fn register_frame_buffers(movie: *mut Movie, buffers: usize, b: 
     original(movie, buffers, b, c)
 }
 
-/// A frame of `movie` was decoded into its planes: they are written.
+/// The planes of a `BINKFRAMEBUFFERS` as read (`bytes`), each the size it
+/// is: its pitch times its own plane's height (Y and alpha the first height,
+/// the two colour planes the second), for the planes the card reads from the
+/// PC's memory. The layout, read from the game's registrations
+/// (2026-12-01/03): six header words (frame sets, the Y and alpha planes'
+/// width and height, the colour planes' width and height, the frame set
+/// shown), then frame sets of five planes (Y, cR, cB, alpha, and one more),
+/// each a pointer, an `Allocate` word and a pitch.
+fn exact_planes(bytes: &[u8]) -> Vec<(usize, usize)> {
+    let word = |at: usize| bytes.get(at..at + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or_default()) as usize);
+    let (total, ya, crcb) = (word(0), word(8), word(16));
+    if !(1..=4).contains(&total) || !(1..=16_384).contains(&ya) || !(1..=16_384).contains(&crcb) {
+        return Vec::new();
+    }
+    let mut planes = Vec::new();
+    for set in 0..total {
+        for k in 0..5 {
+            let at = 24 + set * 80 + k * 16;
+            let Some(pointer) = bytes.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default()) as usize) else {
+                continue;
+            };
+            let pitch = word(at + 12);
+            let height = if k == 1 || k == 2 { crcb } else { ya };
+            if pointer > 0x10000 && pointer < 1 << 40 && (16..=65_536).contains(&pitch) {
+                planes.push((pointer, pitch * height));
+            }
+        }
+    }
+    planes.sort_unstable();
+    planes.dedup();
+    planes
+}
+
+/// A frame of `movie` was decoded into its planes: they are written. A plane
+/// the card reads from the PC's memory (`VICTORY_BINK_FROM_RAM`) is not told
+/// (nothing to copy): only its count of frames goes up.
 fn frame_decoded(movie: *mut Movie) {
     let planes = PLANES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|p| p.get(&(movie as usize)).cloned());
     for (at, len) in planes.unwrap_or_default() {
-        victory_gpu::bink_frame_written(at, len);
+        if !victory_gpu::bink_plane_decoded(movie as usize, at, len) {
+            victory_gpu::bink_frame_written(at, len);
+        }
     }
 }
 
@@ -368,6 +409,11 @@ extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usi
     {
         victory_gpu::streamline::bink_movie_closed();
     }
+    // Its planes: no frame is decoded into them any more.
+    if let Some(planes) = PLANES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        planes.remove(&(movie as usize));
+    }
+    victory_gpu::bink_planes_closed(movie as usize);
     forward(CLOSE, movie, a, b, c)
 }
 
@@ -650,6 +696,36 @@ mod tests {
         assert_eq!(COPIED.load(Ordering::Relaxed), 1);
         close(&mut *intro, 0, 0, 0);
         close(&mut *menu, 0, 0, 0);
+    }
+
+    /// The planes of a registration as the card reads them from the PC's
+    /// memory: each at its own height, the colour planes at theirs, every
+    /// frame set, the empty ones left out.
+    #[test]
+    fn exact_planes_take_each_plane_at_its_height() {
+        let mut bytes = vec![0u8; 24 + 4 * 5 * 24];
+        let put = |bytes: &mut Vec<u8>, at: usize, v: u32| bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        // Two frame sets; Y and alpha 1280 rows, the colour planes 640.
+        for (at, v) in [(0, 2), (4, 0x2e0), (8, 1280), (12, 0x170), (16, 640)] {
+            put(&mut bytes, at, v);
+        }
+        let plane = |bytes: &mut Vec<u8>, set: usize, k: usize, pointer: u64, pitch: u32| {
+            let at = 24 + set * 80 + k * 16;
+            bytes[at..at + 8].copy_from_slice(&pointer.to_le_bytes());
+            bytes[at + 8..at + 12].copy_from_slice(&1u32.to_le_bytes());
+            bytes[at + 12..at + 16].copy_from_slice(&pitch.to_le_bytes());
+        };
+        plane(&mut bytes, 0, 0, 0x2_4ce0_0000, 0x300);
+        plane(&mut bytes, 0, 1, 0x2_8ea0_0000, 0x200);
+        plane(&mut bytes, 0, 2, 0x1_24d8_0000, 0x200);
+        plane(&mut bytes, 1, 0, 0x2_d4f0_0000, 0x300);
+        assert_eq!(
+            exact_planes(&bytes),
+            vec![(0x1_24d8_0000, 0x200 * 640), (0x2_4ce0_0000, 0x300 * 1280), (0x2_8ea0_0000, 0x200 * 640), (0x2_d4f0_0000, 0x300 * 1280)]
+        );
+        // Not a registration this layout knows: nothing.
+        put(&mut bytes, 0, 9);
+        assert!(exact_planes(&bytes).is_empty());
     }
 
     static COPIED: AtomicUsize = AtomicUsize::new(0);
