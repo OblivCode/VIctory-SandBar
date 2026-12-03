@@ -1143,6 +1143,7 @@ pub(crate) fn outside_write(rip: usize, at: usize) {
         return;
     }
     SITE_FAULTS[0].fetch_add(1, Relaxed);
+    ages(at & !(PAGE - 1), lo, hi);
     let mut i = (rip.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 7) % SITES;
     for _ in 0..SITES {
         match SITE_RIP[i].compare_exchange(0, rip, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire) {
@@ -1159,6 +1160,61 @@ pub(crate) fn outside_write(rip: usize, at: usize) {
         return;
     }
     SITE_FAULTS[1].fetch_add(1, Relaxed);
+}
+
+/// When each 64 KiB page of a title view was last mapped there, in ms since
+/// the first (`crate::inplace::title_memory_view`), for [`outside_write`]'s
+/// ages: whether the title writes a page through one view while the arena
+/// has shown it a while (two views at once), or just after mapping one of
+/// them (pages moved around). Kept with [`outside_writes_on`] only.
+static MAPPED_AT: Mutex<Option<std::collections::HashMap<usize, u64>>> = Mutex::new(None);
+
+/// Milliseconds since the first view was noted.
+fn now_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// The title's view `[at, at + len)` was mapped now.
+pub(crate) fn view_mapped(at: usize, len: usize) {
+    if !outside_writes_on() {
+        return;
+    }
+    let now = now_ms();
+    let mut m = MAPPED_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let m = m.get_or_insert_with(std::collections::HashMap::new);
+    let first = at & !(PAGE - 1);
+    for k in 0..(at + len - first).div_ceil(PAGE) {
+        m.insert(first + k * PAGE, now);
+    }
+}
+
+/// Age buckets, ms: under 10, 100, 1000, 10000, older, not noted.
+const AGE_LIMITS: [u64; 4] = [10, 100, 1_000, 10_000];
+/// [`outside_write`]'s faults by the age of the arena's view of the page
+/// (`[0]`) and of the view written (`[1]`); `[2][0]`: the view written was
+/// mapped after the arena's.
+static AGES: [[AtomicU64; 6]; 3] = [const { [const { AtomicU64::new(0) }; 6] }; 3];
+
+fn bucket(age: Option<u64>) -> usize {
+    age.map_or(5, |a| AGE_LIMITS.iter().position(|&l| a < l).unwrap_or(4))
+}
+
+/// Notes the ages of the views of `page` (written, outside the arena) and of
+/// its view in the arena the card reads.
+fn ages(page: usize, lo: usize, hi: usize) {
+    let arena = crate::inplace::pages_of(page).into_iter().find(|&a| (lo..hi).contains(&a) && super::mirror::card_sees(a));
+    let now = now_ms();
+    let m = MAPPED_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let at = |a: usize| m.as_ref().and_then(|m| m.get(&a).copied());
+    let (inside, outside) = (arena.and_then(at), at(page));
+    AGES[0][bucket(inside.map(|t| now.saturating_sub(t)))].fetch_add(1, Relaxed);
+    AGES[1][bucket(outside.map(|t| now.saturating_sub(t)))].fetch_add(1, Relaxed);
+    if let (Some(i), Some(o)) = (inside, outside)
+        && o > i
+    {
+        AGES[2][0].fetch_add(1, Relaxed);
+    }
 }
 
 /// [`outside_write`]'s faults a frame and its busiest sites since the start.
@@ -1185,7 +1241,15 @@ fn sites_line(frames: f64) -> String {
         if dropped != 0 { format!(" ({dropped} past the table)") } else { String::new() },
         sites.len(),
         named.join(", ")
-    )
+    ) + &{
+        let take = |k: usize| -> Vec<String> { (0..6).map(|b| AGES[k][b].swap(0, Relaxed).to_string()).collect() };
+        let (inside, outside, later) = (take(0), take(1), AGES[2][0].swap(0, Relaxed));
+        format!(
+            "; their pages' views by how long ago they were mapped (under 10 ms / 100 ms / 1 s / 10 s / longer / not seen mapped): the arena's [{}], the one written [{}]; the one written mapped after the arena's: {later}",
+            inside.join(" / "),
+            outside.join(" / ")
+        )
+    }
 }
 
 /// Whether the card reads what site `rip` wrote, at its last [`RECENT`]
