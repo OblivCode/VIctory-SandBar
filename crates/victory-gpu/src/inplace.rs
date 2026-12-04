@@ -419,6 +419,79 @@ fn place_view_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed
     Ok(Placed { buffer, heap, gpu, bias: start - at, keep: Some(view) })
 }
 
+/// `VICTORY_GPU_FILL_PROBE=1` (off by default): whether the arena's windows
+/// could be filled by the card from the title's sections instead of by the
+/// CPU. Each new window's range is looked up in the views: one run of one
+/// section (a copy from the section's heap would fill it), several runs, or
+/// holes. One window in 16 (at most 256 in all) is opened as the copy would
+/// open it ([`place_view_part`]), counting whether the host takes it. Every
+/// 5 s a line, per frame.
+pub(crate) fn gpu_fill_probe_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_FILL_PROBE").is_some_and(|v| v == "1"))
+}
+
+/// [Run, Scattered, Holes, None] windows and bytes; opened tries, taken, refused; frames.
+static FILL_PROBE: std::sync::Mutex<([[u64; 2]; 4], [u64; 3], (u64, u64), Option<std::time::Instant>)> =
+    std::sync::Mutex::new(([[0; 2]; 4], [0; 3], (0, 0), None));
+
+/// A window of `[start, start + len)` in the arena is being made ([`gpu_fill_probe_on`]).
+pub(crate) fn gpu_fill_probe(start: u64, len: u64) {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    static TRIED: AtomicU64 = AtomicU64::new(0);
+    let kind = match cover(start as usize, len as usize) {
+        Cover::Run(..) => 0,
+        Cover::Scattered => 1,
+        Cover::Holes => 2,
+        Cover::None => 3,
+    };
+    let mut opened = None;
+    if kind == 0
+        && SEEN.fetch_add(1, Ordering::Relaxed).is_multiple_of(16)
+        && TRIED.fetch_add(1, Ordering::Relaxed) < 256
+        && let Some(host) = crate::host::host()
+    {
+        opened = Some(match place_view_part(&host.device, start, len) {
+            Ok(placed) => {
+                drop(placed);
+                true
+            }
+            Err((_, why)) => {
+                if TRIED.load(Ordering::Relaxed) <= 4 {
+                    tracing::info!(start = format_args!("{start:#x}"), len, why, "gpu fill probe: the host did not take a window's run");
+                }
+                false
+            }
+        });
+    }
+    let frame = crate::host::moment() >> 32;
+    let mut p = FILL_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+    if frame != p.2.0 {
+        p.2 = (frame, p.2.1 + 1);
+    }
+    p.0[kind][0] += 1;
+    p.0[kind][1] += len;
+    if let Some(ok) = opened {
+        p.1[0] += 1;
+        p.1[if ok { 1 } else { 2 }] += 1;
+    }
+    let now = std::time::Instant::now();
+    if p.3.is_none_or(|t| now.duration_since(t).as_secs() >= 5) {
+        if p.3.is_some() {
+            let n = p.2.1.max(1) as f64;
+            let w = |k: usize| format!("{:.1} ({:.2} MB)", p.0[k][0] as f64 / n, p.0[k][1] as f64 / n / 1e6);
+            tracing::info!(
+                "gpu fill probe (VICTORY_GPU_FILL_PROBE) per frame, new arena windows: one run of one section {}, several runs {}, holes {}, no view {}; opened as a copy source since the last line: {} tried, {} taken, {} refused",
+                w(0), w(1), w(2), w(3), p.1[0], p.1[1], p.1[2]
+            );
+        }
+        p.0 = [[0; 2]; 4];
+        p.1 = [0; 3];
+        p.2.1 = 0;
+        p.3 = Some(now);
+    }
+}
+
 /// [`place_fallback`]'s view-memory path, without the switch: our own view
 /// of the aligned run of the section that holds `[start, start + len)`, a heap on it and a buffer
 /// placed over it, with the in-place byte cap and the refusals counted; `Err` is why not.

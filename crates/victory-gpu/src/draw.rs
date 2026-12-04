@@ -6331,6 +6331,7 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
+            table_built(heap_key, group.has_cbv);
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
             // A constant view's bytes are this list's (copied at its
             // submission), so a table holding one is not shared.
@@ -7702,6 +7703,79 @@ fn park_tables() -> bool {
 fn same_tables() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_SAME_TABLES"))
+}
+
+/// `VICTORY_TABLE_REPEATS=1` (off by default): of the fresh descriptor tables
+/// built ([`State::tables`]), how many repeat one built earlier this frame by
+/// any list, or last frame: the same title table, size and records (and the
+/// same heap). What a table cache across lists and frames could save at most;
+/// those holding a constant view are counted apart (their bytes are a list's).
+fn table_repeats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_REPEATS").is_some_and(|v| v == "1"))
+}
+
+type TableKey = (usize, (u64, u32, u64));
+
+struct TableRepeats {
+    frame: u64,
+    this: std::collections::HashSet<TableKey>,
+    last: std::collections::HashSet<TableKey>,
+    /// Built, repeats of this frame's, repeats of last frame's, with a constant view; frames.
+    counts: [u64; 5],
+    logged: Option<std::time::Instant>,
+}
+
+static TABLE_REPEATS: std::sync::Mutex<Option<TableRepeats>> = std::sync::Mutex::new(None);
+
+/// A fresh table was built ([`table_repeats_on`]).
+fn table_built(key: TableKey, constants: bool) {
+    if !table_repeats_on() {
+        return;
+    }
+    let frame = crate::host::moment() >> 32;
+    let mut guard = TABLE_REPEATS.lock().unwrap_or_else(|e| e.into_inner());
+    let r = guard.get_or_insert_with(|| TableRepeats {
+        frame,
+        this: Default::default(),
+        last: Default::default(),
+        counts: [0; 5],
+        logged: None,
+    });
+    if frame != r.frame {
+        r.last = std::mem::take(&mut r.this);
+        r.frame = frame;
+        r.counts[4] += 1;
+    }
+    r.counts[0] += 1;
+    if constants {
+        r.counts[3] += 1;
+    }
+    if r.this.contains(&key) {
+        r.counts[1] += 1;
+    } else if r.last.contains(&key) {
+        r.counts[2] += 1;
+    }
+    r.this.insert(key);
+    let now = std::time::Instant::now();
+    if r.logged.is_none_or(|t| now.duration_since(t).as_secs() >= 5) {
+        let frames = r.counts[4].max(1) as f64;
+        let [built, this, last, constants, _] = r.counts;
+        if r.logged.is_some() && built > 0 {
+            tracing::info!(
+                "descriptor tables built per frame (VICTORY_TABLE_REPEATS): {:.0}; the same as one built earlier this frame {:.0} ({:.0} %), as one of last frame {:.0} ({:.0} %); holding a constant view {:.0} ({:.0} %)",
+                built as f64 / frames,
+                this as f64 / frames,
+                100.0 * this as f64 / built as f64,
+                last as f64 / frames,
+                100.0 * last as f64 / built as f64,
+                constants as f64 / frames,
+                100.0 * constants as f64 / built as f64,
+            );
+        }
+        r.counts = [0; 5];
+        r.logged = Some(now);
+    }
 }
 
 /// `n` dynamic slots of `host` once the tables parked in the title heap at

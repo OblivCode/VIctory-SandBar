@@ -1527,6 +1527,7 @@ fn wait_capped(p: &Pending, frame: u64, once: Option<Duration>) {
             made = p.made.get().is_some(),
             frame,
             formats = ?target_formats(p),
+            depth = %depth_state(p),
             character = p.character,
             shaders = ?p.shaders,
             "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
@@ -1554,6 +1555,30 @@ fn wait_capped(p: &Pending, frame: u64, once: Option<Duration>) {
 }
 
 /// The formats a draw with `p` draws into.
+/// What a pipeline does with depth, for the log: its format, test, writes,
+/// stencil, bias (a shadow map's mark) and culling, and whether it is a pass
+/// over the screen by [`GraphicsState::screen_pass`].
+fn depth_state(p: &Pending) -> String {
+    let Some(g) = p.graphics.as_ref() else {
+        return "-".into();
+    };
+    let d = &g.depth;
+    let r = &g.rasterizer;
+    format!(
+        "format {:?}, test {} {:?}, write {}, stencil {}, bias {} slope {} clamp {}, cull {:?}, screen pass {}",
+        g.depth_format.0,
+        d.DepthEnable.as_bool(),
+        d.DepthFunc.0,
+        d.DepthWriteMask.0 != 0,
+        d.StencilEnable.as_bool(),
+        r.DepthBias,
+        r.SlopeScaledDepthBias,
+        r.DepthBiasClamp,
+        r.CullMode.0,
+        g.screen_pass(),
+    )
+}
+
 fn target_formats(p: &Pending) -> &[DXGI_FORMAT] {
     p.graphics.as_ref().map_or(&[], |g| &g.targets.RTFormats[..g.targets.NumRenderTargets.min(8) as usize])
 }
