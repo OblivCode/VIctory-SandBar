@@ -34,8 +34,7 @@ script launcher. Moved here from the README. Back to the [README](../README.md).
   point `VICTORY_DATA_DIR` at the existing folder.
 - `VICTORY_CACHE_DIR` and `VICTORY_DATA_DIR` each override the corresponding
   `[paths]` entry in `victory.toml`. Those entries take precedence over the
-  `cache` and `data` defaults under `VICTORY_HOME`. The Pareto launcher uses
-  `cache-pareto` unless `VICTORY_CACHE_DIR` is set. GPU drivers and third-party
+  `cache` and `data` defaults under `VICTORY_HOME`. GPU drivers and third-party
   SDKs manage their own internal caches separately.
 - You need Windows 10 or 11, 32 GB of RAM or more, an SSD and an NVIDIA
   GeForce RTX card with a recent driver. This repository and its releases
