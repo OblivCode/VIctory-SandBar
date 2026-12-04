@@ -5,9 +5,19 @@
 //! pins its threads, ours are placed beside them ([`decide`]); that idea is
 //! from Biskwit/VIctory-reloaded d923220, GPL-3.0-or-later.
 
-/// The system's processor sets of group 0: each one's id, its efficiency
-/// class (higher is faster), its logical processor and its physical core index.
-fn cpu_sets() -> Vec<(u32, u8, u8, u8)> {
+/// A processor set of group 0: its id, efficiency class (higher is faster),
+/// logical processor, physical core index and scheduling class (higher is
+/// faster; 0 where Windows does not say).
+struct SetRecord {
+    id: u32,
+    class: u8,
+    lp: u8,
+    core: u8,
+    sched: u8,
+}
+
+/// The system's processor sets of group 0 ([`SetRecord`]).
+fn cpu_set_records() -> Vec<SetRecord> {
     use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = 0u32;
@@ -24,14 +34,22 @@ fn cpu_sets() -> Vec<(u32, u8, u8, u8)> {
         if info.Size == 0 {
             break;
         }
-        // SAFETY: the record's type is CpuSet (the only one there is).
-        let set = unsafe { &info.Anonymous.CpuSet };
+        // SAFETY: the record's type is CpuSet (the only one there is); the
+        // scheduling class is the low byte of a field that is all zeros
+        // where Windows does not fill it.
+        let (set, sched) = unsafe { (&info.Anonymous.CpuSet, info.Anonymous.CpuSet.Anonymous2.SchedulingClass) };
         if set.Group == 0 {
-            sets.push((set.Id, set.EfficiencyClass, set.LogicalProcessorIndex, set.CoreIndex));
+            sets.push(SetRecord { id: set.Id, class: set.EfficiencyClass, lp: set.LogicalProcessorIndex, core: set.CoreIndex, sched });
         }
         at += info.Size as usize;
     }
     sets
+}
+
+/// The system's processor sets of group 0: each one's id, its efficiency
+/// class (higher is faster), its logical processor and its physical core index.
+fn cpu_sets() -> Vec<(u32, u8, u8, u8)> {
+    cpu_set_records().iter().map(|r| (r.id, r.class, r.lp, r.core)).collect()
 }
 
 /// The sets of the fastest class, if there are slower ones too.
@@ -224,6 +242,7 @@ pub(crate) fn place_process() {
         let Some((big, rest)) = halves() else {
             tracing::info!("no larger cache on a part of 16 logical processors or more: the process is not placed");
             carve_submit_core_alone();
+            start_background_sweep();
             return;
         };
         let sets = cpu_sets();
@@ -241,6 +260,7 @@ pub(crate) fn place_process() {
         let on = format!("{lps:#x}");
         if std::env::var_os("VICTORY_CACHE_CORES").is_none_or(|v| v != "1") {
             tracing::info!(on, "the process is not put on the logical processors under the larger cache (VICTORY_CACHE_CORES=1: it is)");
+            start_background_sweep();
             return;
         }
         let (mut ours, mut all) = (0usize, 0usize);
@@ -386,11 +406,30 @@ fn placed() -> Option<&'static (Vec<u32>, Vec<u32>)> {
     halves().filter(|_| PLACED.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// Asks the system to run the calling thread, one below the frame's in priority (a pipeline maker, DirectStorage's), on
-/// the half the process was not put on ([`place_process`]); nothing where it was not. Parking goes before it.
+/// Asks the system to run the calling thread, one below the frame's in priority (a pipeline maker, DirectStorage's,
+/// streaming): a background thread, on the background set ([`Machine::background`]: the domains other than home, else
+/// the slower cores, else where it is) and placed again when that changes ([`sweep_background`]); on the half the
+/// process was not put on where it was ([`place_process`]). Parking goes before it.
 pub(crate) fn keep_off_the_frames_cores(what: &str) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
-    let Some((_, rest)) = placed() else { return };
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadSelectedCpuSets};
+    let Some((_, rest)) = placed() else {
+        // SAFETY: plain query of the calling thread.
+        let id = unsafe { GetCurrentThreadId() };
+        let mut asked = BACKGROUND.lock().unwrap_or_else(|e| e.into_inner());
+        if !asked.contains(&id) {
+            asked.push(id);
+        }
+        drop(asked);
+        let set = background_now();
+        if set != 0 {
+            let ids = Machine::here().ids(set);
+            // SAFETY: our own thread and a list of the system's own set ids.
+            if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), ids.len() as u32) } == 0 {
+                tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be put on the background set");
+            }
+        }
+        return;
+    };
     // SAFETY: our own thread and a list of the system's own set ids.
     if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), rest.as_ptr(), rest.len() as u32) } == 0 {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept off the frames' cores");
@@ -614,17 +653,60 @@ fn select_fast_cores(what: &str, from: u32) {
 // thread on the fast core it leaves: the submitting thread 27.3-28.6 ms a
 // frame and 31.2-33.3 fps, against 28.7-29.6 ms and 30.9-31.7 fps in three
 // runs before (i9-13900K + RTX 5090, Series X profile, the opening cutscene).
+//
+// One model of the machine ([`Machine`]) and one policy ([`decide`]) for every
+// processor, desktop or laptop, one kind of core or two or three:
+//
+// - Each logical processor has a cache domain (the last-level cache it shares;
+//   none for low-power cores outside it, as Meteor Lake's and Lunar Lake's
+//   LP E-cores), a speed rank (efficiency class, then scheduling class) and
+//   its SMT sibling (the other processor of its core).
+// - The home domain is the fastest cores' domain with the largest cache: 3D
+//   V-Cache is that, never a ratio of sizes across kinds of cores (a Ryzen AI 9
+//   HX 370's Zen 5 cores have 16 MB, its Zen 5c cores 8 MB: two kinds, the Zen 5
+//   one is home because it is the faster). Among domains alike, the one where
+//   the title's 14 processors leave a fast core free (the submitting thread's).
+// - Three tiers of threads. Critical: the title's threads, the submitting
+//   thread and the helpers a frame waits for one by one, at home on the fast
+//   cores, the submitting thread on a whole core (no title thread on its SMT
+//   sibling) where one can be had. Near: the list translators, which the line
+//   of submissions waits for, at home where room is left, else beside it
+//   (Intel's E-cores share the P-cores' cache; an AMD hybrid's slower cores
+//   have their own), else on the home cores but the submitting thread's: a
+//   cache of the same kind on another CCD costs more in the way between than
+//   its free cores gain (7900X3D, below). Background: pipeline makers,
+//   streaming, the runtime's background compiles, keep RAM, logs, never at home
+//   where there is another domain, else on the slower cores, else left to the
+//   scheduler at their own lower priorities.
+// - Under 16 logical processors nothing is kept for anyone: no core taken
+//   from the title, our threads not narrowed beside it; priorities (the
+//   submitting thread above normal, its helpers raised) do the work, and the
+//   list translators are fewer ([`list_workers`]).
+// - About 10 s into the world, the title's threads' processor time
+//   ([`refine`], `victory-hle` measures it): the busiest at home, the quiet
+//   ones elsewhere, where its 14 processors do not fit in the home domain.
+
+/// How many of its processors the title pins its threads to: its 0-13, which
+/// `victory-hle` maps onto the host's, fastest first ([`Machine::order`]).
+const TITLE_PROCESSORS: usize = 14;
+
+/// Below this many logical processors, nothing is kept for one thread
+/// ([`Machine::small`]).
+const SMALL: usize = 16;
 
 /// A logical processor of group 0: its set id, its number, its physical core
-/// index, its efficiency class (higher is faster) and the last-level cache it
-/// is under (an index into [`Machine::caches`]).
+/// index, its efficiency class (higher is faster), its scheduling class
+/// (higher is faster, where Windows says; 0 where not) and the last-level
+/// cache it is under (an index into [`Machine::caches`]; none for a processor
+/// under no cache of that level, a low-power core outside the main one).
 #[derive(Clone, Copy, Debug)]
 struct Lp {
     id: u32,
     lp: u8,
     core: u8,
     class: u8,
-    cache: usize,
+    sched: u8,
+    cache: Option<usize>,
 }
 
 impl Lp {
@@ -633,8 +715,9 @@ impl Lp {
     }
 }
 
-/// What this machine is: its logical processors, and its last-level caches
-/// (the logical processors under each, a bit each, and their bytes).
+/// What this machine is: its logical processors (those the process may run
+/// on), and its last-level caches (the logical processors under each, a bit
+/// each, and their bytes).
 #[derive(Debug)]
 struct Machine {
     lps: Vec<Lp>,
@@ -642,15 +725,29 @@ struct Machine {
 }
 
 impl Machine {
-    /// This PC's, read once.
+    /// This PC's, read once, as far as the process's affinity mask lets it
+    /// run: a process started with fewer processors (`start /affinity`, Task
+    /// Manager) is placed as a machine of those alone.
     fn here() -> &'static Machine {
         static HERE: std::sync::OnceLock<Machine> = std::sync::OnceLock::new();
-        HERE.get_or_init(|| Machine::of(&cpu_sets(), &last_level_caches()))
+        HERE.get_or_init(|| {
+            let records = cpu_set_records();
+            let sets: Vec<(u32, u8, u8, u8)> = records.iter().map(|r| (r.id, r.class, r.lp, r.core)).collect();
+            let mut m = Machine::of(&sets, &last_level_caches());
+            for l in &mut m.lps {
+                l.sched = records.iter().find(|r| r.id == l.id).map_or(0, |r| r.sched);
+            }
+            m.within(process_mask())
+        })
     }
 
-    /// From [`cpu_sets`] and [`last_level_caches`].
+    /// From [`cpu_sets`] and [`last_level_caches`]. With no cache known at
+    /// all, every processor is under one of no size.
     fn of(sets: &[(u32, u8, u8, u8)], caches: &[(usize, u32)]) -> Machine {
-        let caches: Vec<(u64, u32)> = caches.iter().map(|c| (c.0 as u64, c.1)).collect();
+        let mut caches: Vec<(u64, u32)> = caches.iter().map(|c| (c.0 as u64, c.1)).collect();
+        if caches.is_empty() {
+            caches.push((sets.iter().filter(|s| s.2 < 64).fold(0, |m, s| m | 1 << s.2), 0));
+        }
         let lps = sets
             .iter()
             .map(|s| Lp {
@@ -658,32 +755,168 @@ impl Machine {
                 lp: s.2,
                 core: s.3,
                 class: s.1,
-                cache: caches.iter().position(|c| s.2 < 64 && c.0 >> s.2 & 1 != 0).unwrap_or(0),
+                sched: 0,
+                cache: caches.iter().position(|c| s.2 < 64 && c.0 >> s.2 & 1 != 0),
             })
             .collect();
         Machine { lps, caches }
+    }
+
+    /// Only the processors of `mask` (none: all).
+    fn within(mut self, mask: u64) -> Machine {
+        if mask != 0 && self.lps.iter().any(|l| l.bit() & mask != 0) {
+            self.lps.retain(|l| l.bit() & mask != 0);
+            for c in &mut self.caches {
+                c.0 &= mask;
+            }
+        }
+        self
     }
 
     fn all(&self) -> u64 {
         self.lps.iter().fold(0, |m, l| m | l.bit())
     }
 
+    fn mask(&self, keep: impl Fn(&Lp) -> bool) -> u64 {
+        self.lps.iter().filter(|l| keep(l)).fold(0, |m, l| m | l.bit())
+    }
+
+    /// The fastest efficiency class.
+    fn best(&self) -> u8 {
+        self.lps.iter().map(|l| l.class).max().unwrap_or(0)
+    }
+
     /// The logical processors of the fastest class (all where they are alike).
     fn fast(&self) -> u64 {
-        let best = self.lps.iter().map(|l| l.class).max().unwrap_or(0);
-        self.lps.iter().filter(|l| l.class == best).fold(0, |m, l| m | l.bit())
+        let best = self.best();
+        self.mask(|l| l.class == best)
     }
 
     fn core(&self, core: u8) -> u64 {
-        self.lps.iter().filter(|l| l.core == core).fold(0, |m, l| m | l.bit())
+        self.mask(|l| l.core == core)
     }
 
     fn under(&self, cache: usize) -> u64 {
-        self.lps.iter().filter(|l| l.cache == cache).fold(0, |m, l| m | l.bit())
+        self.mask(|l| l.cache == Some(cache))
+    }
+
+    /// The processors under no last-level cache (low-power cores).
+    fn bare(&self) -> u64 {
+        self.mask(|l| l.cache.is_none())
+    }
+
+    fn bytes(&self, cache: usize) -> u32 {
+        self.caches.get(cache).map_or(0, |c| c.1)
     }
 
     fn ids(&self, mask: u64) -> Vec<u32> {
         self.lps.iter().filter(|l| mask & l.bit() != 0).map(|l| l.id).collect()
+    }
+
+    /// The caches some processor here is under.
+    fn domains(&self) -> Vec<usize> {
+        let mut d: Vec<usize> = self.lps.iter().filter_map(|l| l.cache).collect();
+        d.sort_unstable();
+        d.dedup();
+        d
+    }
+
+    /// Too few processors to keep any for one thread ([`SMALL`]).
+    fn small(&self) -> bool {
+        self.lps.len() < SMALL
+    }
+
+    /// The logical processors fastest first, the order `victory-hle` gives
+    /// the title's processors in: by efficiency class; within one, the larger
+    /// cache first (then the lower-numbered), processors under none last; then
+    /// by number, so that SMT siblings stay side by side.
+    fn order(&self) -> Vec<u8> {
+        let first = |c: usize| self.lps.iter().filter(|l| l.cache == Some(c)).map(|l| l.lp).min().unwrap_or(0);
+        let rank = |c: Option<usize>| match c {
+            Some(c) => (false, std::cmp::Reverse(self.bytes(c)), first(c)),
+            None => (true, std::cmp::Reverse(0), 0),
+        };
+        let mut lps = self.lps.clone();
+        lps.sort_by_key(|l| (std::cmp::Reverse(l.class), rank(l.cache), l.lp));
+        lps.iter().map(|l| l.lp).collect()
+    }
+
+    /// The processors the title's 14 land on ([`Self::order`]).
+    fn cover(&self) -> u64 {
+        self.order().iter().take(TITLE_PROCESSORS).filter(|&&p| p < 64).fold(0, |m, &p| m | 1 << p)
+    }
+
+    /// The cores whose processors are all of `mask` (one each, by the core).
+    fn cores_in(&self, mask: u64) -> Vec<u8> {
+        let mut cores: Vec<u8> =
+            self.lps.iter().filter(|l| l.bit() & mask != 0).map(|l| l.core).filter(|&c| self.core(c) & !mask == 0).collect();
+        cores.sort_unstable();
+        cores.dedup();
+        cores
+    }
+
+    /// Whether a whole core of `mask` is outside `taken`.
+    fn free_core(&self, mask: u64, taken: u64) -> bool {
+        self.cores_in(mask).iter().any(|&c| self.core(c) & taken == 0)
+    }
+
+    /// The home domain: of the caches the fastest cores are under, the
+    /// largest; among those alike, one where the title's processors leave a
+    /// fast core free, then the first. `None` where the fastest cores are
+    /// under none.
+    fn home(&self) -> Option<usize> {
+        let (best, cover, fast) = (self.best(), self.cover(), self.fast());
+        let first = |c: usize| self.lps.iter().filter(|l| l.cache == Some(c)).map(|l| l.lp).min().unwrap_or(0);
+        self.domains()
+            .into_iter()
+            .filter(|&c| self.lps.iter().any(|l| l.cache == Some(c) && l.class == best))
+            .max_by_key(|&c| (self.bytes(c), self.free_core(self.under(c) & fast, cover), std::cmp::Reverse(first(c))))
+    }
+
+    /// The home domain's processors (all where there is none).
+    fn home_bits(&self) -> u64 {
+        self.home().map_or(self.all(), |c| self.under(c))
+    }
+
+    /// The home domain's fastest processors.
+    fn home_fast(&self) -> u64 {
+        self.home_bits() & self.fast()
+    }
+
+    /// The core kept off the title's threads for the submitting thread: the
+    /// last of the home domain's fast cores, where the title's processors
+    /// cover every one of them and there are four or more (so that it keeps
+    /// three); none on a small machine, or where it leaves one free (an
+    /// i9-13900K, an eight-core Ryzen, a 7950X3D).
+    fn kept_off_title(&self) -> u64 {
+        let hf = self.home_fast();
+        if self.small() || self.cores_in(hf).len() < 4 || self.free_core(hf, self.cover()) {
+            return 0;
+        }
+        let Some(last) = self.lps.iter().filter(|l| l.bit() & hf != 0).max_by_key(|l| l.lp) else {
+            return 0;
+        };
+        self.core(last.core)
+    }
+
+    /// The domains other than home whose cores are all slower than the
+    /// fastest (an AMD hybrid's Zen 5c or Zen 4c cache).
+    fn slower_domains(&self) -> u64 {
+        let (home, fast) = (self.home(), self.fast());
+        self.domains().into_iter().filter(|&c| Some(c) != home && self.under(c) & fast == 0).fold(0, |m, c| m | self.under(c))
+    }
+
+    /// Where background threads go: the domains other than home (with the
+    /// processors under none); where there is no other, the slower cores;
+    /// else none (left to the scheduler, at their own lower priorities). On a
+    /// small machine, the slower cores only.
+    fn background(&self) -> u64 {
+        let slower = self.all() & !self.fast();
+        if self.small() {
+            return slower;
+        }
+        let others = self.all() & !self.home_bits() & !self.bare();
+        if others != 0 { others | self.bare() } else { slower }
     }
 
     /// What it is, for the log: "24 logical processors on 12 cores (SMT), one
@@ -701,10 +934,29 @@ impl Machine {
         } else {
             "one class".to_string()
         };
-        let caches: Vec<String> =
-            self.caches.iter().map(|c| format!("{} {} MB", processors(c.0 & self.all()), c.1 >> 20)).collect();
+        let mut caches: Vec<String> = self
+            .caches
+            .iter()
+            .filter(|c| c.0 & self.all() != 0)
+            .map(|c| format!("{} {} MB", processors(c.0 & self.all()), c.1 >> 20))
+            .collect();
+        if self.bare() != 0 {
+            caches.push(format!("{} none", processors(self.bare())));
+        }
         format!("{} logical processors on {} cores ({smt}), {kinds}, caches {}", self.lps.len(), cores.len(), caches.join(", "))
     }
+}
+
+/// The processors this process may run on (its affinity mask; 0 where it
+/// could not be read).
+fn process_mask() -> u64 {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+    let (mut ours, mut all) = (0usize, 0usize);
+    // SAFETY: this process's own masks.
+    if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut ours, &mut all) } == 0 {
+        return 0;
+    }
+    ours as u64
 }
 
 /// Logical processors as "0-11,14".
@@ -732,12 +984,15 @@ struct Placement {
     /// The submitting thread.
     submit: u64,
     /// The list translators, and the helpers that share work out (stages 2
-    /// and 3 of [`stage`]).
+    /// and 3 of [`stage`]): near.
     lists: u64,
-    /// The helpers a frame waits for one by one (stage 1).
+    /// The helpers a frame waits for one by one (stage 1): critical.
     helpers: u64,
-    /// The cache the title's threads are busiest under.
-    home: usize,
+    /// Pipeline makers, streaming, the runtime's background compiles, keep
+    /// RAM, logs ([`keep_off_the_frames_cores`], [`sweep_background`]).
+    background: u64,
+    /// The home domain ([`Machine::home`]).
+    home: Option<usize>,
 }
 
 /// Where our threads go on `m`, the title's threads having been given `masks`
@@ -745,33 +1000,35 @@ struct Placement {
 /// core being `kept` where it has one of its own already
 /// ([`keep_submit_core`]). `None`: the title pins nothing (yet).
 ///
-/// - The submitting thread, the one thread the frame waits for: on a fast
-///   core the title leaves wholly free (both SMT siblings), under the cache
-///   its threads are busiest under if there is one there; else on a free
-///   logical processor whose sibling the title has; else on the fast core it
-///   loads least (a thread's load spread over the processors its mask
-///   allows). Its core is kept for it, but where it shares one of the title's.
-/// - The list translators (and the helpers that share work out) on the slow
-///   processors the title leaves; where there are not enough (an eighth of
-///   all, two at least), on all it leaves, free cores and free siblings;
-///   where it leaves too few, anywhere but the submitting thread's core.
-/// - The helpers a frame waits for one by one stay on the fast cores (the
-///   free ones if there are enough), off the submitting thread's core. They
-///   go to the slow cores nowhere: on one the frame would wait longer.
-/// - Each set kept to the cache the title's threads are busiest under, where
-///   enough of it is there.
+/// On a small machine ([`Machine::small`]) nothing is narrowed: our threads
+/// stay where they are without this (the fast cores for those a frame waits
+/// for, on a hybrid), the background on the slower cores.
 ///
-/// Where one last-level cache is half again as large as another or more (3D
-/// V-Cache on one CCD), all of ours stay under the title's home cache, on its
-/// cores if need be: the submitting thread on the core there the title loads
-/// least (the last such, core 0 taking most interrupts), kept for it; the rest
-/// on the free processors there, else on all there but the submitting
-/// thread's core. The list translators too: the thread that serves the line
-/// of submissions waits for their translations (`list::thin`). With them all
-/// on the other CCD of a 7900X3D (the title on 0-13, ours on 14-23), frames
-/// were 1.7-3.4 ms slower once settled, median 37.3-38.7 ms against 35.3-36.6
-/// (in-run A/B of 15 s phases, about 4,500 draws a frame, 2026-12-03): the
-/// way between the CCDs cost more than the free cores gained.
+/// Otherwise, budgeted by room in the home domain ([`Machine::home`]):
+///
+/// - The submitting thread on a home fast core the title leaves wholly free
+///   (both SMT siblings: `victory-hle` keeps the title off one,
+///   [`Machine::kept_off_title`], where it would cover them all), else a free
+///   processor whose sibling the title has, else the home core it loads least
+///   (a thread's load spread over the processors its mask allows); then the
+///   higher scheduling class, then the last (core 0 takes most interrupts).
+///   Its core is kept for it.
+/// - The helpers a frame waits for one by one on the home fast processors the
+///   title leaves, if there are enough (an eighth of all, two at least), else
+///   on all home fast ones but the submitting thread's.
+/// - The list translators on the home domain's processors the title leaves
+///   (Intel's E-cores, under the P-cores' cache), if enough; else on the free
+///   processors of a slower kind's own domain (an AMD hybrid's Zen 5c); else
+///   on the home domain but the submitting thread's core, beside the title.
+///   The thread that serves the line of submissions waits for their
+///   translations (`list::thin`): with them all on the other CCD of a
+///   7900X3D (the title on 0-13, ours on 14-23), frames were 1.7-3.4 ms slower
+///   once settled, median 37.3-38.7 ms against 35.3-36.6 (in-run A/B of 15 s
+///   phases, about 4,500 draws a frame, 2026-12-03): the way between the CCDs
+///   cost more than the free cores gained. A second CCD alike (a 7950X) is as
+///   far.
+/// - The background on the other domains, else the slower cores
+///   ([`Machine::background`]).
 fn decide(m: &Machine, masks: &[u64], kept: Option<u8>) -> Option<Placement> {
     let all = m.all();
     // A mask of every processor (or of none here) pins nothing.
@@ -780,14 +1037,14 @@ fn decide(m: &Machine, masks: &[u64], kept: Option<u8>) -> Option<Placement> {
     if pinned == 0 {
         return None;
     }
+    let (home, background) = (m.home(), m.background());
+    if m.small() {
+        return Some(Placement { home, background, ..Placement::default() });
+    }
     let load = |bits: u64| -> f32 { masks.iter().map(|k| (k & bits).count_ones() as f32 / k.count_ones() as f32).sum() };
-    let bytes = |c: usize| m.caches.get(c).map_or(0, |c| c.1);
-    let home = (0..m.caches.len().max(1))
-        .max_by(|&a, &b| load(m.under(a)).total_cmp(&load(m.under(b))).then(bytes(a).cmp(&bytes(b))).then(b.cmp(&a)))
-        .unwrap_or(0);
     let fast = m.fast();
-    let sizes = || m.caches.iter().filter(|c| c.0 & all != 0).map(|c| u64::from(c.1));
-    let vcache = m.caches.len() > 1 && sizes().max().unwrap_or(0) * 2 >= sizes().min().unwrap_or(0) * 3;
+    let hb = m.home_bits();
+    let hf = hb & fast;
     let (submit, taken) = match kept {
         Some(core) => (0, m.core(core)),
         None => {
@@ -800,58 +1057,184 @@ fn decide(m: &Machine, masks: &[u64], kept: Option<u8>) -> Option<Placement> {
                     2
                 }
             };
-            let at_home = m.lps.iter().any(|l| l.bit() & fast != 0 && l.cache == home);
-            let best = m.lps.iter().filter(|l| l.bit() & fast != 0 && !(vcache && at_home && l.cache != home)).min_by(|a, b| {
-                let order = if vcache { b.lp.cmp(&a.lp) } else { a.lp.cmp(&b.lp) };
+            let pool = if hf != 0 { hf } else { fast };
+            let best = m.lps.iter().filter(|l| l.bit() & pool != 0).min_by(|a, b| {
                 tier(a)
                     .cmp(&tier(b))
-                    .then((a.cache != home).cmp(&(b.cache != home)))
                     .then(load(m.core(a.core)).total_cmp(&load(m.core(b.core))))
-                    .then(order)
+                    .then(b.sched.cmp(&a.sched))
+                    .then(b.lp.cmp(&a.lp))
             });
             match best {
                 None => (0, 0),
-                Some(l) => match tier(l) {
-                    0 => (m.core(l.core), m.core(l.core)),
-                    1 => (m.core(l.core) & !pinned, m.core(l.core)),
-                    // Under the V-Cache, on the title's own core: the rest
-                    // of ours kept off it all the same.
-                    _ if vcache => (m.core(l.core), m.core(l.core)),
-                    // On the title's own processors: its threads there are
-                    // not kept off, so ours are not either.
-                    _ => (m.core(l.core), 0),
-                },
+                Some(l) if tier(l) == 1 => (m.core(l.core) & !pinned, m.core(l.core)),
+                Some(l) => (m.core(l.core), m.core(l.core)),
             }
         }
     };
     let free = all & !pinned & !taken;
-    let slow = all & !fast;
     let least = (m.lps.len() / 8).max(2) as u32;
-    let home_bits = m.under(home);
-    let narrow = |set: u64| if (set & home_bits).count_ones() >= least { set & home_bits } else { set };
-    if vcache {
-        let there = |kind: u64| {
-            if (free & kind & home_bits).count_ones() >= least { free & kind & home_bits } else { home_bits & kind & !taken }
-        };
-        return Some(Placement { submit, lists: there(all), helpers: there(fast), home });
-    }
-    let lists = if (free & slow).count_ones() >= least {
-        narrow(free & slow)
-    } else if free.count_ones() >= least {
-        narrow(free)
-    } else if taken != 0 {
+    let enough = |set: u64| set.count_ones() >= least;
+    let lists = if enough(free & hb) {
+        free & hb
+    } else if enough(free & m.slower_domains()) {
+        free & m.slower_domains()
+    } else if hb & !taken != 0 {
+        hb & !taken
+    } else {
         all & !taken
-    } else {
-        0
     };
-    let helpers = if (free & fast).count_ones() >= least {
-        narrow(free & fast)
-    } else if taken != 0 {
+    let helpers = if enough(free & hf) {
+        free & hf
+    } else if hf & !taken != 0 {
+        hf & !taken
+    } else {
         fast & !taken
-    } else {
-        0
     };
-    Some(Placement { submit, lists, helpers, home })
+    Some(Placement { submit, lists, helpers, background, home })
+}
+
+/// How busy a title thread must be (its processor time over the time
+/// measured) to count: below this it is quiet and goes elsewhere.
+const QUIET: f32 = 0.03;
+/// How busy a quiet thread placed elsewhere must become to be brought home
+/// again ([`refine_moves`]).
+const BUSY: f32 = 0.10;
+
+/// The title's threads placed by how busy each was ([`refine_title`]):
+/// `threads` is each one's processors now (after the remap, not refined)
+/// and its share of processor time over the time measured. The busiest are
+/// put at home, on the home fast processors the title has, as many as fit
+/// (an SMT processor counted as 0.6 of a core's work, else 0.9); the quiet
+/// ones (below [`QUIET`]) and those that do not fit elsewhere: the other
+/// domains and the slower cores. A thread already where it goes keeps its
+/// processors; a thread pinned to one keeps one. Each: whether it is at home
+/// and its processors (`None` where nothing would change: a small machine,
+/// or no elsewhere, as an eight-core Ryzen with one cache).
+fn refine(m: &Machine, threads: &[(u64, f32)]) -> Option<Vec<(bool, u64)>> {
+    if m.small() {
+        return None;
+    }
+    let all = m.all();
+    let hf = m.home_fast();
+    let used = threads.iter().fold(0, |u, t| u | t.0) & all;
+    let home = hf & used;
+    let away = all & !hf;
+    if home == 0 || away == 0 {
+        return None;
+    }
+    let smt = m.lps.len() > m.cores_in(all).len();
+    let room = home.count_ones() as f32 * if smt { 0.6 } else { 0.9 };
+    let mut by: Vec<usize> = (0..threads.len()).collect();
+    by.sort_by(|&a, &b| threads[b].1.total_cmp(&threads[a].1).then(a.cmp(&b)));
+    let mut sides = vec![false; threads.len()];
+    let mut filled = 0.0;
+    for &i in &by {
+        let busy = threads[i].1;
+        if busy >= QUIET && filled + busy <= room {
+            sides[i] = true;
+            filled += busy;
+        }
+    }
+    // One thread pinned to one processor keeps one: the least used of its side.
+    let mut ones = [0u32; 64];
+    let mut one = |set: u64| -> u64 {
+        let Some(p) = (0..64).filter(|&p| set >> p & 1 != 0).min_by_key(|&p| (ones[p], std::cmp::Reverse(p))) else {
+            return 0;
+        };
+        ones[p] += 1;
+        1 << p
+    };
+    let out = threads
+        .iter()
+        .zip(&sides)
+        .map(|(&(mask, _), &at_home)| {
+            let mask = mask & all;
+            let (side, other) = if at_home { (home, away) } else { (away, home) };
+            let given = if mask != 0 && mask & other == 0 {
+                mask
+            } else if mask.count_ones() == 1 {
+                one(side)
+            } else if mask & side != 0 && !at_home {
+                mask & side
+            } else {
+                side
+            };
+            (at_home, given)
+        })
+        .collect();
+    Some(out)
+}
+
+/// Whether a refinement `now` is worth placing the title's threads again
+/// against what they had (`was`, `None` before the first): the first always;
+/// later, where a thread moves home that has become busy ([`BUSY`]), or moves
+/// away having become quiet ([`QUIET`]). Small swings stay where they are.
+fn refine_moves(was: &[Option<bool>], now: &[(bool, u64)], busy: &[f32]) -> bool {
+    if was.iter().all(Option::is_none) {
+        return !now.is_empty();
+    }
+    now.iter().zip(was).zip(busy).any(|((n, w), &b)| match w {
+        None => true,
+        Some(at) if *at == n.0 => false,
+        Some(_) if n.0 => b >= BUSY,
+        Some(_) => b < QUIET,
+    })
+}
+
+/// `victory-hle`'s measured placing of the title's threads ([`refine`]):
+/// `threads` is each one's processors after the remap and its busy share,
+/// `was` where each was put last (`None`: not by this). `None`: leave them
+/// (not placing, nothing to do, or no change worth it); else each one's side
+/// (home or not) and processors.
+pub fn refine_title(threads: &[(usize, f32)], was: &[Option<bool>]) -> Option<Vec<(bool, usize)>> {
+    if !placing() {
+        return None;
+    }
+    let m = Machine::here();
+    let given: Vec<(u64, f32)> = threads.iter().map(|&(k, b)| (k as u64, b)).collect();
+    let now = refine(m, &given)?;
+    let busy: Vec<f32> = threads.iter().map(|t| t.1).collect();
+    if !refine_moves(was, &now, &busy) {
+        return None;
+    }
+    let home = now.iter().filter(|n| n.0).count();
+    tracing::info!(
+        machine = %m.describe(),
+        threads = now.len(),
+        home,
+        busy_home = %format_args!("{:.2}", now.iter().zip(&busy).filter(|(n, _)| n.0).map(|(_, b)| b).sum::<f32>()),
+        busy_away = %format_args!("{:.2}", now.iter().zip(&busy).filter(|(n, _)| !n.0).map(|(_, b)| b).sum::<f32>()),
+        "the title's threads placed by their processor time: the busiest at home, the quiet ones elsewhere"
+    );
+    Some(now.into_iter().map(|(h, k)| (h, k as usize)).collect())
+}
+
+/// The title's processors in the order `victory-hle` maps its 0-13 onto
+/// ([`Machine::order`], those the process may run on), and how many are of
+/// the fastest kind.
+pub fn title_order() -> (Vec<u8>, usize) {
+    let m = Machine::here();
+    (m.order(), m.fast().count_ones() as usize)
+}
+
+/// Whether our threads, and the title's beside them, are placed now
+/// ([`placing`]).
+pub fn placing_title() -> bool {
+    placing()
+}
+
+/// How many list translators run where none is asked for
+/// (`VICTORY_THIN_THREADS`): half the logical processors, two to eight; on a
+/// small machine ([`Machine::small`]), where the title's 14 processors cover
+/// every one, a quarter, two at least.
+pub(crate) fn list_workers() -> usize {
+    let n = Machine::here().lps.len().max(1);
+    list_workers_for(n)
+}
+
+fn list_workers_for(n: usize) -> usize {
+    if n < SMALL { (n / 4).max(2) } else { (n / 2).clamp(2, 8) }
 }
 
 /// What one of our threads is, for [`decide`].
@@ -875,55 +1258,34 @@ static DECIDED: std::sync::Mutex<Option<Placement>> = std::sync::Mutex::new(None
 /// process is on one half of a V-Cache processor ([`place_process`], which
 /// places them itself). In a diagnostics build `VICTORY_AB` can name
 /// `VICTORY_PLACE_OURS` to turn it off and on while the title runs; there is
-/// no other switch.
+/// no other switch (`VICTORY_PLACE_OURS=0` turns it off for the run).
 fn placing() -> bool {
     let placed = PLACED.load(std::sync::atomic::Ordering::Acquire);
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_PLACE_OURS") {
         return on && !placed;
     }
-    !placed
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !placed && *ON.get_or_init(|| std::env::var_os("VICTORY_PLACE_OURS").is_none_or(|v| v != "0"))
 }
 
-/// The logical processors of one fast core (both SMT siblings, the last fast
-/// core) that `victory-hle` keeps the title's threads off, so that [`decide`]
-/// finds that core free and gives it to the submitting thread alone; none
-/// where the title leaves a fast core free by itself ([`free_core_mask`]), or
-/// where our threads are not placed ([`placing`]: a diagnostics run's
-/// `VICTORY_AB` naming `VICTORY_PLACE_OURS` turns this off with the rest).
+/// The logical processors of the core `victory-hle` keeps the title's threads
+/// off, so that [`decide`] finds it free and gives it to the submitting thread
+/// alone ([`Machine::kept_off_title`]); none where our threads are not placed
+/// ([`placing`]: a diagnostics run's `VICTORY_AB` naming `VICTORY_PLACE_OURS`
+/// turns this off with the rest).
 ///
-/// Why: where the title's processors cover every fast one, `decide` could only
-/// put the submitting thread on a fast core beside title threads. On a Ryzen
-/// AI 9 HX 370 (fast 0-7, the title's 0-7 and 0-13 there) it was on 6-7 and
-/// stood ready for a processor 23 % of the time (1-4 ms at a time, about 107
-/// times a frame) while 0-5 were 45 % idle (WPR trace, 2026-12-03). With the
-/// title kept off 6-7, in-run A/B of 20 s phases (four pairs in the world,
-/// about 6,300 draws a frame): median 43.7-44.9 ms against 48.6-49.7, p90
-/// 54.2-55.5 against 60.0-64.1.
+/// Why: where the title's processors cover every fast one at home, [`decide`]
+/// could only put the submitting thread on a fast core beside title threads.
+/// On a Ryzen AI 9 HX 370 (fast 0-7, the title's 0-7 and 0-13 there) it was on
+/// 6-7 and stood ready for a processor 23 % of the time (1-4 ms at a time,
+/// about 107 times a frame) while 0-5 were 45 % idle (WPR trace, 2026-12-03).
+/// With the title kept off 6-7, in-run A/B of 20 s phases (four pairs in the
+/// world, about 6,300 draws a frame): median 43.7-44.9 ms against 48.6-49.7,
+/// p90 54.2-55.5 against 60.0-64.1.
 pub fn submit_free_core() -> usize {
-    if placing() { free_core_mask(Machine::here()) } else { 0 }
-}
-
-/// How many of its processors the title pins its threads to: its 0-13, which
-/// `victory-hle` maps onto the host's fastest first.
-const TITLE_PROCESSORS: u32 = 14;
-
-/// The last fast core's logical processors where the title's processors
-/// cover every fast one (no more than [`TITLE_PROCESSORS`] of them) and there
-/// are four fast cores or more, so that it keeps three; none otherwise (an
-/// i9-13900K or an eight-core Ryzen: the title leaves a fast core free).
-fn free_core_mask(m: &Machine) -> usize {
-    let fast = m.fast();
-    let mut cores: Vec<u8> = m.lps.iter().filter(|l| l.bit() & fast != 0).map(|l| l.core).collect();
-    cores.sort_unstable();
-    cores.dedup();
-    if fast.count_ones() > TITLE_PROCESSORS || cores.len() < 4 {
-        return 0;
-    }
-    let Some(last) = m.lps.iter().filter(|l| l.bit() & fast != 0).max_by_key(|l| l.lp) else {
-        return 0;
-    };
-    m.core(last.core) as usize
+    static KEPT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if placing() { *KEPT.get_or_init(|| Machine::here().kept_off_title()) as usize } else { 0 }
 }
 
 /// A thread of the title's was given the logical processors `mask` of group
@@ -942,8 +1304,9 @@ pub fn title_affinity(mask: usize, group: u16) {
     place();
 }
 
-/// The title's threads were placed again (`victory-hle`, a change of
-/// `VICTORY_TITLE_SLOW_SPREAD` in an A/B run): `masks` is what each has now.
+/// The title's threads were placed again (`victory-hle`: a change of
+/// `VICTORY_TITLE_SLOW_SPREAD` or `VICTORY_PLACE_OURS` in an A/B run, or by
+/// their processor time, [`refine_title`]): `masks` is what each has now.
 pub fn title_affinities_again(masks: &[usize]) {
     let mut now: Vec<u64> = masks.iter().filter(|&&m| m != 0).map(|&m| m as u64).collect();
     now.sort_unstable();
@@ -1058,12 +1421,15 @@ fn place() {
         Some(p) => tracing::info!(
             machine = %m.describe(),
             title = %format_args!("{pinned} ({})", pins.join(" ")),
-            home_cache = p.home,
+            home = %processors(m.home_bits()),
+            kept_off_title = %at(m.kept_off_title()),
+            small = m.small(),
             submit = %format_args!("{} ({})", if kept.is_some() { "its own core".to_string() } else { at(p.submit) }, count(|r| *r == Role::Submit)),
             lists = %format_args!("{} ({})", at(p.lists), count(|r| *r == Role::List)),
             helpers = %format_args!("{} ({})", at(p.helpers), count(|r| matches!(r, Role::Helper(_)))),
+            background = %at(p.background),
             failed,
-            "our threads placed beside the title's (threads so far in brackets; a diagnostics run can turn it off with VICTORY_AB naming VICTORY_PLACE_OURS)"
+            "our threads placed beside the title's (threads so far in brackets; VICTORY_PLACE_OURS=0, or a diagnostics run's VICTORY_AB naming it, turns it off)"
         ),
         None => tracing::info!(
             machine = %m.describe(),
@@ -1074,6 +1440,125 @@ fn place() {
             "our threads placed as before, not beside the title's"
         ),
     }
+}
+
+/// Background threads of ours that asked ([`keep_off_the_frames_cores`]),
+/// by thread id: [`sweep_background`] places them again when the background
+/// set changes.
+static BACKGROUND: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// The background set now ([`Machine::background`]), where our threads are
+/// placed and the process is not on one half (`VICTORY_CACHE_CORES=1` places
+/// its background itself); none otherwise.
+fn background_now() -> u64 {
+    if placed().is_some() || !placing() { 0 } else { Machine::here().background() }
+}
+
+/// Threads not started through [`keep_off_the_frames_cores`] that are
+/// background all the same, by the start of their names: the runtime's
+/// compiles ("D3D ... Background ..."), our log writer, keep RAM and the
+/// trackers that only write to the log.
+fn background_by_name(name: &str) -> bool {
+    const NAMES: [&str; 9] = [
+        "victory-log",
+        "keep ram",
+        "victory-process-memory",
+        "victory-compile-memory",
+        "victory-cpu-log",
+        "victory-card-pools-report",
+        "shader cache prune",
+        "victory-library-trim",
+        "victory-pipelines-save",
+    ];
+    (name.starts_with("D3D") && name.to_lowercase().contains("background")) || NAMES.iter().any(|n| name.starts_with(n))
+}
+
+/// Every 2 s ([`start_background_sweep`]): the background threads of the
+/// process (those that asked and those named so) on the background set,
+/// each once until the set changes; all of them let go where it becomes none.
+fn sweep_background(applied: &mut std::collections::HashMap<u32, u64>) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+        THREAD_SET_LIMITED_INFORMATION,
+    };
+    let set = background_now();
+    let ids = Machine::here().ids(set);
+    let asked = BACKGROUND.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut seen = Vec::new();
+    let mut moved = 0usize;
+    // SAFETY: a snapshot of our own, walked with a sized entry; handles opened here are closed, names freed as asked.
+    unsafe {
+        let own = GetCurrentProcessId();
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut entry = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+        let mut more = Thread32First(snapshot, &mut entry) != 0;
+        while more {
+            let id = entry.th32ThreadID;
+            if entry.th32OwnerProcessID == own && applied.get(&id) != Some(&set) {
+                let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION, 0, id);
+                if !thread.is_null() {
+                    let mut wanted = asked.contains(&id);
+                    if !wanted {
+                        let mut name = std::ptr::null_mut();
+                        if GetThreadDescription(thread, &mut name) >= 0 && !name.is_null() {
+                            let len = (0..).take_while(|&i| *name.add(i) != 0).count();
+                            wanted = background_by_name(&String::from_utf16_lossy(std::slice::from_raw_parts(name, len)));
+                            LocalFree(name.cast());
+                        }
+                    }
+                    // (One not wanted is not looked at again until the set changes.)
+                    if !wanted || select(thread as usize, &ids) {
+                        moved += usize::from(wanted);
+                        applied.insert(id, set);
+                    }
+                    CloseHandle(thread);
+                }
+            }
+            if entry.th32OwnerProcessID == own {
+                seen.push(id);
+            }
+            more = Thread32Next(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    applied.retain(|id, _| seen.contains(id));
+    BACKGROUND.lock().unwrap_or_else(|e| e.into_inner()).retain(|id| seen.contains(id));
+    if moved > 0 {
+        tracing::debug!(threads = moved, on = %processors(set), "background threads placed (none: let go)");
+    }
+}
+
+/// Starts [`sweep_background`] once, where the process is not on one half.
+fn start_background_sweep() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let m = Machine::here();
+        tracing::info!(
+            machine = %m.describe(),
+            home = %processors(m.home_bits()),
+            background = %processors(m.background()),
+            kept_off_title = %processors(m.kept_off_title()),
+            small = m.small(),
+            "thread placement: home domain, background set, the core kept off the title for the submitting thread"
+        );
+        let started = std::thread::Builder::new().name("victory-cores".to_owned()).spawn(|| {
+            let mut applied = std::collections::HashMap::new();
+            loop {
+                sweep_background(&mut applied);
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
+        if let Err(error) = started {
+            tracing::warn!(%error, "background threads are not placed");
+        }
+    });
 }
 
 /// Whether the threads the submitting thread waits for run at its priority
@@ -1267,163 +1752,322 @@ mod tests {
 
     const MB: u32 = 1 << 20;
 
-    /// i9-13900K: eight fast cores with two logical processors each (0-15),
-    /// sixteen slow ones (16-31), one cache. The title has 0-13: the
-    /// submitting thread on the fast core it leaves, the translators on the
-    /// slow cores, the helpers on the fast cores but the submitting thread's.
-    #[test]
-    fn on_a_hybrid_the_submitting_thread_gets_the_free_fast_core_and_the_lists_the_slow_ones() {
+    /// A machine of parts, numbered as Windows does (a core's SMT siblings
+    /// next to each other, the parts one after another): each part is that
+    /// many cores of that many logical processors, that efficiency class and
+    /// that last-level cache (an index into `caches`, the bytes of each; none:
+    /// under none, a low-power core).
+    fn chip(parts: &[(u8, u8, u8, Option<usize>)], caches: &[u32]) -> Machine {
         let mut sets = Vec::new();
-        for lp in 0..32u8 {
-            let (class, core) = if lp < 16 { (1, lp / 2) } else { (0, lp - 8) };
-            sets.push((256 + u32::from(lp), class, lp, core));
+        let mut under = vec![0usize; caches.len()];
+        let (mut lp, mut core) = (0u8, 0u8);
+        for &(cores, smt, class, cache) in parts {
+            for _ in 0..cores {
+                for _ in 0..smt {
+                    sets.push((256 + u32::from(lp), class, lp, core));
+                    if let Some(c) = cache {
+                        under[c] |= 1 << lp;
+                    }
+                    lp += 1;
+                }
+                core += 1;
+            }
         }
-        let m = Machine::of(&sets, &[(0xffff_ffff, 36 * MB)]);
-        let p = decide(&m, &TITLE, None).unwrap();
-        assert_eq!(p.submit, 0xc000);
-        assert_eq!(p.lists, 0xffff_0000);
-        assert_eq!(p.helpers, 0x3fff);
-        assert_eq!(processors(p.submit), "14-15");
-        // Before the title pins anything, and with masks of every processor:
-        // nothing decided.
-        assert_eq!(decide(&m, &[], None), None);
-        assert_eq!(decide(&m, &[0xffff_ffff, u64::MAX], None), None);
+        let masks: Vec<(usize, u32)> = under.into_iter().zip(caches.iter().copied()).collect();
+        Machine::of(&sets, &masks)
     }
 
-    /// Ryzen AI 9 HX 370: four fast cores (0-7) and eight slow ones (8-23),
-    /// SMT. The title's 0-7 are every fast processor: the submitting thread
-    /// would share a core with its threads, so they are kept off the last
-    /// fast core (6-7), which is then its alone. Where the title leaves a
-    /// fast core free, or would keep fewer than three, nothing is kept.
-    #[test]
-    fn with_the_title_on_every_fast_core_one_is_kept_free_for_the_submitting_thread() {
-        let m = machine(12, 2, |c| u8::from(c < 4), |c| usize::from(c >= 4), &[16 * MB, 8 * MB]);
-        assert_eq!(free_core_mask(&m), 0xc0);
-        // Six cores alike with SMT (12 processors, all the title's): the last.
-        assert_eq!(free_core_mask(&machine(6, 2, |_| 0, |_| 0, &[32 * MB])), 0xc00);
-        // Eight cores alike with SMT (16 processors, as an i9-13900K's fast
-        // ones): the title's 0-13 leave 14-15, nothing kept.
-        assert_eq!(free_core_mask(&machine(8, 2, |_| 0, |_| 0, &[32 * MB])), 0);
-        // Three fast cores: nothing kept.
-        assert_eq!(free_core_mask(&machine(10, 2, |c| u8::from(c < 3), |_| 0, &[8 * MB])), 0);
-        assert_eq!(decide(&m, &TITLE, None).unwrap().submit, 0xc0);
-        let off = free_core_mask(&m) as u64;
-        let kept: Vec<u64> = TITLE.iter().map(|k| if k & !off != 0 { k & !off } else { *k }).collect();
-        assert!(kept.iter().all(|k| k & off == 0));
-        let p = decide(&m, &kept, None).unwrap();
-        // (Its caches, 16 and 8 MB, count as V-Cache: the helpers stay as
-        // they were, as in the run.)
-        assert_eq!((p.submit, p.helpers), (0xc0, 0));
-        // One fast core only: nothing kept from the title.
-        let m = machine(4, 2, |c| u8::from(c < 1), |_| 0, &[8 * MB]);
-        assert_eq!(free_core_mask(&m), 0);
+    /// The title's masks as `victory-hle` gives them on `m`: its processor
+    /// `i` as the `i`-th of [`Machine::order`] (bits past it as they are),
+    /// off the core kept for the submitting thread unless that leaves none.
+    fn title_on(m: &Machine) -> Vec<u64> {
+        let order = m.order();
+        let off = m.kept_off_title();
+        TITLE
+            .iter()
+            .map(|&k| {
+                let mapped = (0..64).filter(|i| k >> i & 1 != 0).fold(0u64, |out, i| {
+                    let to = order.get(i).map_or(i, |&p| usize::from(p));
+                    if to < 64 { out | 1 << to } else { out }
+                });
+                if mapped & !off != 0 { mapped & !off } else { mapped }
+            })
+            .collect()
     }
 
-    /// Ryzen 9 7950X3D: two caches of eight cores with SMT, the larger on
-    /// the first (0-15). The title has 0-13: the submitting thread on the
-    /// free core under the larger cache, the rest of ours there too, on the
-    /// title's cores (the other CCD is too far for what the frame waits for).
-    #[test]
-    fn on_a_v_cache_part_ours_stay_under_the_titles_cache() {
-        let m = machine(16, 2, |_| 0, |c| usize::from(c >= 8), &[96 * MB, 32 * MB]);
-        let p = decide(&m, &TITLE, None).unwrap();
-        assert_eq!((p.home, p.submit), (0, 0xc000));
-        assert_eq!(p.lists, 0x3fff);
-        assert_eq!(p.helpers, 0x3fff);
-        // A title that pins only 0-7: the submitting thread on the last free
-        // core under its cache, the rest of that cache ours.
-        let p = decide(&m, &[0xff], None).unwrap();
-        assert_eq!(p.submit, 0xc000);
-        assert_eq!(p.lists, 0x3f00);
-        // With a core of its own (`VICTORY_CACHE_CORES=1` or
-        // `VICTORY_SUBMIT_CORE_ALONE=1`), the submitting thread is left
-        // there and ours kept off it.
-        let p = decide(&m, &TITLE, Some(7)).unwrap();
-        assert_eq!(p.submit, 0);
-        assert_eq!(p.lists, 0x3fff);
+    /// Where ours go on `m` with the title as `victory-hle` gives it:
+    /// (kept off the title, submit, lists, helpers, background), as
+    /// processor lists ("none" where left as before).
+    fn placed_on(m: &Machine) -> [String; 5] {
+        let p = decide(m, &title_on(m), None).unwrap_or_default();
+        [m.kept_off_title(), p.submit, p.lists, p.helpers, m.background()].map(processors)
     }
 
-    /// Ryzen 9 7950X: two caches alike. The submitting thread on the free
-    /// core under the title's, ours on the other CCD, where all is free.
+    /// Eight cores with SMT under one cache (a 5800X, 7700X, 9700X,
+    /// 5800X3D/7800X3D/9800X3D, 10700K): the title's 0-13 leave the last
+    /// core, the submitting thread's; ours on the title's, nothing kept off
+    /// it, no background set, nothing to refine. As before this model.
     #[test]
-    fn on_two_caches_alike_ours_go_to_the_free_ccd() {
-        let m = machine(16, 2, |_| 0, |c| usize::from(c >= 8), &[32 * MB, 32 * MB]);
-        let p = decide(&m, &TITLE, None).unwrap();
-        assert_eq!((p.home, p.submit), (0, 0xc000));
-        assert_eq!(p.lists, 0xffff_0000);
-        assert_eq!(p.helpers, 0xffff_0000);
-    }
-
-    /// The Ryzen 9 7900X3D here: two caches of six cores with SMT, the
-    /// larger on 0-11; the title gives its threads 0xff, 0x1f00, 0x2000 and
-    /// 0x3fff (and all 24, and none; log of 2026-12-03). Nothing is free
-    /// under its cache, and ours stay there all the same: the submitting
-    /// thread on the last of the cores the title loads least (its pool of
-    /// 0-7), the rest of ours on the others there.
-    #[test]
-    fn on_this_ryzen_ours_stay_on_the_v_cache_ccd_beside_the_title() {
-        let m = machine(12, 2, |_| 0, |c| usize::from(c >= 6), &[96 * MB, 32 * MB]);
-        let p = decide(&m, &[0xff_ffff, 0, 0x3fff, 0x1f00, 0xff, 0x2000], None).unwrap();
-        assert_eq!(p.home, 0);
-        assert_eq!(processors(p.submit), "6-7");
-        assert_eq!(processors(p.lists), "0-5,8-11");
-        assert_eq!(processors(p.helpers), "0-5,8-11");
-        assert_eq!(m.describe(), "24 logical processors on 12 cores (SMT), one class, caches 0-11 96 MB, 12-23 32 MB");
-    }
-
-    /// An eight-core Ryzen with SMT and one cache: the title has seven
-    /// cores, the submitting thread the eighth, ours anywhere but there.
-    #[test]
-    fn on_eight_cores_the_submitting_thread_has_the_one_the_title_leaves() {
-        let m = machine(8, 2, |_| 0, |_| 0, &[32 * MB]);
-        let p = decide(&m, &TITLE, None).unwrap();
-        assert_eq!(p.submit, 0xc000);
-        assert_eq!(p.lists, 0x3fff);
-        assert_eq!(p.helpers, 0x3fff);
+    fn eight_cores_one_cache() {
+        let m = machine(8, 2, |_| 0, |_| 0, &[96 * MB]);
+        assert!(!m.small());
+        assert_eq!(processors(m.home_bits()), "0-15");
+        assert_eq!(placed_on(&m), ["none", "14-15", "0-13", "0-13", "none"].map(String::from));
         // A title thread on one sibling only: the submitting thread on the
         // other where no core is wholly free.
         let p = decide(&m, &[0x7fff], None).unwrap();
-        assert_eq!(p.submit, 0x8000);
-        assert_eq!(p.lists, 0x3fff);
+        assert_eq!((p.submit, p.lists), (0x8000, 0x3fff));
+        // Before the title pins anything, and with masks of every processor:
+        // nothing decided.
+        assert_eq!(decide(&m, &[], None), None);
+        assert_eq!(decide(&m, &[0xffff, u64::MAX], None), None);
+        let busy: Vec<(u64, f32)> = title_on(&m).iter().map(|&k| (k, 0.5)).collect();
+        assert_eq!(refine(&m, &busy), None);
     }
 
-    /// Four cores without SMT: the console's masks cover all four (nothing
-    /// pinned); a title on three of them leaves the fourth to the submitting
-    /// thread; one on all four puts it on the core loaded least, and ours
-    /// stay as before.
+    /// Two CCDs alike with SMT (a 5950X, 7950X, 9950X): home is the first,
+    /// where the title's 0-13 leave a core; ours beside the title there, the
+    /// background on the other CCD (before: lists and helpers on the other).
     #[test]
-    fn on_four_cores_without_smt_the_least_loaded_core_is_taken() {
-        let m = machine(4, 1, |_| 0, |_| 0, &[8 * MB]);
-        assert_eq!(decide(&m, &TITLE, None), None);
-        let p = decide(&m, &[0b0111], None).unwrap();
-        assert_eq!((p.submit, p.lists, p.helpers), (0b1000, 0b0111, 0b0111));
-        // 0 and 1 share a pool of two, 2 and 3 another, 3 has a thread of its own.
-        let p = decide(&m, &[0b0011, 0b1100, 0b1000], None).unwrap();
-        assert_eq!((p.submit, p.lists, p.helpers), (0b0001, 0, 0));
+    fn two_ccds_alike() {
+        let m = machine(16, 2, |_| 0, |c| usize::from(c >= 8), &[32 * MB, 32 * MB]);
+        assert_eq!(m.home(), Some(0));
+        assert_eq!(placed_on(&m), ["none", "14-15", "0-13", "0-13", "16-31"].map(String::from));
     }
 
-    /// Core Ultra 7 265K: fast cores 0, 1, 6-9, 18 and 19, no SMT. With
-    /// `victory-hle`'s remap the title's 0-13 are the eight fast cores and
-    /// six slow ones: no fast core is left, so the submitting thread goes on
-    /// the fast one the title loads least and ours to the six slow ones left;
-    /// with `VICTORY_TITLE_SLOW_SPREAD=1` its pools have every slow core, and
-    /// the translators are left where they were.
+    /// Two CCDs with 3D V-Cache on the first (a 7950X3D, 9950X3D): as before,
+    /// all of ours under the larger cache; the background on the other CCD.
+    /// A title on 0-7 only leaves room at home: ours there, off its cores.
     #[test]
-    fn after_the_remap_on_a_hybrid_without_smt() {
+    fn two_v_cache_ccds_of_eight() {
+        let m = machine(16, 2, |_| 0, |c| usize::from(c >= 8), &[96 * MB, 32 * MB]);
+        assert_eq!(m.home(), Some(0));
+        assert_eq!(placed_on(&m), ["none", "14-15", "0-13", "0-13", "16-31"].map(String::from));
+        let p = decide(&m, &[0xff], None).unwrap();
+        assert_eq!((p.submit, p.lists, p.helpers), (0xc000, 0x3f00, 0x3f00));
+        // With a core of its own (`VICTORY_CACHE_CORES=1` or
+        // `VICTORY_SUBMIT_CORE_ALONE=1`), the submitting thread is left
+        // there and ours kept off it.
+        let p = decide(&m, &title_on(&m), Some(7)).unwrap();
+        assert_eq!((p.submit, p.lists), (0, 0x3fff));
+    }
+
+    /// The Ryzen 9 7900X3D: two caches of six cores with SMT, the larger on
+    /// 0-11. The title's 0-13 cover the V-Cache CCD: its last core (10-11) is
+    /// kept off them for the submitting thread, ours on the rest of that CCD
+    /// beside the title (before: the submitting thread on 6-7 among the
+    /// title's busiest, ours on 0-5 and 8-11), the background on the other.
+    #[test]
+    fn two_v_cache_ccds_of_six() {
+        let m = machine(12, 2, |_| 0, |c| usize::from(c >= 6), &[96 * MB, 32 * MB]);
+        assert_eq!(placed_on(&m), ["10-11", "10-11", "0-9", "0-9", "12-23"].map(String::from));
+        assert_eq!(m.describe(), "24 logical processors on 12 cores (SMT), one class, caches 0-11 96 MB, 12-23 32 MB");
+        // The title's own log of that day (all 24, none, and its masks):
+        // the same.
+        let p = decide(&m, &[0xff_ffff, 0, 0x33ff, 0x1300, 0xff, 0x2000], None).unwrap();
+        assert_eq!((processors(p.submit), processors(p.lists)), ("10-11".into(), "0-9".into()));
+    }
+
+    /// Six cores with SMT under one cache (a 5600X, 7600X, i5-11400,
+    /// i5-12400): small. Nothing kept off the title, nothing narrowed (before:
+    /// the submitting thread alone on the core the title loaded least).
+    #[test]
+    fn six_cores() {
+        let m = machine(6, 2, |_| 0, |_| 0, &[32 * MB]);
+        assert!(m.small());
+        assert_eq!(placed_on(&m), ["none"; 5].map(String::from));
+        assert_eq!(refine(&m, &[(0xff, 0.9)]), None);
+        // Zen 2 with two caches of three cores (a 3600): small all the same.
+        let m = machine(6, 2, |_| 0, |c| usize::from(c >= 3), &[16 * MB, 16 * MB]);
+        assert_eq!(placed_on(&m), ["none"; 5].map(String::from));
+    }
+
+    /// Four cores, with SMT (an i7-7700K, a 3300X, 8th to 10th generation U)
+    /// or without: the console's masks cover every processor, nothing pinned.
+    #[test]
+    fn four_cores() {
+        for smt in [1, 2] {
+            let m = machine(4, smt, |_| 0, |_| 0, &[8 * MB]);
+            assert!(m.small());
+            assert_eq!(decide(&m, &title_on(&m), None), None);
+            assert_eq!(m.kept_off_title(), 0);
+        }
+    }
+
+    /// Zen 2 with two caches of four cores, SMT (a 3700X, 4800H): home is the
+    /// cache where the title's 0-13 leave a core (8-15), ours there; the
+    /// background under the other (before: ours on 0-13).
+    #[test]
+    fn zen_2_four_core_caches() {
+        for bytes in [16 * MB, 4 * MB] {
+            let m = machine(8, 2, |_| 0, |c| usize::from(c >= 4), &[bytes, bytes]);
+            assert_eq!(m.home(), Some(1));
+            assert_eq!(placed_on(&m), ["none", "14-15", "8-13", "8-13", "0-7"].map(String::from));
+        }
+    }
+
+    /// i9-12900K (and the 13900K's shape): eight P-cores with SMT, E-cores,
+    /// one cache. The submitting thread on the P-core the title leaves, the
+    /// translators on the E-cores under the same cache, the helpers on the
+    /// P-cores but the submitting thread's, the background on the E-cores.
+    #[test]
+    fn intel_hybrid_eight_p_cores() {
+        let m = chip(&[(8, 2, 1, Some(0)), (8, 1, 0, Some(0))], &[30 * MB]);
+        assert_eq!(placed_on(&m), ["none", "14-15", "16-23", "0-13", "16-23"].map(String::from));
+        let m = chip(&[(8, 2, 1, Some(0)), (16, 1, 0, Some(0))], &[36 * MB]);
+        assert_eq!(placed_on(&m), ["none", "14-15", "16-31", "0-13", "16-31"].map(String::from));
+    }
+
+    /// i5-13600K and i7-12700H: six P-cores with SMT (0-11), eight E-cores.
+    /// The title's 0-13 cover the P-cores: the last (10-11) is kept off them
+    /// for the submitting thread (as #60 did), the translators on the E-cores
+    /// the title leaves.
+    #[test]
+    fn intel_hybrid_six_p_cores() {
+        let m = chip(&[(6, 2, 1, Some(0)), (8, 1, 0, Some(0))], &[24 * MB]);
+        assert_eq!(placed_on(&m), ["10-11", "10-11", "14-19", "0-9", "12-19"].map(String::from));
+    }
+
+    /// Core Ultra 9 285K: eight P-cores without SMT among sixteen E-cores
+    /// (numbered as the 265K's: P at 0, 1, 6-9, 18, 19), one cache. The last
+    /// P-core is kept off the title for the submitting thread.
+    #[test]
+    fn intel_hybrid_without_smt() {
         let fast = [0u8, 1, 6, 7, 8, 9, 18, 19];
+        let m = machine(24, 1, |c| u8::from(fast.contains(&c)), |_| 0, &[36 * MB]);
+        assert_eq!(placed_on(&m), ["19", "19", "12-17,20-23", "0-1,6-9,18", "2-5,10-17,20-23"].map(String::from));
+        // The 265K's 20: the same.
         let m = machine(20, 1, |c| u8::from(fast.contains(&c)), |_| 0, &[30 * MB]);
-        // `remap_mask` of the console's masks there (victory-hle's tests).
-        let fast8 = 0b1100_0000_0011_1100_0011;
-        let remapped = [fast8, 0x43c, 0xc3c, 1 << 11, fast8 | 0xc3c];
-        let p = decide(&m, &remapped, None).unwrap();
-        assert_eq!(processors(p.lists), "12-17");
-        assert_eq!(p.submit.count_ones(), 1);
-        assert_ne!(p.submit & m.fast(), 0);
-        // `spread_mask`: the pools on every slow core.
-        let spread = [fast8, 0x3_fc3c, 0x3_fc3c, 1 << 11, 0xf_ffff];
-        let p = decide(&m, &spread, None).unwrap();
-        assert_eq!(p.lists, 0);
-        assert_eq!(p.helpers, 0);
+        assert_eq!(placed_on(&m), ["19", "19", "12-17", "0-1,6-9,18", "2-5,10-17"].map(String::from));
+    }
+
+    /// i7-1260P: four P-cores with SMT, eight E-cores (16): the last P-core
+    /// kept for the submitting thread, the translators on the two E-cores
+    /// left. i5-1235U (two P-cores, 12): small, the background on the E-cores.
+    #[test]
+    fn intel_hybrid_laptops() {
+        let m = chip(&[(4, 2, 1, Some(0)), (8, 1, 0, Some(0))], &[18 * MB]);
+        assert_eq!(placed_on(&m), ["6-7", "6-7", "14-15", "0-5", "8-15"].map(String::from));
+        let m = chip(&[(2, 2, 1, Some(0)), (8, 1, 0, Some(0))], &[12 * MB]);
+        assert!(m.small());
+        assert_eq!(placed_on(&m), ["none", "none", "none", "none", "4-11"].map(String::from));
+    }
+
+    /// Meteor Lake (Core Ultra 7 155H): six P-cores with SMT, eight E-cores
+    /// under the cache, two low-power E-cores under none. Lunar Lake (four
+    /// P-cores without SMT, four low-power E-cores under none): small.
+    #[test]
+    fn intel_meteor_and_lunar_lake() {
+        let m = chip(&[(6, 2, 2, Some(0)), (8, 1, 1, Some(0)), (2, 1, 0, None)], &[24 * MB]);
+        assert_eq!(processors(m.bare()), "20-21");
+        assert_eq!(m.order().last(), Some(&21));
+        assert_eq!(placed_on(&m), ["10-11", "10-11", "14-19", "0-9", "12-21"].map(String::from));
+        assert!(m.describe().ends_with("caches 0-19 24 MB, 20-21 none"));
+        let m = chip(&[(4, 1, 1, Some(0)), (4, 1, 0, None)], &[12 * MB]);
+        assert!(m.small());
+        assert_eq!(placed_on(&m), ["none", "none", "none", "none", "4-7"].map(String::from));
+    }
+
+    /// Ryzen AI 9 HX 370: four Zen 5 cores (0-7, 16 MB) and eight Zen 5c
+    /// (8-23, 8 MB), SMT. Home is the Zen 5 cache, by kind not by size; its
+    /// last core is kept off the title (#60's measured 6-7); the translators
+    /// and the background on the Zen 5c cache, the helpers on 0-5 (before
+    /// this model: all of ours stayed on the Zen 5 cores with the title).
+    #[test]
+    fn amd_hybrid_two_caches() {
+        let m = machine(12, 2, |c| u8::from(c < 4), |c| usize::from(c >= 4), &[16 * MB, 8 * MB]);
+        assert_eq!(m.home(), Some(0));
+        assert_eq!(placed_on(&m), ["6-7", "6-7", "14-23", "0-5", "8-23"].map(String::from));
+        // A Zen 5c cache larger than the Zen 5 one would change nothing.
+        let m = machine(12, 2, |c| u8::from(c < 4), |c| usize::from(c >= 4), &[16 * MB, 32 * MB]);
+        assert_eq!(m.home(), Some(0));
+    }
+
+    /// Ryzen AI 7 350: four Zen 5 and four Zen 5c cores with SMT under one
+    /// cache (16): the last Zen 5 core kept off the title, the translators on
+    /// the Zen 5c processors it leaves. Phoenix 2 (two Zen 4, four Zen 4c,
+    /// 12): small, the background on the Zen 4c cores.
+    #[test]
+    fn amd_hybrid_one_cache() {
+        let m = machine(8, 2, |c| u8::from(c < 4), |_| 0, &[16 * MB]);
+        assert_eq!(placed_on(&m), ["6-7", "6-7", "14-15", "0-5", "8-15"].map(String::from));
+        let m = machine(6, 2, |c| u8::from(c < 2), |_| 0, &[16 * MB]);
+        assert!(m.small());
+        assert_eq!(placed_on(&m), ["none", "none", "none", "none", "4-11"].map(String::from));
+    }
+
+    /// A process started on fewer processors is placed as a machine of those
+    /// alone: an eight-core Ryzen held to 12 or 8 is small.
+    #[test]
+    fn the_process_affinity_makes_the_machine() {
+        let m = machine(8, 2, |_| 0, |_| 0, &[96 * MB]).within(0xfff);
+        assert_eq!((m.lps.len(), m.small(), processors(m.all())), (12, true, "0-11".into()));
+        assert_eq!(m.order(), (0..12).collect::<Vec<u8>>());
+        let m = machine(8, 2, |_| 0, |_| 0, &[96 * MB]).within(0xff);
+        assert_eq!(m.lps.len(), 8);
+        // A mask of none of its processors, or none read: all of them.
+        assert_eq!(machine(8, 2, |_| 0, |_| 0, &[96 * MB]).within(0).lps.len(), 16);
+        assert_eq!(machine(2, 2, |_| 0, |_| 0, &[96 * MB]).within(0xf0).lps.len(), 4);
+        // No cache known: one of no size, the whole machine home.
+        let m = Machine::of(&[(256, 0, 0, 0), (257, 0, 1, 0)], &[]);
+        assert_eq!((m.home(), m.home_bits()), (Some(0), 0b11));
+    }
+
+    /// The title's threads by their processor time on a 7900X3D: the busiest
+    /// on the V-Cache CCD's processors the title has (0-9, room for 6.0 of
+    /// work), the quiet ones and those that do not fit on the other CCD; one
+    /// pinned to one processor keeps one.
+    #[test]
+    fn the_busiest_title_threads_go_home() {
+        let m = machine(12, 2, |_| 0, |c| usize::from(c >= 6), &[96 * MB, 32 * MB]);
+        let t = title_on(&m);
+        let (pool, other, one, wide) = (t[0], t[1], t[3], t[4]);
+        let mut threads: Vec<(u64, f32)> = (0..8).map(|_| (pool, 0.6)).collect();
+        threads.push((other, 0.9));
+        threads.push((one, 0.8));
+        threads.push((wide, 0.01));
+        threads.push((other, 0.02));
+        let r = refine(&m, &threads).unwrap();
+        let sides: Vec<bool> = r.iter().map(|s| s.0).collect();
+        // 0.9 and 0.8 first, then seven of the pool's 0.6 (5.9); the eighth
+        // would make 6.5.
+        assert_eq!(sides, [true, true, true, true, true, true, true, false, true, true, false, false]);
+        // The pool already at home keeps its processors; the one that does
+        // not fit goes to the other CCD.
+        assert_eq!(r[0].1, pool);
+        assert_eq!(processors(r[7].1), "12-23");
+        // The 8-12 pool's busy thread: all of home.
+        assert_eq!(processors(r[8].1), "0-9");
+        // The thread pinned to 13 (on the other CCD): one home processor.
+        assert_eq!(r[9].1.count_ones(), 1);
+        assert_ne!(r[9].1 & 0x3ff, 0);
+        // The quiet ones: their processors away from home.
+        assert_eq!(processors(r[10].1), "12-13");
+        assert_eq!(processors(r[11].1), "12");
+        // Once placed, small swings stay; a quiet thread that became busy
+        // comes home, a busy one that became quiet goes.
+        let was: Vec<Option<bool>> = sides.iter().map(|&s| Some(s)).collect();
+        let busy: Vec<f32> = threads.iter().map(|t| t.1).collect();
+        assert!(refine_moves(&[None; 12], &r, &busy));
+        assert!(!refine_moves(&was, &r, &busy));
+        let mut moved = r.clone();
+        moved[11].0 = true;
+        let mut b = busy.clone();
+        b[11] = 0.05;
+        assert!(!refine_moves(&was, &moved, &b));
+        b[11] = 0.3;
+        assert!(refine_moves(&was, &moved, &b));
+        moved[11].0 = false;
+        moved[0].0 = false;
+        b[0] = 0.2;
+        assert!(!refine_moves(&was, &moved, &b));
+        b[0] = 0.01;
+        assert!(refine_moves(&was, &moved, &b));
+    }
+
+    #[test]
+    fn list_workers_follow_the_processors() {
+        assert_eq!([4, 8, 12, 16, 24, 32].map(list_workers_for), [2, 2, 3, 8, 8, 8]);
     }
 
     #[test]
