@@ -383,6 +383,20 @@ pub(crate) fn line() {
 
 fn log() {
     static N: AtomicU64 = AtomicU64::new(0);
+    if crate::asked_for!("VICTORY_ALIAS_COPIES") {
+        let started = std::time::Instant::now();
+        let [buffers, buffers_again, windows, windows_again, both] = crate::inplace::alias_census(&crate::shadow::spans());
+        let mb = |pages: u64| pages * 64 / 1024;
+        tracing::info!(
+            "copies of aliased memory (VICTORY_ALIAS_COPIES): buffers' copies {} MB in sections, {} MB of them copied              again at another view of the same pages; windows' copies {} MB in sections, {} MB of them again at another              view; {} MB both a buffer's and a window's at different views ({} ms)",
+            mb(buffers),
+            mb(buffers_again),
+            mb(windows),
+            mb(windows_again),
+            mb(both),
+            started.elapsed().as_millis(),
+        );
+    }
     let started = std::time::Instant::now();
     let (working, private) = process_memory();
     let census = tally(committed_regions(), |at| at < HOST);

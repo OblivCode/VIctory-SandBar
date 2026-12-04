@@ -251,6 +251,8 @@ fn release_title_spare() -> bool {
         if *spare != 0 {
             // SAFETY: our own reservation, nothing in it.
             freed |= unsafe { VirtualFree(*spare as *mut c_void, 0, MEM_RELEASE) } != 0;
+            #[cfg(windows)]
+            victory_gpu::window::released(*spare);
             *spare = 0;
         }
     }

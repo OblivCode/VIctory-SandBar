@@ -10525,6 +10525,9 @@ impl Host {
         // anything below looks at the lists' steps by their index: a fill
         // made as before after all is a step put among them here.
         let mut card_copies = card_fills::gather(runs);
+        // `VICTORY_HWRT_TLAS_FRAMES`: the lists' TLAS builds and traces in
+        // the order they go to the card.
+        crate::hwrt::tlas_frames_submitted(runs.iter().map(|run| run.list.as_raw() as usize));
         next("submit: upscaling bookkeeping");
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation).
@@ -17134,6 +17137,13 @@ impl Meter {
                     crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
+                if crate::descriptor::host::written_since_on() {
+                    tracing::info!(
+                        "textures, the host copy against title memory (VICTORY_TEXTURE_WRITTEN_SINCE), since the start: {} askings answered by the write notices, {} of them told of a write since and read",
+                        crate::texture::UNCHANGED_TOLD[0].load(Ordering::Relaxed),
+                        crate::texture::UNCHANGED_TOLD[1].load(Ordering::Relaxed)
+                    );
+                }
                 // What the queue's room test (`crate::resource::room`) weighs.
                 if let Some([budget, used, blocks, buffers, targets, line, effective, filled]) =
                     crate::resource::room_terms(host().and_then(|h| h.video_memory()))

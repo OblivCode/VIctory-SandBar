@@ -1103,6 +1103,48 @@ pub(crate) fn aliased_section_pages(start: usize, len: usize) -> Option<(usize, 
     Some((section, section_bytes, pages))
 }
 
+/// Of the copies `spans` names (start, bytes, a window outside buffers), what
+/// is copied more than once because two views show the same pages (an alias):
+/// `[pages of buffers' copies in sections, of them copied again at another
+/// address, the same for windows, pages a window and a buffer both copy at
+/// different addresses]`, each in 64 KiB pages. A page copied twice at one
+/// address (a buffer inside another) is not counted: only another address
+/// showing the same section page is.
+pub(crate) fn alias_census(spans: &[(u64, u64, bool)]) -> [u64; 5] {
+    use std::collections::HashMap;
+    let v = views();
+    // Section page -> (addresses its buffers' copies show it at, its windows').
+    let mut seen: HashMap<(usize, u64), (Vec<usize>, Vec<usize>)> = HashMap::new();
+    let mut out = [0u64; 5];
+    for &(start, len, window) in spans {
+        let (start, len) = (start as usize, len as usize);
+        let page_end = start.saturating_add(len).next_multiple_of(K64);
+        let mut at = start & !(K64 - 1);
+        while at < page_end {
+            if let Some((&base, &(bytes, section, offset))) = v.views.range(..=at).next_back()
+                && at < base + bytes
+            {
+                let key = (section, offset + (at - base) as u64);
+                let entry = seen.entry(key).or_default();
+                let list = if window { &mut entry.1 } else { &mut entry.0 };
+                if !list.contains(&at) {
+                    list.push(at);
+                }
+                out[if window { 2 } else { 0 }] += 1;
+            }
+            at += K64;
+        }
+    }
+    for (buffers, windows) in seen.values() {
+        out[1] += buffers.len().saturating_sub(1) as u64;
+        out[3] += windows.len().saturating_sub(1) as u64;
+        if !buffers.is_empty() && windows.iter().any(|w| !buffers.contains(w)) {
+            out[4] += 1;
+        }
+    }
+    out
+}
+
 /// The address of the 64 KiB page shown at `page` in every title view that
 /// shows it, `page`'s own address included; empty if `page` is not a view.
 pub(crate) fn pages_of(page: usize) -> Vec<usize> {

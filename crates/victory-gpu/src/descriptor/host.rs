@@ -1325,7 +1325,66 @@ fn record_ranges(spans: impl IntoIterator<Item = (usize, usize)>) {
         if ranges.record(start, end, REMAP_LIMIT) {
             STALE[2].fetch_add(1, Relaxed);
         }
+        if written_since_on() {
+            note_written(start, end);
+        }
     }
+}
+
+/// `VICTORY_TEXTURE_WRITTEN_SINCE=1` (`victory play` sets it): whether a
+/// texture's host copy still holds what its title memory holds is told by
+/// the writers' notices, not by reading and hashing that memory, and no
+/// slot is looked at again on a timer for changes nobody told
+/// (`crate::draw`'s rechecks). Every writer of title memory under texture
+/// views tells [`remapped`] already (DirectStorage when its bytes are in,
+/// the runtime's mappings, the write watch's refreshes, the pool's mirror),
+/// and that makes the slots there due; the rechecks hashed the memory of
+/// every uploaded slot 1, 2, 4, ... frames later. City save, RTX 3080,
+/// hardware RT, the camera turning (2026-12-04): of 10,400-13,100 slots the
+/// pass took in 5 s, 3,600-4,500 were such rechecks that found nothing
+/// changed and 400-765 byte-for-byte compares that found the host copy the
+/// same, against 2,300-3,000 uploads.
+pub(crate) fn written_since_on() -> bool {
+    crate::asked_for!("VICTORY_TEXTURE_WRITTEN_SINCE")
+}
+
+/// The block [`WRITTEN`] counts by.
+const WRITTEN_BLOCK: u64 = 64 << 10;
+
+/// Per [`WRITTEN_BLOCK`] of title memory under texture views, the count of
+/// the latest notice of a write, a mapping or an unmapping there
+/// ([`written_since`]); [`WRITTEN_COUNT`] is the latest of all.
+static WRITTEN: std::sync::Mutex<Option<std::collections::HashMap<u64, u64>>> = std::sync::Mutex::new(None);
+static WRITTEN_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A notice of `[start, end)`: its blocks' count goes up. The notice comes
+/// after the bytes are in (`crate::watch::stream_written` and its siblings),
+/// so a reader that took [`written_now`] before it read either read them or
+/// sees the count past what it took.
+fn note_written(start: u64, end: u64) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let n = WRITTEN_COUNT.fetch_add(1, SeqCst) + 1;
+    let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let written = written.get_or_insert_with(std::collections::HashMap::new);
+    for block in start / WRITTEN_BLOCK..end.div_ceil(WRITTEN_BLOCK) {
+        written.insert(block, n);
+    }
+}
+
+/// The count to take before reading title memory under texture views: a
+/// notice after it is past it ([`written_since`]).
+pub(crate) fn written_now() -> u64 {
+    WRITTEN_COUNT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Whether a write, mapping or unmapping of `[at, at + len)` was told since
+/// [`written_now`] gave `since`.
+pub(crate) fn written_since(at: u64, len: u64, since: u64) -> bool {
+    let written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(written) = written.as_ref() else {
+        return false;
+    };
+    (at / WRITTEN_BLOCK..at.saturating_add(len).div_ceil(WRITTEN_BLOCK)).any(|block| written.get(&block).is_some_and(|&n| n > since))
 }
 
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
@@ -12542,5 +12601,26 @@ mod chunk_tests {
         assert_eq!(bump(&mut run, 2), Some(108));
         assert_eq!(bump(&mut run, 0), None);
         assert_eq!(bump(&mut (0, 0), 1), None);
+    }
+}
+
+#[cfg(test)]
+mod written_since_tests {
+    use super::{WRITTEN_BLOCK, note_written, written_now, written_since};
+
+    /// A notice after the count was taken is seen over its blocks only; one
+    /// before it is not; and a range straddling a noticed block's edge sees it.
+    #[test]
+    fn a_notice_after_the_count_is_seen_over_its_blocks_only() {
+        // Far from anything another test notes.
+        let base = 0x7f00_0000_0000u64;
+        note_written(base, base + WRITTEN_BLOCK);
+        let taken = written_now();
+        assert!(!written_since(base, WRITTEN_BLOCK, taken), "a notice before the count is not past it");
+        note_written(base + 4 * WRITTEN_BLOCK + 100, base + 4 * WRITTEN_BLOCK + 200);
+        assert!(written_since(base + 4 * WRITTEN_BLOCK, 1, taken));
+        assert!(written_since(base + 3 * WRITTEN_BLOCK + 10, WRITTEN_BLOCK, taken), "a range into the block sees it");
+        assert!(!written_since(base + 2 * WRITTEN_BLOCK, 2 * WRITTEN_BLOCK, taken), "the blocks before it do not");
+        assert!(!written_since(base + 5 * WRITTEN_BLOCK, WRITTEN_BLOCK, taken), "nor the block after it");
     }
 }

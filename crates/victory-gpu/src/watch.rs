@@ -2485,7 +2485,15 @@ fn arena_cover(first: usize, last: usize) {
     install();
     #[cfg(feature = "diagnostics")]
     let mut counts = [0u64; 3];
-    let mut g = guards();
+    // The guards' lock is taken per block, around the views made read-only
+    // only: held over the whole sweep (`VICTORY_COVER_HOLD=1`, as before) a
+    // title thread's write fault waited for all of it. City save, RTX 3080,
+    // hardware RT, Series X 1440 (2026-12-04): 290-380 waits for that lock
+    // a frame, 38-73 ms a frame of waiting, with 290-800 blocks covered a
+    // frame. Each block is apart from the others: its views' look-up and
+    // its due mark need no lock, and a fault between two blocks is taken as
+    // any other.
+    let mut held = cover_hold().then(guards);
     for block in blocks {
         // Before the look at the views: one mapped after it sets it again.
         let changed = ARENA_COVER.take(block);
@@ -2519,10 +2527,15 @@ fn arena_cover(first: usize, last: usize) {
         // due at every asking.)
         let mut covered = view_guard() && views.len() <= MANY_VIEWS;
         if covered {
+            let mut own = None;
+            let g = match held.as_mut() {
+                Some(g) => g,
+                None => own.insert(guards()),
+            };
             for other in outside {
                 #[cfg(feature = "diagnostics")]
                 let was = g.protected.contains(other);
-                let done = protect_alias(&mut g, other);
+                let done = protect_alias(g, other);
                 covered &= done;
                 #[cfg(feature = "diagnostics")]
                 if done && !was {
@@ -2538,7 +2551,7 @@ fn arena_cover(first: usize, last: usize) {
             ARENA_DUE.set(block);
         }
     }
-    drop(g);
+    drop(held);
     #[cfg(feature = "diagnostics")]
     for (count, n) in ARENA_COVERS.iter().zip(counts) {
         count.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
@@ -4692,6 +4705,12 @@ pub(crate) const MANY_VIEWS: usize = 64;
 
 /// Whether all the views of a guarded page are guarded together
 /// (`VICTORY_VIEW_GUARD`).
+/// `VICTORY_COVER_HOLD=1`: [`arena_cover`] holds the guards' lock over its
+/// whole sweep, as before (off: per block).
+fn cover_hold() -> bool {
+    crate::asked_for!("VICTORY_COVER_HOLD")
+}
+
 fn view_guard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_GUARD").is_none_or(|v| v != "0"))
@@ -5753,6 +5772,9 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // The room may be reserved again: walks for it start no higher.
+    #[cfg(windows)]
+    crate::window::released(at);
     let ro_len = if len != 0 {
         len
     } else if crate::shadow::has_gpu_readonly_from(at) {
