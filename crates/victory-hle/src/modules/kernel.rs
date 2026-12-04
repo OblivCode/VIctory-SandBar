@@ -1110,7 +1110,9 @@ fn place_again(switch: &str, spread: bool) {
     use windows_sys::Win32::System::Threading::SetThreadGroupAffinity as host_set;
     let spread = match switch {
         "VICTORY_TITLE_SLOW_SPREAD" => spread,
-        "VICTORY_SUBMIT_FREE_CORE" => title_slow_spread(),
+        // Our threads placed or not: the core kept for the submitting thread
+        // (`victory_gpu::submit_free_core`) comes and goes with it.
+        "VICTORY_PLACE_OURS" => title_slow_spread(),
         _ => return,
     };
     let Some((order, fast)) = fast_first() else {
@@ -1134,7 +1136,7 @@ fn place_again(switch: &str, spread: bool) {
         kept_off = format_args!("{:#x}", victory_gpu::submit_free_core()),
         threads = asked.len(),
         placed,
-        "the title's threads placed again (VICTORY_TITLE_SLOW_SPREAD, VICTORY_SUBMIT_FREE_CORE)"
+        "the title's threads placed again (VICTORY_TITLE_SLOW_SPREAD, VICTORY_PLACE_OURS)"
     );
     drop(asked);
     // Ours placed again beside them.

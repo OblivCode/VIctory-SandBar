@@ -885,30 +885,45 @@ fn placing() -> bool {
     !placed
 }
 
-/// `VICTORY_SUBMIT_FREE_CORE=1`: the logical processors of one fast core (both
-/// SMT siblings, the last fast core) that `victory-hle` keeps the title's
-/// threads off, so that [`decide`] finds that core free and gives it to the
-/// submitting thread alone; `0`: off (the default). A diagnostics or `ab`
-/// build can flip it while the title runs with `VICTORY_AB`.
+/// The logical processors of one fast core (both SMT siblings, the last fast
+/// core) that `victory-hle` keeps the title's threads off, so that [`decide`]
+/// finds that core free and gives it to the submitting thread alone; none
+/// where the title leaves a fast core free by itself ([`free_core_mask`]), or
+/// where our threads are not placed ([`placing`]: a diagnostics run's
+/// `VICTORY_AB` naming `VICTORY_PLACE_OURS` turns this off with the rest).
 ///
-/// Why: the title pins its threads to every processor (0xff, 0x3fff,
-/// 0xffffff, ...), so the submitting thread was put on 6-7 beside title
-/// threads, and stood ready for a processor 23 % of the time (1-4 ms at a
-/// time, about 107 times a frame) while 0-5 were 45 % idle (WPR trace, Ryzen
-/// AI 9 HX 370, 2026-12-03).
+/// Why: where the title's processors cover every fast one, `decide` could only
+/// put the submitting thread on a fast core beside title threads. On a Ryzen
+/// AI 9 HX 370 (fast 0-7, the title's 0-7 and 0-13 there) it was on 6-7 and
+/// stood ready for a processor 23 % of the time (1-4 ms at a time, about 107
+/// times a frame) while 0-5 were 45 % idle (WPR trace, 2026-12-03). With the
+/// title kept off 6-7, in-run A/B of 20 s phases (four pairs in the world,
+/// about 6,300 draws a frame): median 43.7-44.9 ms against 48.6-49.7, p90
+/// 54.2-55.5 against 60.0-64.1.
 pub fn submit_free_core() -> usize {
-    if crate::asked_for!("VICTORY_SUBMIT_FREE_CORE") { free_core_mask(Machine::here()) } else { 0 }
+    if placing() { free_core_mask(Machine::here()) } else { 0 }
 }
 
-/// The last fast core's logical processors, where there is another fast core
-/// to leave the title (none otherwise).
+/// How many of its processors the title pins its threads to: its 0-13, which
+/// `victory-hle` maps onto the host's fastest first.
+const TITLE_PROCESSORS: u32 = 14;
+
+/// The last fast core's logical processors where the title's processors
+/// cover every fast one (no more than [`TITLE_PROCESSORS`] of them) and there
+/// are four fast cores or more, so that it keeps three; none otherwise (an
+/// i9-13900K or an eight-core Ryzen: the title leaves a fast core free).
 fn free_core_mask(m: &Machine) -> usize {
     let fast = m.fast();
+    let mut cores: Vec<u8> = m.lps.iter().filter(|l| l.bit() & fast != 0).map(|l| l.core).collect();
+    cores.sort_unstable();
+    cores.dedup();
+    if fast.count_ones() > TITLE_PROCESSORS || cores.len() < 4 {
+        return 0;
+    }
     let Some(last) = m.lps.iter().filter(|l| l.bit() & fast != 0).max_by_key(|l| l.lp) else {
         return 0;
     };
-    let bits = m.core(last.core);
-    if fast & !bits == 0 { 0 } else { bits as usize }
+    m.core(last.core) as usize
 }
 
 /// A thread of the title's was given the logical processors `mask` of group
@@ -1277,12 +1292,20 @@ mod tests {
 
     /// Ryzen AI 9 HX 370: four fast cores (0-7) and eight slow ones (8-23),
     /// SMT. The title's 0-7 are every fast processor: the submitting thread
-    /// shares a core with its threads, unless `VICTORY_SUBMIT_FREE_CORE`
-    /// keeps them off the last fast core (6-7), which is then its alone.
+    /// would share a core with its threads, so they are kept off the last
+    /// fast core (6-7), which is then its alone. Where the title leaves a
+    /// fast core free, or would keep fewer than three, nothing is kept.
     #[test]
     fn with_the_title_on_every_fast_core_one_is_kept_free_for_the_submitting_thread() {
         let m = machine(12, 2, |c| u8::from(c < 4), |c| usize::from(c >= 4), &[16 * MB, 8 * MB]);
         assert_eq!(free_core_mask(&m), 0xc0);
+        // Six cores alike with SMT (12 processors, all the title's): the last.
+        assert_eq!(free_core_mask(&machine(6, 2, |_| 0, |_| 0, &[32 * MB])), 0xc00);
+        // Eight cores alike with SMT (16 processors, as an i9-13900K's fast
+        // ones): the title's 0-13 leave 14-15, nothing kept.
+        assert_eq!(free_core_mask(&machine(8, 2, |_| 0, |_| 0, &[32 * MB])), 0);
+        // Three fast cores: nothing kept.
+        assert_eq!(free_core_mask(&machine(10, 2, |c| u8::from(c < 3), |_| 0, &[8 * MB])), 0);
         assert_eq!(decide(&m, &TITLE, None).unwrap().submit, 0xc0);
         let off = free_core_mask(&m) as u64;
         let kept: Vec<u64> = TITLE.iter().map(|k| if k & !off != 0 { k & !off } else { *k }).collect();
