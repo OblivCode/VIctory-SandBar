@@ -16966,6 +16966,8 @@ impl Meter {
         crate::shadow::back_line(frames);
         #[cfg(feature = "diagnostics")]
         crate::heapclass::log(frames);
+        #[cfg(feature = "diagnostics")]
+        crate::heapclass::log_pool_map();
         submit_split_line(frames);
         fresh_open_line(frames);
         card_fills::line(frames);

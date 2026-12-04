@@ -399,6 +399,18 @@ pub(crate) fn pool_on_card(at: usize) -> bool {
     POOL.get().and_then(Option::as_ref).is_some_and(|m| (m.at..m.at + m.len).contains(&at) && m.is_committed((at - m.at) / TILE))
 }
 
+/// The pool the mirror is of, `[start, end)` (none before it is made, or
+/// with the mirror off).
+pub(crate) fn pool_range() -> Option<(usize, usize)> {
+    POOL.get().and_then(Option::as_ref).map(|m| (m.at, m.at + m.len))
+}
+
+/// The pool mirror's 64 KiB tiles that hold card memory, as runs of tile
+/// numbers from the pool's start (`[from, to)`).
+pub(crate) fn pool_committed() -> Vec<(usize, usize)> {
+    POOL.get().and_then(Option::as_ref).map(|m| m.committed_runs(0, m.len.div_ceil(TILE))).unwrap_or_default()
+}
+
 /// Whether `[at, end)` meets the pool's mirror.
 #[inline]
 pub(crate) fn meets_pool(at: usize, end: usize) -> bool {
