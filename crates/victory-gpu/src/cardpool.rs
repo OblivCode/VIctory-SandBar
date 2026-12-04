@@ -506,6 +506,19 @@ pub fn allocate(size: u64, protect: u32) -> Option<u64> {
     Some(at)
 }
 
+/// Whether `[at, at + len)` lies whole in the PC lead before the card part
+/// (the descriptor heap).
+pub(crate) fn in_lead(at: u64, len: u64) -> bool {
+    lies_within(WHOLE[0].load(Relaxed), FRONT[0].load(Relaxed), at, len)
+}
+
+/// The reservation's parts' title addresses: the lead's start, the front's
+/// start and end, the back's end (all 0 when none was made).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn parts() -> (usize, usize, usize, usize) {
+    (WHOLE[0].load(Relaxed) as usize, FRONT[0].load(Relaxed) as usize, FRONT[1].load(Relaxed) as usize, WHOLE[1].load(Relaxed) as usize)
+}
+
 /// The front's title addresses, if a reservation was made so.
 pub fn front() -> Option<(u64, u64)> {
     let lo = FRONT[0].load(Relaxed);

@@ -108,12 +108,47 @@ const SLOTS: usize = PART / SLOT;
 /// keeps ranges), and a copy's look is trusted for.
 const KEEP_FRAMES: u64 = 2;
 
-/// `VICTORY_CPU_NEWER_DIRECT=1`, with card inputs on (without them
-/// `take_cpu_newer` never runs).
+/// `VICTORY_POOL_LEAD_HOOKED=1` (off by default; needs the heap hooks,
+/// `VICTORY_HEAP_HOOKS=1`): the take of the copy of the card pools' lead
+/// part (`crate::cardpool`: the 27 MiB of the title's descriptor heap in
+/// the 174 MiB buffer before the card part, write-combined memory the
+/// title's CPU writes and does not read) goes as with
+/// `VICTORY_CPU_NEWER_DIRECT`, the other copies' as before: it reads the
+/// slots the heap hooks noted since the copy looked (and a guard's or
+/// another writer's 4 KiB parts there, and what it has not looked at
+/// lately), not the kept ranges whole (~5.4 MB a frame). Why that is
+/// enough: in the city save with the guards on (bench
+/// 20261203-214413-city-cpu-newer-why) the heap's guards took no write a
+/// hook did not ("writes no hook took": no line in the run; "0.00 blocks
+/// guarded again, 0.0 ranges changed by others" in every heap hooks line).
+/// `VICTORY_POOL_LEAD_HOOKED_CHECK=1` (diagnostics builds): the full compare
+/// first, as `VICTORY_CPU_NEWER_DIRECT_CHECK`, and what it would take
+/// outside what the take read is counted as missed ("cpu newer direct"
+/// line, `missed_kb_frame`).
+pub(crate) fn lead_hooked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = crate::asked_for!("VICTORY_POOL_LEAD_HOOKED");
+        if asked && !crate::heap_hooks::on() {
+            tracing::warn!("VICTORY_POOL_LEAD_HOOKED: the heap hooks are off (VICTORY_HEAP_HOOKS=1), so the lead's copy is compared whole as before");
+        }
+        asked && crate::heap_hooks::on()
+    })
+}
+
+/// Whether the take of the copy of title memory `[start, start + len)`
+/// goes by the notes: every copy's with `VICTORY_CPU_NEWER_DIRECT=1`, the
+/// card pools' lead copy's with [`lead_hooked`].
+pub(crate) fn for_copy(start: u64, len: u64) -> bool {
+    on() && (crate::asked_for!("VICTORY_CPU_NEWER_DIRECT") || crate::cardpool::in_lead(start, len))
+}
+
+/// `VICTORY_CPU_NEWER_DIRECT=1` or [`lead_hooked`], with card inputs on
+/// (without them `take_cpu_newer` never runs): the notes are kept.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = crate::asked_for!("VICTORY_CPU_NEWER_DIRECT");
+        let asked = crate::asked_for!("VICTORY_CPU_NEWER_DIRECT") || lead_hooked();
         let on = asked && crate::rtcard::tracking();
         if asked && !on {
             tracing::warn!(
@@ -126,6 +161,7 @@ pub(crate) fn on() -> bool {
                 landed_pages = landed_cap(),
                 check = check_on(),
                 heap_hooks = crate::heap_hooks::on(),
+                only_the_card_pools_lead = !crate::asked_for!("VICTORY_CPU_NEWER_DIRECT"),
                 "VICTORY_CPU_NEWER_DIRECT: take_cpu_newer reads only what writers told of the ranges copies keep, and leaves \
                  out what landings put"
             );
@@ -138,7 +174,9 @@ pub(crate) fn on() -> bool {
 pub(crate) fn check_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && crate::asked_for!("VICTORY_CPU_NEWER_DIRECT") && crate::asked_for!("VICTORY_CPU_NEWER_DIRECT_CHECK")
+        cfg!(feature = "diagnostics")
+            && (crate::asked_for!("VICTORY_CPU_NEWER_DIRECT") && crate::asked_for!("VICTORY_CPU_NEWER_DIRECT_CHECK")
+                || lead_hooked() && crate::asked_for!("VICTORY_POOL_LEAD_HOOKED_CHECK"))
     })
 }
 

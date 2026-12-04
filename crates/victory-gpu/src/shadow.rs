@@ -8593,7 +8593,7 @@ impl Shadow {
         if self.card.is_none() {
             return (to - from, 0);
         }
-        if crate::cpudirect::on() {
+        if crate::cpudirect::for_copy(self.start, self.len) {
             return self.take_cpu_newer_direct(from, to);
         }
         let base = from - self.start as usize;
