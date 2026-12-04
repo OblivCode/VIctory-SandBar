@@ -4249,7 +4249,9 @@ fn unified_back() -> Option<[bool; mem_class::COUNT]> {
         // Hardware ray tracing: every shader write is copied back. With
         // writes left on the card, DXR lighting swapped between two states
         // every frame (dxr-1..3, 28-62 blinks per 1000 frames; 14 without).
-        if crate::hwrt::requested() {
+        // (`VICTORY_HWRT_CARD_WRITES=0`; off by default, `crate::hwrt`'s
+        // `writes_copied_back`.)
+        if crate::hwrt::writes_copied_back() {
             if std::env::var_os("VICTORY_UNIFIED_BACK").is_some() {
                 tracing::info!("VICTORY_UNIFIED_BACK: not used with hardware ray tracing (VICTORY_HW_RT=1)");
             }
@@ -4663,7 +4665,7 @@ fn writable_subranges(start: u64, len: u64) -> Option<Vec<(u64, u64)>> {
 ///   see what shaders wrote through title memory.
 fn wc_no_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| !crate::hwrt::writes_copied_back() && std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
 }
 
 /// With `VICTORY_UNIFIED_BACK`: whether the write-combined size rule takes
@@ -6220,6 +6222,19 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// Whether it is over the card pool's front with copies of its own for
+    /// the parts before or behind it ([`Shadow::parts`]).
+    pub(crate) fn has_parts(&self) -> bool {
+        !self.parts.is_empty()
+    }
+
+    /// Whether shaders were ever declared to write the copy: its card side
+    /// may hold bytes title memory has not (yet, or with what stays on the
+    /// card, ever).
+    pub(crate) fn was_written(&self) -> bool {
+        self.written.load(Ordering::Relaxed)
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
@@ -6564,6 +6579,10 @@ impl Shadow {
             }
             return;
         }
+        // What the hardware ray-tracing path's reads are measured against
+        // (`VICTORY_HWRT_SOURCES=1`).
+        #[cfg(windows)]
+        crate::rtsources::declared(self.id, self.place.is_some(), address, len.min(self.left(address)));
         // A slot made before a longer window took the place of this one's
         // window may be what the shaders write through.
         self.forward(address, len, |before, address, len| before.gpu_writes(list, address, len));
@@ -6662,6 +6681,8 @@ impl Shadow {
             }
             return;
         }
+        #[cfg(windows)]
+        crate::rtsources::declared(self.id, self.place.is_some(), address, len.min(self.left(address)));
         let _ = pipeline;
         if crate::heapclass::any_owned() {
             crate::heapclass::read_by(address, len, self.id);
