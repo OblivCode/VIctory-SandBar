@@ -561,6 +561,14 @@ impl Notes {
         if self.pages.is_empty() && self.direct.is_empty() {
             return;
         }
+        // (Each piece told `crate::heapclass` when it was landed.)
+        if crate::heapclass::arms() {
+            return crate::heapclass::landing(|| self.flush_notes());
+        }
+        self.flush_notes();
+    }
+
+    fn flush_notes(&mut self) {
         let noting = std::time::Instant::now();
         if !self.direct.is_empty() {
             crate::watch::landed_direct(&self.direct);
@@ -621,8 +629,23 @@ pub(crate) unsafe fn piece(
     notes: &mut Notes,
     copy: *const crate::shadow::Shadow,
 ) -> u64 {
+    if !crate::heapclass::arms() {
+        // SAFETY: the caller's.
+        return unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) };
+    }
+    // `VICTORY_HEAP_CLASSES`: the other copies of these bytes are disarmed,
+    // the copy they came out of, which holds them, is not
+    // (`crate::heapclass::landing`).
     // SAFETY: the caller's.
-    unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) }
+    let put = crate::heapclass::landing(|| unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) });
+    let len = parts.last().map_or(0, |p| p.1) as u64;
+    if copy.is_null() {
+        crate::heapclass::written(title as u64, len);
+    } else {
+        // SAFETY: the caller holds the copy it lands through.
+        unsafe { &*copy }.class_landed(title as u64, len);
+    }
+    put
 }
 
 /// [`piece`], and whether a view of ours is looked for.

@@ -44,6 +44,8 @@ pub use victory_gpu::cpu_mirror_files;
 pub mod awake;
 pub mod modules;
 #[cfg(windows)]
+pub mod heapclass;
+#[cfg(windows)]
 pub mod mousehook;
 mod registry;
 pub mod runtime;

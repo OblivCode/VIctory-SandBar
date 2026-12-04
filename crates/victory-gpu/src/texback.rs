@@ -295,8 +295,14 @@ fn kinds() -> &'static [(u64, u32, u32)] {
 /// Whether title texture `resource` is of a kind copied back.
 pub(crate) fn wanted(resource: This) -> bool {
     let kinds = kinds();
-    !kinds.is_empty()
-        && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
+    if kinds.is_empty() || !crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k)) {
+        return false;
+    }
+    // `VICTORY_HEAP_CLASSES` with `textures`: not when the title declared its
+    // memory as not read by the CPU (the ocean's height maps it reads are
+    // declared as read and written).
+    !(crate::heapclass::parts() & crate::heapclass::TEXTURES != 0
+        && crate::resource::texture_memory(resource).is_some_and(|(at, _)| crate::heapclass::skips_texture_back(at as u64)))
 }
 
 /// An outstanding write to a specific allocation. Mapping and resource

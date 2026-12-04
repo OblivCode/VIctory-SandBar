@@ -173,7 +173,18 @@ pub(crate) struct Shadow {
     before_me: Mutex<Vec<std::sync::Weak<Shadow>>>,
     /// With [`grow`]: a longer window took this one's place ([`TAKEN_OVER`]).
     taken_over: std::sync::atomic::AtomicBool,
+    /// `VICTORY_HEAP_CLASSES` (`crate::heapclass`): the number of the
+    /// GPU-only allocation holding the copy that it was refreshed whole for
+    /// and is armed for (0: none; [`Shadow::class_skips_refresh`]).
+    class_armed: AtomicU64,
+    /// Times it was disarmed or a whole refresh did not arm it: at
+    /// [`CLASS_TRIES`] it stops trying.
+    class_misses: std::sync::atomic::AtomicU32,
 }
+
+/// Disarmings and whole refreshes that did not arm after which a copy stops
+/// being armed (`crate::heapclass`): its refreshes are no longer widened.
+const CLASS_TRIES: u32 = 16;
 
 /// From crossducking/RAZDA4A-XEN 76b58130 via vix0e0e/VIctory-LITE e66dcc25
 /// and advantyx/VIctyx 7f5497c8. The GPU reads the submission's snapshot, so a two-sided
@@ -6006,7 +6017,14 @@ impl Shadow {
             }
             return;
         }
-        let len = len.min(self.start + self.len - address);
+        // Not armed yet for the GPU-only allocation holding it: refreshed
+        // whole, so that the submission arms it (`crate::heapclass`).
+        let (address, len) = if self.class_widens() {
+            crate::heapclass::widened();
+            (self.start, self.len)
+        } else {
+            (address, len.min(self.start + self.len - address))
+        };
         #[cfg(feature = "diagnostics")]
         crate::facewatch::asked(self.face_side(), address, len);
         list.defer_refresh(self, address as usize, len as usize);
@@ -6239,6 +6257,8 @@ impl Shadow {
             card_seen: AtomicU64::new(u64::MAX),
             rtcard: Default::default(),
             stale_class: AtomicU8::new(0),
+            class_armed: AtomicU64::new(0),
+            class_misses: Default::default(),
         }
     }
 
@@ -6294,6 +6314,9 @@ impl Shadow {
         // A slot made before a longer window took the place of this one's
         // window may be what the shaders write through.
         self.forward(address, len, |before, address, len| before.gpu_writes(list, address, len));
+        if crate::heapclass::any_owned() {
+            crate::heapclass::read_by(address, len, self.id);
+        }
         self.note_shader_wrote(list, address, len);
         #[cfg(windows)]
         crate::arena::mirror::census_wrote(address, len);
@@ -6356,6 +6379,9 @@ impl Shadow {
             }
             return;
         }
+        if self.class_keeps_back(list, address, len) {
+            return;
+        }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
         if unified_stats() {
@@ -6377,6 +6403,9 @@ impl Shadow {
             return;
         }
         let _ = pipeline;
+        if crate::heapclass::any_owned() {
+            crate::heapclass::read_by(address, len, self.id);
+        }
         self.note_shader_wrote(list, address, len);
         #[cfg(windows)]
         crate::arena::mirror::census_wrote(address, len);
@@ -6453,6 +6482,9 @@ impl Shadow {
         }
         let len = len.min(self.left(address));
         if len == 0 {
+            return;
+        }
+        if self.class_keeps_back(list, address, len) {
             return;
         }
         if unified_stats() {
@@ -7313,11 +7345,141 @@ impl Shadow {
         })
     }
 
+    /// `VICTORY_HEAP_CLASSES` (`crate::heapclass`): the allocation the title
+    /// declared GPU-only that holds all of this copy, if the copy can be
+    /// armed for one: a title buffer's own copy (not a window, not in place,
+    /// in no parts) that has not stopped trying ([`CLASS_TRIES`]).
+    fn class(&self) -> Option<crate::heapclass::Class> {
+        if !crate::heapclass::arms()
+            || self.window
+            || self.place.is_some()
+            || !self.parts.is_empty()
+            || self.class_misses.load(Ordering::Relaxed) >= CLASS_TRIES
+        {
+            return None;
+        }
+        crate::heapclass::gpu_only(self.start, self.start + self.len)
+    }
+
+    /// Whether the copy is armed for the allocation's number now.
+    fn class_armed_now(&self) -> Option<crate::heapclass::Class> {
+        self.class().filter(|class| self.class_armed.load(Ordering::Acquire) == class.id)
+    }
+
+    /// Whether a refresh asked for now is widened to the whole copy: it has a
+    /// class and is not armed for its number.
+    fn class_widens(&self) -> bool {
+        self.class().is_some_and(|class| self.class_armed.load(Ordering::Acquire) != class.id)
+    }
+
+    /// Whether the submission's one asking can leave the copy out: its
+    /// refreshes are left out ([`Shadow::class_skips_refresh`]).
+    pub(crate) fn class_asks_nothing(&self) -> bool {
+        self.class_armed_now().is_some_and(|class| class.owner == 0 || class.owner == self.id)
+    }
+
+    /// Disarmed, or refreshed whole without being armed: counted toward
+    /// [`CLASS_TRIES`].
+    fn class_missed(&self) {
+        if self.class_misses.fetch_add(1, Ordering::Relaxed) + 1 == CLASS_TRIES {
+            crate::heapclass::gave_up();
+        }
+    }
+
+    /// At [`Shadow::update`]: whether the refresh (`len` bytes) of a copy
+    /// armed for `class`'s number is left out. One armed for an older number
+    /// (a writer we know of wrote the allocation since) is disarmed.
+    fn class_skips_refresh(&self, class: crate::heapclass::Class, len: usize) -> bool {
+        let armed = self.class_armed.load(Ordering::Acquire);
+        if armed == 0 {
+            return false;
+        }
+        if armed != class.id {
+            if self.class_armed.compare_exchange(armed, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                self.class_missed();
+            }
+            return false;
+        }
+        // (Another copy's shader writes kept on the card demoted it, above.)
+        if class.owner != 0 && class.owner != self.id {
+            return false;
+        }
+        crate::heapclass::refresh_skipped(len as u64);
+        true
+    }
+
+    /// After [`Shadow::update`] of `[address, address + len)`: refreshed
+    /// whole, with no writer we know of having written the allocation since
+    /// `class` was looked up (its number stands), the copy holds what title
+    /// memory does and is armed.
+    fn class_refreshed(&self, class: crate::heapclass::Class, address: usize, len: usize) {
+        if address > self.start as usize || address + len < (self.start + self.len) as usize {
+            return;
+        }
+        if self.class_armed.load(Ordering::Acquire) == class.id {
+            return;
+        }
+        match crate::heapclass::gpu_only(self.start, self.start + self.len) {
+            Some(now) if now.id == class.id => {
+                self.class_armed.store(class.id, Ordering::Release);
+                crate::heapclass::armed();
+            }
+            _ => self.class_missed(),
+        }
+    }
+
+    /// Shaders of `list` write `[address, address + len)` of the copy:
+    /// whether that stays on the card, the copy being armed
+    /// (`VICTORY_HEAP_CLASSES` with `back`): nothing is declared to be
+    /// snapshotted, compared or landed, and the copy owns the allocation
+    /// (`crate::heapclass::owned`).
+    fn class_keeps_back(&self, list: &HostList, address: u64, len: u64) -> bool {
+        if !crate::heapclass::skips_back() {
+            return false;
+        }
+        let Some(class) = self.class() else {
+            return false;
+        };
+        if self.class_armed.load(Ordering::Acquire) != class.id || class.owner != 0 && class.owner != self.id {
+            crate::heapclass::back_kept_unarmed();
+            return false;
+        }
+        let len = len.min(self.left(address));
+        list.note_batch_write(address, len);
+        self.written.store(true, Ordering::Relaxed);
+        crate::heapclass::owned(class, self.id, len);
+        true
+    }
+
+    /// What shaders wrote through this copy was landed in title memory
+    /// `[at, at + len)`: the allocations there get new numbers (the other
+    /// copies armed for them are disarmed), and this copy, which holds the
+    /// bytes landed, stays armed for the new number.
+    pub(crate) fn class_landed(&self, at: u64, len: u64) {
+        for (old, new) in crate::heapclass::landed(at, len) {
+            let _ = self.class_armed.compare_exchange(old, new, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+
     /// At submission: copies what changed of `[address, address + len)`
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        // Another copy's shader writes kept on the card there: this one
+        // reads the bytes from before (`crate::heapclass::read_by`).
+        if self.place.is_none() && crate::heapclass::any_owned() {
+            crate::heapclass::read_by(address as u64, len as u64, self.id);
+        }
+        let class = self.class();
+        if let Some(class) = class
+            && self.class_skips_refresh(class, len)
+        {
+            return 0;
+        }
         let n = self.update_ranges(address, len);
+        if let Some(class) = class {
+            self.class_refreshed(class, address, len);
+        }
         #[cfg(feature = "diagnostics")]
         crate::facewatch::looked(self.face_side(), address as u64, len as u64, self.data.cast_const());
         n
@@ -8260,7 +8422,14 @@ impl Shadow {
             let (changed, pages) = crate::copycount::changed_of(at as u64, was, now);
             crate::copycount::noted_landed(path, self.landing_class(), at as u64, now.len() as u64, changed, pages);
         }
-        put_changed(at, was, now)
+        if !crate::heapclass::arms() {
+            return put_changed(at, was, now);
+        }
+        // The other copies of these bytes are disarmed, this one, which holds
+        // them, is not (`crate::heapclass::landing`).
+        let put = crate::heapclass::landing(|| put_changed(at, was, now));
+        self.class_landed(at as u64, now.len() as u64);
+        put
     }
 
     /// Shaders store in it what is not declared: from here on only the dwords

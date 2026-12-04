@@ -13518,6 +13518,12 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
         for (i, step) in self.deferred().copies.iter().enumerate() {
+            // `VICTORY_HEAP_CLASSES` with `back`: title memory read here, where
+            // a copy may have kept its shader writes on the card (refreshes
+            // tell it in `Shadow::update`).
+            if crate::heapclass::any_owned() {
+                heap_class_reads(step);
+            }
             if let &Step::Copy(dst, src, len) = step {
                 if taken(i) {
                     batch.flush_copy();
@@ -13712,6 +13718,18 @@ impl HostList {
             add(C::RefreshBytes, refreshed);
         }
     }
+}
+
+/// The title memory a submission-time step reads, told to
+/// `crate::heapclass::read_by` (as a step of ours, reader 0).
+fn heap_class_reads(step: &Step) {
+    let (at, len) = match step {
+        &Step::Copy(_, src, len) | &Step::Fill(_, src, len, _) => (src, len),
+        Step::Placed(p) => (p.src, p.len),
+        &Step::Host(_, (from, to)) => (from, to.saturating_sub(from)),
+        _ => return,
+    };
+    crate::heapclass::read_by(at as u64, len as u64, 0);
 }
 
 /// The numbers of [`HostList::epoch`].
@@ -14576,6 +14594,10 @@ impl Batch {
                 let Step::Refresh(shadow, address, len) = step else {
                     continue;
                 };
+                // Its refreshes are left out (`VICTORY_HEAP_CLASSES`).
+                if shadow.class_asks_nothing() {
+                    continue;
+                }
                 let (from, to) = (*address, *address + *len);
                 let key = std::sync::Arc::as_ptr(shadow) as usize;
                 let at = if last.0 == key && key != 0 {
@@ -16942,6 +16964,8 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
+        #[cfg(feature = "diagnostics")]
+        crate::heapclass::log(frames);
         submit_split_line(frames);
         fresh_open_line(frames);
         card_fills::line(frames);

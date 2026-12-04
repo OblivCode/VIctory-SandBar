@@ -263,6 +263,10 @@ mod facewatch;
 mod watch;
 #[cfg(windows)]
 mod texback;
+/// The title's declared CPU access of its heap 0/2 memory
+/// (`VICTORY_HEAP_CLASSES`, off by default), told by `victory-hle`'s hooks.
+#[cfg(windows)]
+pub mod heapclass;
 
 #[cfg(windows)]
 pub use spin::spin_stick;
