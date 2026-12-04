@@ -4583,6 +4583,8 @@ pub fn stream_written(at: usize, len: usize, all_views: bool) {
     if len == 0 {
         return;
     }
+    // (`crate::arena::wrote` tells it too, but only with the arena on.)
+    crate::heapclass::written(at as u64, len as u64);
     // The arena uploaded on write: these bytes, and where the other views
     // of their pages are in it, the same bytes there.
     if crate::arena::range().is_some() {
