@@ -965,72 +965,20 @@ fn title_affinity() -> TitleAffinity {
     })
 }
 
-/// The host's logical processors of group 0, fastest first: by efficiency
-/// class (higher is faster), then by number; and how many are of the fastest
+/// The host's logical processors of group 0 that the process may run on,
+/// fastest first (`victory_gpu::title_order`: by efficiency class, the larger
+/// cache first within one, then by number); and how many are of the fastest
 /// kind. `None` if they could not be read.
 #[cfg(windows)]
 fn fast_first() -> Option<(&'static [u8], usize)> {
-    static ORDER: std::sync::OnceLock<Option<(Vec<u8>, usize)>> = std::sync::OnceLock::new();
-    ORDER
-        .get_or_init(|| {
-            use windows_sys::Win32::System::SystemInformation::{
-                GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
-            };
-            use windows_sys::Win32::System::Threading::GetCurrentProcess;
-            let mut bytes = 0u32;
-            // SAFETY: a size query, then the call into a buffer of that size.
-            unsafe {
-                GetSystemCpuSetInformation(
-                    std::ptr::null_mut(),
-                    0,
-                    &mut bytes,
-                    GetCurrentProcess(),
-                    0,
-                )
-            };
-            let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
-            // SAFETY: as above; the buffer holds `bytes` bytes, aligned for the records.
-            let ok = unsafe {
-                GetSystemCpuSetInformation(
-                    buffer.as_mut_ptr().cast(),
-                    bytes,
-                    &mut bytes,
-                    GetCurrentProcess(),
-                    0,
-                )
-            };
-            if ok == 0 {
-                return None;
-            }
-            let mut cores = Vec::new();
-            let mut at = 0usize;
-            while at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
-                // SAFETY: a record inside the buffer; each says its own size.
-                let info = unsafe {
-                    &*(buffer
-                        .as_ptr()
-                        .cast::<u8>()
-                        .add(at)
-                        .cast::<SYSTEM_CPU_SET_INFORMATION>())
-                };
-                if info.Size == 0 {
-                    break;
-                }
-                // SAFETY: the record's type is CpuSet (the only one there is).
-                let set = unsafe { &info.Anonymous.CpuSet };
-                if set.Group == 0 {
-                    cores.push((set.LogicalProcessorIndex, set.EfficiencyClass));
-                }
-                at += info.Size as usize;
-            }
-            Some((order_fast_first(&cores), fastest(&cores)))
-        })
-        .as_ref()
-        .map(|(order, fast)| (order.as_slice(), *fast))
+    static ORDER: std::sync::OnceLock<(Vec<u8>, usize)> = std::sync::OnceLock::new();
+    let (order, fast) = ORDER.get_or_init(victory_gpu::title_order);
+    (!order.is_empty()).then_some((order.as_slice(), *fast))
 }
 
 /// Logical processor numbers ordered fastest first (stable by number), from
-/// `(number, efficiency class)` pairs.
+/// `(number, efficiency class)` pairs (`victory_gpu::title_order` on one cache).
+#[cfg(test)]
 fn order_fast_first(cores: &[(u8, u8)]) -> Vec<u8> {
     let mut cores = cores.to_vec();
     cores.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -1039,6 +987,7 @@ fn order_fast_first(cores: &[(u8, u8)]) -> Vec<u8> {
 
 /// How many of the host's logical processors are of its fastest kind (the
 /// highest efficiency class): all of them where they are alike.
+#[cfg(test)]
 fn fastest(cores: &[(u8, u8)]) -> usize {
     let top = cores.iter().map(|c| c.1).max();
     cores.iter().filter(|c| Some(c.1) == top).count()
@@ -1067,29 +1016,54 @@ fn title_slow_spread() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TITLE_SLOW_SPREAD").is_some_and(|v| v == "1"))
 }
 
-/// A/B builds: the title's threads and the processors each asked for (its
-/// own numbers), so that a change of [`title_slow_spread`] while the title
-/// runs places them again; each thread by its id, with a handle of ours.
-#[cfg(all(windows, any(feature = "ab", feature = "diagnostics")))]
-static ASKED_PROCESSORS: std::sync::Mutex<Vec<(u32, usize, usize)>> = std::sync::Mutex::new(Vec::new());
+/// A title thread that asked for processors: its id, our handle of it (kept
+/// for the run), the processors it asked for (its own numbers), and where it
+/// was placed by its processor time (`victory_gpu::refine_title`): at home or
+/// not, and the processors (0: not).
+#[cfg(windows)]
+struct Asked {
+    id: u32,
+    handle: usize,
+    mask: usize,
+    home: Option<bool>,
+    refined: usize,
+}
 
-/// Notes that `thread` asked for `mask` (A/B builds), and hangs the placing
-/// again on the switch's changes once.
-#[cfg(all(windows, any(feature = "ab", feature = "diagnostics")))]
-fn note_asked_processors(thread: *mut c_void, mask: usize) {
+/// The title's threads that asked for processors ([`Asked`]): placed again
+/// on a change of [`title_slow_spread`] or of `VICTORY_PLACE_OURS` in an A/B
+/// run, and by their processor time ([`place_by_time`]).
+#[cfg(windows)]
+static ASKED_PROCESSORS: std::sync::Mutex<Vec<Asked>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes that `thread` asked for `mask`, and starts [`place_by_time`] (and,
+/// in A/B builds, hangs the placing again on the switches' changes) once.
+/// The processors it was placed on by its time where it asks again for what
+/// it had (0: none, the remap as it is).
+#[cfg(windows)]
+fn note_asked_processors(thread: *mut c_void, mask: usize) -> usize {
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetThreadId};
     static HUNG: std::sync::Once = std::sync::Once::new();
-    HUNG.call_once(|| victory_gpu::ab_on_change(place_again));
+    HUNG.call_once(|| {
+        #[cfg(any(feature = "ab", feature = "diagnostics"))]
+        victory_gpu::ab_on_change(place_again);
+        let started = std::thread::Builder::new().name("victory-title-time".into()).spawn(place_by_time);
+        if let Err(error) = started {
+            tracing::warn!(%error, "the title's threads are not placed by their processor time");
+        }
+    });
     // SAFETY: the title's thread handle, as it passed it.
     let id = unsafe { GetThreadId(thread) };
     if id == 0 {
-        return;
+        return 0;
     }
     let mut asked = ASKED_PROCESSORS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = asked.iter_mut().find(|e| e.0 == id) {
-        entry.2 = mask;
-        return;
+    if let Some(entry) = asked.iter_mut().find(|e| e.id == id) {
+        if entry.mask != mask {
+            // Asked for others: the title's choice again, until measured.
+            (entry.mask, entry.home, entry.refined) = (mask, None, 0);
+        }
+        return if victory_gpu::placing_title() { entry.refined } else { 0 };
     }
     let mut kept = std::ptr::null_mut();
     // SAFETY: a duplicate of the title's handle (a real one also for the
@@ -1098,49 +1072,138 @@ fn note_asked_processors(thread: *mut c_void, mask: usize) {
         DuplicateHandle(GetCurrentProcess(), thread, GetCurrentProcess(), &mut kept, 0, 0, DUPLICATE_SAME_ACCESS)
     } != 0;
     if ok {
-        asked.push((id, kept as usize, mask));
+        asked.push(Asked { id, handle: kept as usize, mask, home: None, refined: 0 });
     }
+    0
 }
 
-/// [`note_asked_processors`]: on a change of `VICTORY_TITLE_SLOW_SPREAD`, each
-/// title thread is placed again as the switch now has it.
-#[cfg(all(windows, any(feature = "ab", feature = "diagnostics")))]
-fn place_again(switch: &str, spread: bool) {
+/// The title's processor mask `mask` on the host's: the remap
+/// ([`remap_mask`], or [`spread_mask`] with [`title_slow_spread`]), off the
+/// core kept for the submitting thread.
+#[cfg(windows)]
+fn host_mask(mask: usize, order: &[u8], fast: usize, spread: bool) -> usize {
+    off_submit_core(if spread { spread_mask(mask, order, fast) } else { remap_mask(mask, order) })
+}
+
+/// Each title thread that asked placed again as things are now (the remap,
+/// the switches, its placing by time where our threads are placed), and ours
+/// beside them; `log` says why.
+#[cfg(windows)]
+fn place_title_again(spread: bool, log: &str) {
     use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
     use windows_sys::Win32::System::Threading::SetThreadGroupAffinity as host_set;
-    let spread = match switch {
-        "VICTORY_TITLE_SLOW_SPREAD" => spread,
-        // Our threads placed or not: the core kept for the submitting thread
-        // (`victory_gpu::submit_free_core`) comes and goes with it.
-        "VICTORY_PLACE_OURS" => title_slow_spread(),
-        _ => return,
-    };
     let Some((order, fast)) = fast_first() else {
         return;
     };
+    let refined = victory_gpu::placing_title();
     let asked = ASKED_PROCESSORS.lock().unwrap_or_else(|e| e.into_inner());
     let mut placed = 0;
     let mut given = Vec::new();
-    for &(_, thread, mask) in asked.iter() {
-        let mapped = off_submit_core(if spread { spread_mask(mask, order, fast) } else { remap_mask(mask, order) });
+    for entry in asked.iter() {
+        let mapped = match entry.refined {
+            r if r != 0 && refined => r,
+            _ => host_mask(entry.mask, order, fast, spread),
+        };
         if mapped == 0 {
             continue;
         }
         let affinity = GROUP_AFFINITY { Mask: mapped, Group: 0, Reserved: [0; 3] };
         // SAFETY: our duplicate of a title thread's handle, and an affinity of ours.
-        placed += usize::from(unsafe { host_set(thread as _, &affinity, std::ptr::null_mut()) } != 0);
+        placed += usize::from(unsafe { host_set(entry.handle as _, &affinity, std::ptr::null_mut()) } != 0);
         given.push(mapped);
     }
     tracing::info!(
         spread,
+        refined,
         kept_off = format_args!("{:#x}", victory_gpu::submit_free_core()),
         threads = asked.len(),
         placed,
-        "the title's threads placed again (VICTORY_TITLE_SLOW_SPREAD, VICTORY_PLACE_OURS)"
+        "the title's threads placed again ({log})"
     );
     drop(asked);
     // Ours placed again beside them.
     victory_gpu::title_affinities_again(&given);
+}
+
+/// [`note_asked_processors`]: on a change of `VICTORY_TITLE_SLOW_SPREAD` or
+/// `VICTORY_PLACE_OURS` (the core kept for the submitting thread,
+/// `victory_gpu::submit_free_core`, and the placing by time come and go with
+/// it), each title thread is placed again as the switches now have it.
+#[cfg(all(windows, any(feature = "ab", feature = "diagnostics")))]
+fn place_again(switch: &str, spread: bool) {
+    let spread = match switch {
+        "VICTORY_TITLE_SLOW_SPREAD" => spread,
+        "VICTORY_PLACE_OURS" => title_slow_spread(),
+        _ => return,
+    };
+    place_title_again(spread, "VICTORY_TITLE_SLOW_SPREAD, VICTORY_PLACE_OURS");
+}
+
+/// How long each look at the title's threads' processor time is.
+const TIME_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// From the world's first frame (`victory_gpu::world_since`) on, every
+/// [`TIME_WINDOW`]: each title thread's processor time over the window
+/// (`GetThreadTimes`), and `victory_gpu::refine_title` to place the busiest at
+/// home and the quiet ones elsewhere, the first time after one window, again
+/// where a thread has become busy or quiet enough to move. Threads that have
+/// ended are let go.
+#[cfg(windows)]
+fn place_by_time() {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{GetExitCodeThread, GetThreadTimes};
+    victory_gpu::keep_off_the_frames_cores("victory-title-time");
+    let time = |handle: usize| -> Option<u64> {
+        let (mut a, mut b, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        // SAFETY: our duplicate of a title thread's handle, out pointers of ours.
+        if unsafe { GetThreadTimes(handle as _, &mut a, &mut b, &mut kernel, &mut user) } == 0 {
+            return None;
+        }
+        let ticks = |f: FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);
+        Some(ticks(kernel) + ticks(user))
+    };
+    while victory_gpu::world_since().is_none() {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    loop {
+        let before: Vec<(u32, u64)> = {
+            let mut asked = ASKED_PROCESSORS.lock().unwrap_or_else(|e| e.into_inner());
+            asked.retain(|e| {
+                let mut code = 0u32;
+                // SAFETY: our duplicate of a title thread's handle.
+                let alive = unsafe { GetExitCodeThread(e.handle as _, &mut code) } == 0 || code == STILL_ACTIVE as u32;
+                if !alive {
+                    // SAFETY: our own duplicate, no longer used.
+                    unsafe { CloseHandle(e.handle as _) };
+                }
+                alive
+            });
+            asked.iter().filter_map(|e| Some((e.id, time(e.handle)?))).collect()
+        };
+        let since = std::time::Instant::now();
+        std::thread::sleep(TIME_WINDOW);
+        let window = since.elapsed().as_secs_f64() * 1e7;
+        let Some((order, fast)) = fast_first() else { continue };
+        let spread = title_slow_spread();
+        let mut asked = ASKED_PROCESSORS.lock().unwrap_or_else(|e| e.into_inner());
+        let measured: Vec<usize> = (0..asked.len()).filter(|&i| before.iter().any(|b| b.0 == asked[i].id)).collect();
+        let threads: Vec<(usize, f32)> = measured
+            .iter()
+            .map(|&i| {
+                let e = &asked[i];
+                let was = before.iter().find(|b| b.0 == e.id).map_or(0, |b| b.1);
+                let busy = time(e.handle).map_or(0.0, |t| t.saturating_sub(was) as f64 / window) as f32;
+                (host_mask(e.mask, order, fast, spread), busy)
+            })
+            .collect();
+        let was: Vec<Option<bool>> = measured.iter().map(|&i| asked[i].home).collect();
+        let Some(now) = victory_gpu::refine_title(&threads, &was) else { continue };
+        for (&i, (home, mask)) in measured.iter().zip(now) {
+            (asked[i].home, asked[i].refined) = (Some(home), mask);
+        }
+        drop(asked);
+        place_title_again(spread, "by their processor time");
+    }
 }
 
 /// [`remap_mask`], except that a pool of title processors (more than one)
@@ -1245,8 +1308,8 @@ pub extern "system" fn SetThreadGroupAffinity(
             );
         }
         drop(said);
-        #[cfg(any(feature = "ab", feature = "diagnostics"))]
-        note_asked_processors(thread, asked.Mask);
+        let refined = note_asked_processors(thread, asked.Mask);
+        let mapped = if refined != 0 { refined } else { mapped };
         if mapped != 0 {
             asked.Mask = mapped;
         }
