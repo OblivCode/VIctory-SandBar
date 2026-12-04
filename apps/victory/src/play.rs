@@ -1786,19 +1786,32 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
 /// disk. Other programs are paged out instead. Too large a number for the PC,
 /// and Windows refuses it (logged). `=0`: nothing is kept.
 ///
-/// Unset (the default), the minimum follows the game on its own
-/// ([`keep_ram_auto`]): every two seconds it is set to what the game holds in
-/// RAM now, but never past what the PC has less a share left to Windows and
-/// other programs ([`keep_ram_target`]), so the game's memory stays in RAM as
-/// it grows and the PC is never asked for more than it has.
+/// Unset (the default): nothing is kept. `=auto`: the minimum follows the
+/// game on its own ([`keep_ram_auto`]): every two seconds it is set to what
+/// the game holds in RAM now, but never past what the PC has less a share
+/// left to Windows and other programs ([`keep_ram_target`]).
+///
+/// Off by default again: automatic, it held up to 27 of a 31 GB PC's RAM
+/// for the game (22 GB when Windows refused more, error 1450), and in the
+/// city with ray tracing on (RTX 3080, Series X, 2026-12-04) the driver's own
+/// allocations then failed ("Kernel memory failure", D3D12 message 834): the
+/// device was lost (0x887A0007) or the game's buffers could not be made
+/// (0x8007000E), and other programs could not start ("Insufficient system
+/// resources"), in every run of that kind. The same run with nothing kept
+/// went through, at the same commit (65 GB).
 fn keep_ram() {
-    match std::env::var("VICTORY_KEEP_RAM_GB").ok().map(|v| v.trim().parse::<usize>()) {
-        Some(Ok(0)) => {}
+    let asked = std::env::var("VICTORY_KEEP_RAM_GB").ok();
+    let asked = asked.as_deref().map(str::trim);
+    if asked.is_some_and(|v| v.eq_ignore_ascii_case("auto")) {
+        keep_ram_auto();
+        return;
+    }
+    match asked.map(str::parse::<usize>) {
+        Some(Ok(0)) | None | Some(Err(_)) => {}
         Some(Ok(gb)) => match set_working_set_min(gb << 30) {
             Ok(()) => println!("Memory: at least {gb} GB of the game's memory is kept in RAM (VICTORY_KEEP_RAM_GB)."),
             Err(error) => println!("Memory: Windows refused to keep {gb} GB in RAM (error {error}); running without it."),
         },
-        _ => keep_ram_auto(),
     }
 }
 
@@ -1878,14 +1891,14 @@ fn keep_ram_target(total: u64, held: u64) -> u64 {
     held.min(total.saturating_sub(left)) / STEP * STEP
 }
 
-/// [`keep_ram`] with no number given: a thread sets the minimum to
+/// [`keep_ram`] with `auto`: a thread sets the minimum to
 /// [`keep_ram_target`] every two seconds, when it moved by 512 MiB or more.
 /// A minimum Windows refuses is tried again 1 GiB lower from then on.
 fn keep_ram_auto() {
     let Some((total, _)) = ram_now() else { return };
     const GIB: f64 = (1u64 << 30) as f64;
     println!(
-        "Memory: the game's memory is kept in RAM as it grows, up to {:.1} of the PC's {:.1} GB (VICTORY_KEEP_RAM_GB=<n>: a fixed amount; =0: none).",
+        "Memory: the game's memory is kept in RAM as it grows, up to {:.1} of the PC's {:.1} GB (VICTORY_KEEP_RAM_GB=auto; =<n>: a fixed amount; unset or 0: none).",
         keep_ram_target(total, u64::MAX) as f64 / GIB,
         total as f64 / GIB,
     );
