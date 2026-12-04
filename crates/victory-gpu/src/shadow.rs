@@ -161,6 +161,7 @@ pub(crate) struct Shadow {
     /// With `place`: the view of ours the heap was opened on, held so the section's pages stay
     /// alive while a placed buffer does ([`crate::inplace::SectionView`]).
     place_keep: Option<std::sync::Arc<crate::inplace::SectionView>>,
+    place_counted: bool,
     /// Bytes of this copy whose GPU-visible side is system memory because no device-local side
     /// was made, and why ([`crate::residency::Fallback`]); counted in [`crate::residency`] while
     /// the copy lives. 0 when the GPU-visible side is device-local (or the copy is placed).
@@ -5241,7 +5242,9 @@ impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`); counted as directly backed.
-            crate::inplace::gone(self.window, self.len);
+            if self.place_counted {
+                crate::inplace::gone(self.window, self.len);
+            }
             crate::residency::direct_freed(self.window, self.len);
             return;
         }
@@ -5973,7 +5976,7 @@ impl Shadow {
     /// over it in a heap opened on it. Shaped as a copy so that everything
     /// that binds, views or keeps a copy works on it unchanged; what
     /// copies does nothing ([`Shadow::update`], [`Shadow::gpu_writes`]).
-    fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool) -> Shadow {
+    fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool, counted: bool) -> Shadow {
         crate::host::name(&placed.buffer, || format!("title memory {start:#x}+{len:#x} in place"));
         let mut shadow = Shadow::new(placed.buffer, start as *mut u8, placed.gpu, start, len);
         // Not a copy: not counted with them, and nothing asks what the
@@ -5984,6 +5987,7 @@ impl Shadow {
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
         shadow.place_keep = placed.keep;
+        shadow.place_counted = counted;
         crate::residency::direct_add(window, len);
         shadow
     }
@@ -6232,6 +6236,7 @@ impl Shadow {
             mapped: false,
             place: None,
             place_keep: None,
+            place_counted: false,
             fallback: (0, crate::residency::Fallback::ViewCopy),
             before_me: Mutex::default(),
             taken_over: Default::default(),
@@ -9708,7 +9713,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         crate::arena::mirror::made_over(false, key.0, len);
         #[cfg(windows)]
         if let Some(placed) = crate::arena::mirror::placed(key.0, len) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false, false)));
             return BufferHit::Found(entry.shadow.clone());
         }
         // In the card's own memory mapped for the CPU (`crate::cardpool`):
@@ -9717,7 +9722,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         #[cfg(windows)]
         if crate::cardpool::in_front(key.0, len) {
             if let Some(placed) = crate::cardpool::placed_in_front(key.0, len) {
-                let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
+                let shadow = Arc::new(Shadow::placed(placed, key.0, len, false, false));
                 remember_placed(&shadow);
                 entry.shadow = Some(shadow);
                 return BufferHit::Found(entry.shadow.clone());
@@ -9742,7 +9747,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
                 // SAFETY: a live buffer.
                 let gpu = unsafe { reserved.GetGPUVirtualAddress() };
                 let placed = crate::inplace::Placed { buffer: reserved, heap, gpu, bias: 0, keep: None };
-                let mut shadow = Shadow::placed(placed, key.0, len, false);
+                let mut shadow = Shadow::placed(placed, key.0, len, false, false);
                 shadow.parts = lead.into_iter().chain(back).collect();
                 let shadow = Arc::new(shadow);
                 remember_placed(&shadow);
@@ -9765,7 +9770,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
-            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
+            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false, true));
             remember_placed(&shadow);
             entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
@@ -9775,13 +9780,13 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         // place, big or not, so that what shaders write needs no landing.
         // The card's copy of a big one would be landed like any other.
         if let Some(placed) = crate::inplace::place_landing(key.0, len, false) {
-            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
+            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false, true));
             remember_placed(&shadow);
             entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
         }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
+            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false, true));
             remember_placed(&shadow);
             entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
@@ -9811,7 +9816,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         }
         // `VICTORY_INPLACE_VIEW_BIG`: big view memory in place, before any copy.
         if let Some(placed) = crate::inplace::place_view_big(key.0, len, false) {
-            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
+            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false, true));
             remember_placed(&shadow);
             entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
@@ -9823,7 +9828,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         if admission.is_err()
             && let Some(placed) = crate::inplace::place_fallback(key.0, len, false)
         {
-            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
+            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false, true));
             remember_placed(&shadow);
             entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
@@ -10390,13 +10395,13 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     crate::arena::mirror::made_over(false, start, len);
     #[cfg(windows)]
     if let Some(placed) = crate::arena::mirror::placed(start, len) {
-        return Some(Arc::new(Shadow::placed(placed, start, len, true)));
+        return Some(Arc::new(Shadow::placed(placed, start, len, true, false)));
     }
     // In the card's own memory mapped for the CPU (`crate::cardpool`): the
     // title's bytes are the card's.
     #[cfg(windows)]
     if let Some(placed) = crate::cardpool::placed_in_front(start, len) {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+        let shadow = Arc::new(Shadow::placed(placed, start, len, true, false));
         remember_placed(&shadow);
         return Some(shadow);
     }
@@ -10407,7 +10412,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         .or_else(|| crate::inplace::place_landing(start, len, true))
         .or_else(|| crate::inplace::place_for(start, len, true))
     {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+        let shadow = Arc::new(Shadow::placed(placed, start, len, true, true));
         remember_placed(&shadow);
         return Some(shadow);
     }
@@ -10426,7 +10431,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let card_late_blocked = card_late() > 0 && !windows_own();
     // `VICTORY_INPLACE_VIEW_BIG`: big view memory in place, before any copy.
     if let Some(placed) = crate::inplace::place_view_big(start, len, true) {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+        let shadow = Arc::new(Shadow::placed(placed, start, len, true, true));
         remember_placed(&shadow);
         return Some(shadow);
     }
@@ -10436,7 +10441,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     if admission.as_ref().is_some_and(|a| a.is_err())
         && let Some(placed) = crate::inplace::place_fallback(start, len, true)
     {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+        let shadow = Arc::new(Shadow::placed(placed, start, len, true, true));
         remember_placed(&shadow);
         return Some(shadow);
     }
