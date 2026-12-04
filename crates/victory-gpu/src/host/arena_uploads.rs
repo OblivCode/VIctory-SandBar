@@ -134,7 +134,7 @@ pub(super) fn send(host: &Host, first: &HostList) -> Option<ID3D12CommandList> {
     // in tiles given out before it was marked, so mapped here at the latest.
     let batch = crate::arena::mirror::take_dirty();
     crate::arena::mirror::map_pending(&host.device, host.queue());
-    if batch.ranges.is_empty() {
+    if batch.ranges.is_empty() && batch.direct_scatters.is_empty() {
         return None;
     }
     let started = std::time::Instant::now();
@@ -143,22 +143,80 @@ pub(super) fn send(host: &Host, first: &HostList) -> Option<ID3D12CommandList> {
         .iter()
         .filter(|&&(_, len, _, offset)| len <= SCATTER_MAX_LEN && (len & 3) == 0 && (offset & 3) == 0)
         .count();
-    let pass = if scatter_candidates >= 16 { scatter_pass(host) } else { None };
+    let pass = if !batch.direct_scatters.is_empty() || scatter_candidates >= 16 { scatter_pass(host) } else { None };
+
+    fn push_pair_ranges(out: &mut Vec<(usize, usize)>, base_addr: usize, pairs: &[[u32; 2]]) {
+        for &[off, _] in pairs {
+            let at = base_addr + off as usize;
+            match out.last_mut() {
+                Some((prev_at, prev_len)) if *prev_at + *prev_len == at => *prev_len += 4,
+                _ => out.push((at, 4)),
+            }
+        }
+    }
 
     let mut copies: Vec<Copy> = Vec::new();
-    let mut sent_ranges: Vec<(usize, usize)> = Vec::with_capacity(batch.ranges.len());
+    let mut sent_ranges: Vec<(usize, usize)> = Vec::with_capacity(batch.ranges.len() + batch.direct_scatters.len());
     let mut retry: Vec<(usize, usize)> = Vec::new();
     let mut per_win_pairs: Vec<Vec<[u32; 2]>> = (0..batch.windows.len()).map(|_| Vec::new()).collect();
     let mut per_win_ranges: Vec<Vec<(usize, usize)>> = (0..batch.windows.len()).map(|_| Vec::new()).collect();
+    let mut per_win_base: Vec<Option<usize>> = vec![None; batch.windows.len()];
+    let mut per_win_direct_blocks: Vec<Vec<(usize, usize)>> = (0..batch.windows.len()).map(|_| Vec::new()).collect();
+    let mut per_win_direct_count: Vec<usize> = vec![0; batch.windows.len()];
     let mut bytes = 0u64;
     let mut tmp = [0u32; SCATTER_MAX_LEN / 4];
+
+    if pass.is_some() {
+        for (win_idx, base_addr, mut pairs, blocks) in batch.direct_scatters {
+            per_win_base[win_idx] = Some(base_addr);
+            per_win_direct_blocks[win_idx].extend(blocks);
+            if per_win_pairs[win_idx].is_empty() {
+                per_win_pairs[win_idx] = pairs;
+            } else {
+                per_win_pairs[win_idx].append(&mut pairs);
+            }
+        }
+        for (win_idx, pairs) in per_win_pairs.iter().enumerate() {
+            per_win_direct_count[win_idx] = pairs.len();
+        }
+    } else {
+        // Fallback when compute scatter failed to compile: emit CopyBufferRegion runs from pre-read words.
+        for (win_idx, base_addr, pairs, _) in batch.direct_scatters {
+            let mut k = 0;
+            while k < pairs.len() {
+                let start_off = pairs[k][0];
+                let mut end = k + 1;
+                while end < pairs.len()
+                    && pairs[end][0] == start_off + ((end - k) as u32) * 4
+                    && (end - k) * 4 < crate::arena::mirror::PIECE
+                {
+                    end += 1;
+                }
+                let run_bytes = (end - k) * 4;
+                let Some((buffer, from, data)) = first.scratch_at(run_bytes as u64) else {
+                    push_pair_ranges(&mut retry, base_addr, &pairs[k..]);
+                    break;
+                };
+                // SAFETY: `data` holds `run_bytes` writable upload bytes.
+                unsafe {
+                    let dst = data.cast::<u32>();
+                    for (j, &[_, w]) in pairs[k..end].iter().enumerate() {
+                        dst.add(j).write_unaligned(w);
+                    }
+                }
+                copies.push((buffer, from, win_idx, u64::from(start_off), run_bytes as u64));
+                sent_ranges.push((base_addr + start_off as usize, run_bytes));
+                bytes += run_bytes as u64;
+                k = end;
+            }
+        }
+    }
 
     'ranges: for (i, &(at, len, win_idx, offset)) in batch.ranges.iter().enumerate() {
         if pass.is_some()
             && len <= SCATTER_MAX_LEN
             && (len & 3) == 0
             && (offset & 3) == 0
-            && per_win_pairs[win_idx].len() + len / 4 <= SCATTER_MAX_PAIRS
         {
             let words = len / 4;
             crate::host::copy_mapped(tmp.as_mut_ptr().cast(), at as *const u8, len, false);
@@ -190,20 +248,39 @@ pub(super) fn send(host: &Host, first: &HostList) -> Option<ID3D12CommandList> {
     }
 
     let mut scatters: Vec<ScatterJob> = Vec::new();
-    for (win_idx, (pairs, ranges)) in per_win_pairs.into_iter().zip(per_win_ranges).enumerate() {
+    let mut sent_direct_wins: Vec<usize> = Vec::new();
+    let mut direct_card_blocks: Vec<(usize, usize)> = Vec::new();
+    for win_idx in 0..per_win_pairs.len() {
+        let pairs = &per_win_pairs[win_idx];
         if pairs.is_empty() {
             continue;
         }
-        let pair_bytes = (pairs.len() * 8) as u64;
-        let Some((_, src_gpu, _, data)) = first.scratch_alloc(pair_bytes, false) else {
-            retry.extend(ranges);
+        let mut win_jobs: Vec<ScatterJob> = Vec::new();
+        let mut ok = true;
+        for chunk in pairs.chunks(SCATTER_MAX_PAIRS) {
+            let pair_bytes = (chunk.len() * 8) as u64;
+            let Some((_, src_gpu, _, data)) = first.scratch_alloc(pair_bytes, false) else {
+                ok = false;
+                break;
+            };
+            // SAFETY: `data` points to `pair_bytes` bytes of upload scratch memory; `chunk` is `[u32; 2]` (8 bytes each).
+            unsafe { std::ptr::copy_nonoverlapping(chunk.as_ptr().cast::<u8>(), data, pair_bytes as usize) };
+            win_jobs.push(ScatterJob { win_idx, src_gpu, count: chunk.len() as u32 });
+        }
+        if !ok {
+            retry.extend(&per_win_ranges[win_idx]);
+            if let Some(base_addr) = per_win_base[win_idx] {
+                push_pair_ranges(&mut retry, base_addr, &pairs[..per_win_direct_count[win_idx]]);
+            }
             continue;
-        };
-        // SAFETY: `data` points to `pair_bytes` bytes of upload scratch memory; `pairs` is `[u32; 2]` (8 bytes each).
-        unsafe { std::ptr::copy_nonoverlapping(pairs.as_ptr().cast::<u8>(), data, pair_bytes as usize) };
+        }
         bytes += (pairs.len() * 4) as u64;
-        sent_ranges.extend(ranges);
-        scatters.push(ScatterJob { win_idx, src_gpu, count: pairs.len() as u32 });
+        sent_ranges.extend(&per_win_ranges[win_idx]);
+        if per_win_direct_count[win_idx] != 0 {
+            sent_direct_wins.push(win_idx);
+            direct_card_blocks.extend(&per_win_direct_blocks[win_idx]);
+        }
+        scatters.extend(win_jobs);
     }
 
     if !retry.is_empty() {
@@ -216,10 +293,16 @@ pub(super) fn send(host: &Host, first: &HostList) -> Option<ID3D12CommandList> {
         return None;
     }
     let Some(list) = record(host, &batch.windows, &copies, &scatters, pass) else {
-        // Not sent after all: at the next submission.
+        // Not sent after all: at the next submission (only exact dwords for coherent blocks).
+        for win_idx in sent_direct_wins {
+            if let Some(base_addr) = per_win_base[win_idx] {
+                push_pair_ranges(&mut sent_ranges, base_addr, &per_win_pairs[win_idx][..per_win_direct_count[win_idx]]);
+            }
+        }
         crate::arena::mirror::again(&sent_ranges);
         return None;
     };
+    sent_ranges.extend(direct_card_blocks);
     // (See the module's notes: a texture that looked since the notice is
     // detiled again. Deduplicate per 64 KiB block to avoid thousands of locks.)
     sent_ranges.sort_unstable_by_key(|r| r.0);

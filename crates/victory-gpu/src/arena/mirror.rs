@@ -2434,11 +2434,14 @@ fn coherent_sweep(made: &Made, blocks: &[(usize, usize)]) {
     // byte runs to send; and joins sent whole ([`Mode::Diff`]).
     let mut diffed: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
     let mut whole: Vec<(usize, usize)> = Vec::new();
+    let mut direct: Vec<DirectWindow> = Vec::new();
+    let mut direct_meta: Vec<(usize, usize, usize, Vec<(usize, usize)>)> = Vec::new();
+    let mut sent_direct = vec![false; blocks.len()];
     // [`narrow_on`]: the blocks seen in conflict, their copy now and runs.
     let mut fresh: BTreeMap<usize, (Box<[u32]>, Vec<(usize, usize)>)> = BTreeMap::new();
     let mut joinable: Vec<(usize, usize)> = Vec::with_capacity(blocks.len());
     let mut scratch: Vec<u32> = Vec::new();
-    for &(a, b) in blocks {
+    for (block_idx, &(a, b)) in blocks.iter().enumerate() {
         if co.synced_whole(a, b) {
             if quiet > 0 {
                 co.last.insert(a, (b, now));
@@ -2456,8 +2459,46 @@ fn coherent_sweep(made: &Made, blocks: &[(usize, usize)]) {
                         } else {
                             *old = scratch.as_slice().into();
                         }
-                        let runs = dword_runs.into_iter().map(|(x, y)| (a + x * 4, a + y * 4)).collect();
-                        diffed.push((a, runs));
+                        if dword_runs.is_empty() {
+                            sent_direct[block_idx] = true;
+                        } else if a >= made.at
+                            && b <= made.at + made.len
+                            && (a & 3) == 0
+                            && (b & 3) == 0
+                            && (a - made.at) / TILE == (b - 1 - made.at) / TILE
+                            && (a - made.at) / WINDOW == (b - 1 - made.at) / WINDOW
+                            && made.is_committed((a - made.at) / TILE)
+                            && let Some((window, offset)) = made.window_of(a)
+                        {
+                            let win_idx = (a - made.at) / WINDOW;
+                            let dw = match direct.iter_mut().find(|w| w.gpu == window.gpu) {
+                                Some(w) => w,
+                                None => {
+                                    direct.push(DirectWindow {
+                                        buffer: window.buffer.clone(),
+                                        gpu: window.gpu,
+                                        base_addr: made.at + win_idx * WINDOW,
+                                        pairs: Vec::new(),
+                                        blocks: Vec::new(),
+                                    });
+                                    direct.last_mut().expect("just pushed")
+                                }
+                            };
+                            let mut block_bytes = 0usize;
+                            for &(x, y) in &dword_runs {
+                                block_bytes += (y - x) * 4;
+                                let base_off = offset as u32 + (x * 4) as u32;
+                                for (k, &w) in scratch[x..y].iter().enumerate() {
+                                    dw.pairs.push([base_off + (k as u32) * 4, w]);
+                                }
+                            }
+                            dw.blocks.push((a, b - a));
+                            direct_meta.push((a, b, block_bytes, dword_runs));
+                            sent_direct[block_idx] = true;
+                        } else {
+                            let runs = dword_runs.into_iter().map(|(x, y)| (a + x * 4, a + y * 4)).collect();
+                            diffed.push((a, runs));
+                        }
                     }
                     // (None: not met; kept from now on, sent as outside the set.)
                     None => {
@@ -2480,10 +2521,9 @@ fn coherent_sweep(made: &Made, blocks: &[(usize, usize)]) {
         read += scratch.len() * 4;
         if let Some(old) = co.candidates.get_mut(&a) {
             let dword_runs = diff_runs(old, &scratch);
-            let runs: Vec<(usize, usize)> = dword_runs.iter().map(|&(x, y)| (a + x * 4, a + y * 4)).collect();
-            let conflict = {
+            let conflict = !dword_runs.is_empty() && {
                 let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-                runs.iter().any(|&(x, y)| meets(&gpu, x, y))
+                dword_runs.iter().any(|&(x, y)| meets(&gpu, a + x * 4, a + y * 4))
             };
             if old.len() == scratch.len() {
                 for &(x, y) in &dword_runs {
@@ -2497,6 +2537,7 @@ fn coherent_sweep(made: &Made, blocks: &[(usize, usize)]) {
             if conflict
                 && let Some(cur) = co.candidates.remove(&a)
             {
+                let runs: Vec<(usize, usize)> = dword_runs.into_iter().map(|(x, y)| (a + x * 4, a + y * 4)).collect();
                 co.candidate_bytes -= cur.len() * 4;
                 COH[COH_CONFLICTS].fetch_add(1, Relaxed);
                 joinable.push((a, b));
@@ -2546,7 +2587,35 @@ fn coherent_sweep(made: &Made, blocks: &[(usize, usize)]) {
             co.candidates.insert(x, cur);
         }
     }
-    let sent_here: std::collections::BTreeSet<usize> = diffed.iter().map(|d| d.0).chain(whole.iter().map(|w| w.0)).collect();
+    if !direct_meta.is_empty() {
+        let (mut sent, mut brought, mut count) = (0usize, 0usize, 0usize);
+        {
+            let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+            for (a, b, block_bytes, dword_runs) in &direct_meta {
+                sent += *block_bytes;
+                count += dword_runs.len();
+                if gpu.range(..=*a).next_back().is_some_and(|(_, &end)| end >= *b) {
+                    brought += *block_bytes;
+                } else {
+                    brought += dword_runs.iter().map(|&(x, y)| overlap_bytes(&gpu, a + x * 4, a + y * 4)).sum::<usize>();
+                }
+            }
+        }
+        COH[COH_SENT].fetch_add(sent as u64, Relaxed);
+        COH[COH_BROUGHT].fetch_add(brought as u64, Relaxed);
+        COH[COH_DIFF_RUNS].fetch_add(count as u64, Relaxed);
+    }
+    if !direct.is_empty() {
+        let mut pending = DIRECT_SCATTERS.lock().unwrap_or_else(|e| e.into_inner());
+        for dw in direct {
+            if let Some(existing) = pending.iter_mut().find(|e| e.gpu == dw.gpu) {
+                existing.pairs.extend(dw.pairs);
+                existing.blocks.extend(dw.blocks);
+            } else {
+                pending.push(dw);
+            }
+        }
+    }
     if !diffed.is_empty() || !whole.is_empty() {
         let (mut sent, mut brought, mut count) = (0usize, 0usize, 0usize);
         let mut send: Vec<(usize, usize)> = Vec::new();
@@ -2573,8 +2642,11 @@ fn coherent_sweep(made: &Made, blocks: &[(usize, usize)]) {
         COH[COH_BROUGHT].fetch_add(brought as u64, Relaxed);
         COH[COH_DIFF_RUNS].fetch_add(count as u64, Relaxed);
     }
-    for &(from, to) in blocks {
-        if !sent_here.contains(&from) {
+    for (block_idx, &(from, to)) in blocks.iter().enumerate() {
+        if !sent_direct[block_idx]
+            && !diffed.iter().any(|d| d.0 == from)
+            && !whole.iter().any(|w| w.0 == from)
+        {
             mark_cpu_in(&co, made, from, to - from);
         }
     }
@@ -3077,22 +3149,41 @@ fn outside(set: &BTreeMap<usize, usize>, at: usize, end: usize) -> Vec<(usize, u
     out
 }
 
+/// Pre-read `[offset_in_window, dword]` pairs queued directly by `coherent_sweep`
+/// to avoid `DIRTY` BTreeMap churn and redundant `copy_mapped` re-reads.
+struct DirectWindow {
+    buffer: ID3D12Resource,
+    gpu: u64,
+    base_addr: usize,
+    pairs: Vec<[u32; 2]>,
+    blocks: Vec<(usize, usize)>,
+}
+
+static DIRECT_SCATTERS: std::sync::Mutex<Vec<DirectWindow>> = std::sync::Mutex::new(Vec::new());
+
 /// Dirty ranges taken for one submission, with deduplicated window handles.
 pub(crate) struct DirtyBatch {
     /// Distinct mirror window buffers: `(buffer, gpu_va)`.
     pub(crate) windows: Vec<(ID3D12Resource, u64)>,
     /// Ranges cut at window edges: `(title_addr, bytes, window_idx, offset_in_window)`.
     pub(crate) ranges: Vec<(usize, usize, usize, u64)>,
+    /// Pre-read dword pairs per window: `(window_idx, win_base_title_addr, pairs, block_spans)`.
+    pub(crate) direct_scatters: Vec<(usize, usize, Vec<[u32; 2]>, Vec<(usize, usize)>)>,
 }
 
 /// The ranges to send, taken (cut at the windows' edges): deduplicated windows
-/// plus `(title_addr, bytes, window_idx, offset_in_window)`.
+/// plus `(title_addr, bytes, window_idx, offset_in_window)` and pre-read scatter pairs.
 pub(crate) fn take_dirty() -> DirtyBatch {
-    let mut batch = DirtyBatch { windows: Vec::new(), ranges: Vec::new() };
+    let mut batch = DirtyBatch {
+        windows: Vec::new(),
+        ranges: Vec::new(),
+        direct_scatters: Vec::new(),
+    };
     if !on() && !pool_on() {
         return batch;
     }
     let taken = std::mem::take(&mut *DIRTY.lock().unwrap_or_else(|e| e.into_inner()));
+    let direct_taken = std::mem::take(&mut *DIRECT_SCATTERS.lock().unwrap_or_else(|e| e.into_inner()));
     batch.ranges.reserve(taken.len());
     for (mut a, b) in taken {
         let Some(made) = region_of(a) else {
@@ -3118,6 +3209,20 @@ pub(crate) fn take_dirty() -> DirtyBatch {
             }
             a = end;
         }
+    }
+    for dw in direct_taken {
+        if dw.pairs.is_empty() {
+            continue;
+        }
+        let win_idx = match batch.windows.iter().position(|w| w.1 == dw.gpu) {
+            Some(idx) => idx,
+            None => {
+                let idx = batch.windows.len();
+                batch.windows.push((dw.buffer, dw.gpu));
+                idx
+            }
+        };
+        batch.direct_scatters.push((win_idx, dw.base_addr, dw.pairs, dw.blocks));
     }
     batch
 }
