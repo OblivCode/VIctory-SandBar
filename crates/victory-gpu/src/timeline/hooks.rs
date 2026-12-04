@@ -244,13 +244,32 @@ wrapped! {
         released("_Mtx_unlock", lock);
         unsafe { real(lock) }
     };
-    29 TryEnterCriticalSection(lock: Handle) -> u8 => |real: unsafe extern "system" fn(Handle) -> u8| unsafe { real(lock) };
-    30 TryAcquireSRWLockExclusive(lock: Handle) -> u8 => |real: unsafe extern "system" fn(Handle) -> u8| unsafe { real(lock) };
-    31 TryAcquireSRWLockShared(lock: Handle) -> u8 => |real: unsafe extern "system" fn(Handle) -> u8| unsafe { real(lock) };
+    29 WaitForMultipleObjectsEx(count: u32, objects: *const Handle, all: i32, ms: u32, alertable: i32) -> u32 => |real: unsafe extern "system" fn(u32, *const Handle, i32, u32, i32) -> u32| {
+        // (Named by the first of them.)
+        // SAFETY: the caller passes `count` handles.
+        let first = if count > 0 && !objects.is_null() { (unsafe { *objects }) as u64 } else { 0 };
+        wait("WaitForMultipleObjectsEx", first, || unsafe { real(count, objects, all, ms, alertable) })
+    };
+    30 SignalObjectAndWait(signal: Handle, object: Handle, ms: u32, alertable: i32) -> u32 => |real: unsafe extern "system" fn(Handle, Handle, u32, i32) -> u32| {
+        released("SignalObjectAndWait", signal);
+        wait("SignalObjectAndWait", object as u64, || unsafe { real(signal, object, ms, alertable) })
+    };
+    31 SwitchToThread() -> i32 => |real: unsafe extern "system" fn() -> i32| {
+        wait("SwitchToThread", 0, || unsafe { real() })
+    };
+    32 GetQueuedCompletionStatus(port: Handle, bytes: Handle, key: Handle, overlapped: Handle, ms: u32) -> i32 => |real: unsafe extern "system" fn(Handle, Handle, Handle, Handle, u32) -> i32| {
+        wait("GetQueuedCompletionStatus", port as u64, || unsafe { real(port, bytes, key, overlapped, ms) })
+    };
+    33 GetQueuedCompletionStatusEx(port: Handle, entries: Handle, count: u32, removed: Handle, ms: u32, alertable: i32) -> i32 => |real: unsafe extern "system" fn(Handle, Handle, u32, Handle, u32, i32) -> i32| {
+        wait("GetQueuedCompletionStatusEx", port as u64, || unsafe { real(port, entries, count, removed, ms, alertable) })
+    };
+    34 TryEnterCriticalSection(lock: Handle) -> u8 => |real: unsafe extern "system" fn(Handle) -> u8| unsafe { real(lock) };
+    35 TryAcquireSRWLockExclusive(lock: Handle) -> u8 => |real: unsafe extern "system" fn(Handle) -> u8| unsafe { real(lock) };
+    36 TryAcquireSRWLockShared(lock: Handle) -> u8 => |real: unsafe extern "system" fn(Handle) -> u8| unsafe { real(lock) };
 }
 
 /// The wrappers from here on are there for their real functions only.
-const ONLY_REAL: usize = 29;
+const ONLY_REAL: usize = 34;
 
 /// Asks the system for the real functions, and points our own import table
 /// at the wrappers: once, if a timeline is wanted.
