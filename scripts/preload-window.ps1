@@ -3,6 +3,7 @@
 # the window runs on a thread of its own, so it stays responsive while the preload is quiet. Skip (or Esc) ends
 # the preload (what it did is kept) and lets the game start; the window closes when the game's window opens.
 # Nothing here is needed for a start: if the window cannot open, the preload goes on in the console alone.
+# Select-GameExe asks for the title's executable in a window of the same look, when the launcher cannot find it.
 #
 #   . .\scripts\preload-window.ps1
 #   $w = Start-PreloadWindow -Splash (Get-SplashImage $Exe '') -StateFile <file>
@@ -411,4 +412,66 @@ function Complete-PreloadWindow($sync, [string]$Note, [bool]$Ok) {
 
 function Close-PreloadWindow($sync) {
     if ($sync) { $sync.Close = $true }
+}
+
+# Asks for your own dump's game_scarlett_master.exe in a window in the preload window's look: a button opens the
+# file dialog, Cancel (or Esc, or closing it) gives ''. Waits for the answer; runs on an STA thread of its own,
+# as Windows Forms needs. $Note: one line under the title (why it asks). '' as well when it cannot open.
+function Select-GameExe([string]$Note) {
+    $ui = {
+        param($note)
+        Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+        [Windows.Forms.Application]::EnableVisualStyles()
+        $ink = [Drawing.Color]::FromArgb(255, 18, 7, 30)
+        $pink = [Drawing.Color]::FromArgb(255, 255, 77, 148)
+        $white = [Drawing.Color]::White
+        $soft = [Drawing.Color]::FromArgb(255, 205, 200, 212)
+        $form = New-Object Windows.Forms.Form
+        $form.Text = 'VIctory-SandBar'; $form.BackColor = $ink; $form.ForeColor = $white
+        $form.FormBorderStyle = 'FixedDialog'; $form.MaximizeBox = $false; $form.MinimizeBox = $false
+        $form.StartPosition = 'CenterScreen'; $form.AutoScaleMode = 'Dpi'; $form.TopMost = $true
+        $form.ClientSize = New-Object Drawing.Size(560, 230); $form.Font = New-Object Drawing.Font('Segoe UI', 10)
+        $eyebrow = New-Object Windows.Forms.Label
+        $eyebrow.Text = 'VICTORY-SANDBAR'; $eyebrow.ForeColor = $pink; $eyebrow.AutoSize = $true
+        $eyebrow.Font = New-Object Drawing.Font('Segoe UI Semibold', 9); $eyebrow.Location = New-Object Drawing.Point(28, 22)
+        $title = New-Object Windows.Forms.Label
+        $title.Text = 'Where is your game?'; $title.AutoSize = $true
+        $title.Font = New-Object Drawing.Font('Segoe UI Semibold', 18); $title.Location = New-Object Drawing.Point(26, 42)
+        $text = New-Object Windows.Forms.Label
+        $text.Text = "Choose game_scarlett_master.exe in your own dump of the title (Xbox Series build v1.0.2.1). It is remembered.`n$note"
+        $text.ForeColor = $soft; $text.Location = New-Object Drawing.Point(28, 92); $text.Size = New-Object Drawing.Size(504, 66)
+        $choose = New-Object Windows.Forms.Button
+        $choose.Text = 'Choose game_scarlett_master.exe ...'; $choose.FlatStyle = 'Flat'; $choose.BackColor = $pink
+        $choose.ForeColor = $ink; $choose.FlatAppearance.BorderSize = 0; $choose.Font = New-Object Drawing.Font('Segoe UI Semibold', 10)
+        $choose.Location = New-Object Drawing.Point(28, 172); $choose.Size = New-Object Drawing.Size(300, 36)
+        $cancel = New-Object Windows.Forms.Button
+        $cancel.Text = 'Cancel'; $cancel.FlatStyle = 'Flat'; $cancel.ForeColor = $white; $cancel.BackColor = $ink
+        $cancel.FlatAppearance.BorderColor = $soft; $cancel.DialogResult = 'Cancel'
+        $cancel.Location = New-Object Drawing.Point(412, 172); $cancel.Size = New-Object Drawing.Size(120, 36)
+        $form.CancelButton = $cancel; $form.AcceptButton = $choose
+        $form.Tag = ''
+        $choose.Add_Click({
+                $dialog = New-Object Windows.Forms.OpenFileDialog
+                $dialog.Title = 'Your own dump''s game_scarlett_master.exe'
+                $dialog.Filter = 'game_scarlett_master.exe|game_scarlett_master.exe|Programs (*.exe)|*.exe'
+                if ($dialog.ShowDialog($form) -eq 'OK') { $form.Tag = $dialog.FileName; $form.DialogResult = 'OK'; $form.Close() }
+                $dialog.Dispose()
+            })
+        $form.Controls.AddRange(@($eyebrow, $title, $text, $choose, $cancel))
+        [void]$form.ShowDialog()
+        $picked = "$($form.Tag)"
+        $form.Dispose()
+        $picked
+    }
+    try {
+        $rs = [runspacefactory]::CreateRunspace(); $rs.ApartmentState = 'STA'; $rs.Open()
+        $ps = [powershell]::Create(); $ps.Runspace = $rs
+        [void]$ps.AddScript($ui.ToString()).AddArgument($Note)
+        $out = $ps.Invoke()
+        $ps.Dispose(); $rs.Dispose()
+        return "$($out | Select-Object -Last 1)"
+    } catch {
+        Write-Host "No window to ask for the game in ($($_.Exception.Message))."
+        return ''
+    }
 }

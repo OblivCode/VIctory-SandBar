@@ -26,7 +26,10 @@
 # the logs folder under VICTORY_HOME (default %LOCALAPPDATA%\victory); the preload's lines go to a log there too.
 # Every VICTORY_... switch is described in a comment where the code reads it.
 param(
-    [Parameter(Mandatory)][string]$Exe,
+    # The title: without -Exe, game_scarlett_master.exe in VICTORY_GAME_DIR, beside this repository (the release
+    # zip's place), the one chosen before (rig-launcher.json, shared with Play-MyRig.cmd), victory.toml's game_dir,
+    # or ..\NVIDIA.Xbox.v1.0.2.1; else a window asks for it, and the choice is remembered.
+    [string]$Exe = '',
     [ValidateSet('diag', 'release')][string]$Build = 'release',
     [switch]$SeriesS,
     # 1440: output and scene 2560x1440 (Series X, the image is patched); 1080to1440: scene 1920x1080 upscaled by
@@ -113,6 +116,8 @@ $fx = Join-Path $repo 'amd-sdk\FidelityFX\bin'
 if (-not $env:VICTORY_FIDELITYFX_DIR -and (Test-Path -LiteralPath $fx)) { $env:VICTORY_FIDELITYFX_DIR = (Resolve-Path -LiteralPath $fx).ProviderPath }
 
 $victory = Join-Path $repo "target\$Build\victory.exe"
+# The release zip's victory.exe, beside this folder, where nothing is built.
+if (-not (Test-Path $victory) -and (Test-Path (Join-Path $repo 'victory.exe'))) { $victory = Join-Path $repo 'victory.exe' }
 if (-not (Test-Path $victory)) {
     # Not built yet: built here, once.
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Write-Host "No $victory, and no cargo to build it with: install Rust (README), then start this again."; exit 1 }
@@ -124,9 +129,39 @@ if (-not (Test-Path $victory)) {
     } finally { Pop-Location }
     if (-not (Test-Path $victory)) { Write-Host "The build did not make $victory."; exit 1 }
 }
-if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; exit 1 }
-# Absolute before the folder changes below.
-$Exe = (Resolve-Path -LiteralPath $Exe).ProviderPath
+# The title (see -Exe): absolute before the folder changes below.
+$stateFile = Join-Path $homeDir 'rig-launcher.json'
+$state = [pscustomobject]@{}
+if (Test-Path -LiteralPath $stateFile) { try { $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json } catch { } }
+$candidates = @()
+if ($Exe) { $candidates += $Exe }
+else {
+    if ($env:VICTORY_GAME_DIR) { $candidates += $env:VICTORY_GAME_DIR }
+    $candidates += $repo
+    if ($state.PSObject.Properties['exe']) { $candidates += $state.exe }
+    $toml = Join-Path $repo 'victory.toml'
+    if ((Test-Path -LiteralPath $toml) -and ((Get-Content -LiteralPath $toml -Raw) -match "(?m)^\s*game_dir\s*=\s*['""]([^'""]+)['""]")) { $candidates += $Matches[1] }
+    $candidates += (Join-Path $repo '..\NVIDIA.Xbox.v1.0.2.1')
+}
+$found = $null
+foreach ($c in $candidates) {
+    if ($c -and (Test-Path -LiteralPath $c -PathType Container)) { $c = Join-Path $c 'game_scarlett_master.exe' }
+    if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { $found = (Resolve-Path -LiteralPath $c).ProviderPath; break }
+}
+if (-not $found) {
+    $why = if ($Exe) { "Not found: $Exe" } else { '' }
+    $picked = Select-GameExe $why
+    if (-not $picked) { $picked = (Read-Host 'Path to your own dump''s game_scarlett_master.exe (or its folder; Enter: stop)').Trim('"', ' ') }
+    if ($picked -and (Test-Path -LiteralPath $picked -PathType Container)) { $picked = Join-Path $picked 'game_scarlett_master.exe' }
+    if ($picked -and (Test-Path -LiteralPath $picked -PathType Leaf)) { $found = (Resolve-Path -LiteralPath $picked).ProviderPath }
+    if (-not $found) { Write-Host 'No game_scarlett_master.exe: give it with -Exe, or set VICTORY_GAME_DIR.'; exit 2 }
+}
+$Exe = $found
+if (-not $state.PSObject.Properties['exe'] -or $state.exe -ne $Exe) {
+    $state | Add-Member -NotePropertyName exe -NotePropertyValue $Exe -Force
+    New-Item -ItemType Directory -Force -Path $homeDir | Out-Null
+    $state | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $stateFile -Encoding UTF8
+}
 
 # -ForceMfg: MFG Unlocker (github.com/dashdogy/MFG-Unlocker, someone else's MIT mod) fetched by `victory get-mfg`
 # and loaded by victory.exe play, and 3x where frame generation would be 2x.
@@ -160,6 +195,20 @@ if ($SeriesS) { $playArgs += '--series-s' }
 if ($FrameGen) { $playArgs += @('--framegen', [string]$FrameGenX) }
 elseif ($FrameGenReady -and -not $NoFrameGenReady) { $playArgs += '--framegen-ready' }
 foreach ($k in $set.Keys) { $playArgs += @('--set', "$k=$($set[$k])") }
+# The F1 menu's restarts (PRELOAD SHADERS, CLEAR SHADER CACHE, a new console) come back through this script, so a
+# preload shows its window: this script and its own options, the title as $env:VICTORY_MENU_EXE (play.rs
+# set_restart, menu.rs restart_as).
+$q = { param($v) "'" + ("$v" -replace "'", "''") + "'" }
+$again = @('-Exe', '$env:VICTORY_MENU_EXE')
+foreach ($name in $PSBoundParameters.Keys) {
+    if ($name -in 'Exe', 'Preload', 'WarmUsed', 'More', 'NoMenu', 'FixedStep') { continue }
+    $v = $PSBoundParameters[$name]
+    if ($v -is [System.Management.Automation.SwitchParameter]) { if ($v.IsPresent) { $again += "-$name" } }
+    else { $again += @("-$name", (& $q $v)) }
+}
+$mores = @($set.Keys | Where-Object { $_ -notlike 'VICTORY_MENU_*' } | ForEach-Object { "$_=$($set[$_])" })
+if ($mores) { $again += @('-More', (& $q ($mores -join ','))) }
+$playArgs += @('--set', "VICTORY_MENU_SCRIPT=$PSCommandPath", '--set', "VICTORY_MENU_SCRIPT_ARGS=$($again -join ' ')")
 
 # The preload's and the warm-up's lines go to a log of their own; victory.exe play writes the game's.
 $logs = Join-Path $homeDir 'logs'; New-Item -ItemType Directory -Force $logs | Out-Null

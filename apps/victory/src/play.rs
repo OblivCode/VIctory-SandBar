@@ -1558,10 +1558,17 @@ fn set_restart(
     exe: &Path,
     options: &Play,
 ) {
-    settings.insert(
-        "VICTORY_MENU_PLAY".to_owned(),
-        program.to_string_lossy().into_owned(),
-    );
+    // A script that starts `victory play` (scripts\play-nvidia.ps1) can name itself with
+    // `--set VICTORY_MENU_SCRIPT=<script>` and `--set VICTORY_MENU_SCRIPT_ARGS=<its own options>`:
+    // the menu's restarts (PRELOAD SHADERS among them) then go through it and its preload window.
+    let script = settings.get("VICTORY_MENU_SCRIPT").filter(|p| !p.is_empty()).cloned();
+    let script_args = settings.get("VICTORY_MENU_SCRIPT_ARGS").cloned();
+    let (play, args) = match (script, script_args) {
+        (Some(path), Some(args)) => (path, args),
+        _ => (program.to_string_lossy().into_owned(), restart_args(options)),
+    };
+    settings.insert("VICTORY_MENU_PLAY".to_owned(), play);
+    settings.insert("VICTORY_MENU_ARGS".to_owned(), args);
     settings.insert(
         "VICTORY_MENU_EXE".to_owned(),
         exe.to_string_lossy().into_owned(),
@@ -1574,7 +1581,6 @@ fn set_restart(
             cwd.to_string_lossy().into_owned(),
         );
     }
-    settings.insert("VICTORY_MENU_ARGS".to_owned(), restart_args(options));
 }
 
 /// What a start needs once its settings are in the environment.
@@ -2226,6 +2232,18 @@ mod tests {
                 ready && !disabled
             );
         }
+    }
+
+    /// A launcher script that names itself is what the menu's restarts start, with its options.
+    #[test]
+    fn a_script_that_names_itself_is_restarted() {
+        let mut settings = BTreeMap::new();
+        settings.insert("VICTORY_MENU_SCRIPT".to_owned(), r"F:\v\scripts\play-nvidia.ps1".to_owned());
+        settings.insert("VICTORY_MENU_SCRIPT_ARGS".to_owned(), "-Exe $env:VICTORY_MENU_EXE -SeriesS".to_owned());
+        set_restart(&mut settings, Path::new(r"F:\v\victory.exe"), Path::new(r"D:\g\game.exe"), &options());
+        assert_eq!(settings["VICTORY_MENU_PLAY"], r"F:\v\scripts\play-nvidia.ps1");
+        assert_eq!(settings["VICTORY_MENU_ARGS"], "-Exe $env:VICTORY_MENU_EXE -SeriesS");
+        assert_eq!(Path::new(&settings["VICTORY_MENU_EXE"]), Path::new(r"D:\g\game.exe"));
     }
 
     #[test]

@@ -46,8 +46,8 @@ copied there every frame.
 ## Download
 
 **[Latest release](https://github.com/SandBar-developer/VIctory-SandBar/releases)**:
-a zip with `victory.exe`, the launcher `Play-VIctory.cmd` and the rig launcher
-`Play-MyRig.cmd`. No game files.
+a zip with `victory.exe`, the launcher `Play-VIctory.cmd` (with its `scripts`
+folder) and the rig launcher `Play-MyRig.cmd`. No game files.
 
 ## Quick start
 
@@ -55,7 +55,9 @@ a zip with `victory.exe`, the launcher `Play-VIctory.cmd` and the rig launcher
    dump** of the title's Xbox Series build v1.0.2.1.
 2. Double-click `Play-VIctory.cmd`: it starts the game through `victory play`
    with every default setting, as Series X on a card with 12 GB of memory or
-   more and as Series S below (a console chosen in F1 wins). `Play-MyRig.cmd`
+   more and as Series S below (a console chosen in F1 wins). If the game is
+   not beside it, a window asks for `game_scarlett_master.exe` once; a shader
+   preload (F1's PRELOAD SHADERS) shows its progress in a window. `Play-MyRig.cmd`
    checks the PC first and picks settings
    ([docs/rig-launcher.md](docs/rig-launcher.md)). Windows may say the
    publisher is unknown: "More info", then "Run anyway".
