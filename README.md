@@ -7,6 +7,9 @@ generation, the F1 menu), and its own focus is the memory model: the title's
 memory placed in the card's memory over resizable BAR ("ReBar"), instead of
 copied there every frame.
 
+**The name:** SandBar places the title's memory over resizable BAR one page at a time,
+like grains of sand, instead of in large blocks. Hence Sand + BAR.
+
 ![Before and after: where the title's memory lives and what is copied](docs/images/memory-model.png)
 
 > [!IMPORTANT]
