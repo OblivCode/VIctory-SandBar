@@ -50,8 +50,9 @@ const FETCH_D3D12: &str = include_str!("../../../scripts/get-d3d12.ps1");
 /// The two AMD files FSR 3 frame generation loads.
 const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"];
 
-/// The settings the title is started with (`scripts\play-nvidia.ps1` has
-/// the same, with what each is for).
+/// The settings the title is started with: the one list (`scripts\play-nvidia.ps1`
+/// and `scripts\play.ps1` start the title through `victory play` and add only their
+/// options with `--set`).
 const SETTINGS: &[(&str, &str)] = &[
     // Submission and copy machinery
     ("VICTORY_THIN", "1"),
@@ -934,8 +935,8 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
     Ok(logs.join(format!("{LOG_PREFIX}{}-{}.log", stamp(now), std::process::id())))
 }
 
-/// The start of the built-in launcher's log names (scripts\play-nvidia.ps1's
-/// are `victory-sandbar-<date>-<time>.log`, kept apart from these).
+/// The start of the built-in launcher's log names (scripts\play-nvidia.ps1's own,
+/// for its preload, are `victory-sandbar-script-<date>-<time>.log`, kept apart from these).
 const LOG_PREFIX: &str = "victory-sandbar-play-";
 
 /// Runs the fetcher: NVIDIA's files from NVIDIA's GitHub into `to`.
@@ -1300,7 +1301,7 @@ fn prefer_hardware_rt(s: &mut BTreeMap<String, String>, card: impl FnOnce() -> b
 }
 
 /// [`prefer_hardware_rt`] on this process's environment, before the title starts: the one place
-/// both launchers go through (`victory play` and scripts\play-nvidia.ps1's `victory run`), and
+/// starts go through (`victory play`, which the scripts start too, and `victory run`), and
 /// before anything reads `VICTORY_HW_RT` (the HLE module list, the translator).
 #[cfg(windows)]
 pub(crate) fn prefer_hardware_rt_env() {

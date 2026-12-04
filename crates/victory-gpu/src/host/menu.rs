@@ -14,9 +14,9 @@
 //!
 //! The settings are read once at start, so a change is saved at once (as well as by the save
 //! lines) to the file
-//! `VICTORY_MENU_FILE` names (`scripts\play-nvidia.ps1` sets it to
-//! `sandbar-settings.txt` in the repository's folder and applies it at every
-//! start) and takes effect at the next start; "SAVE AND RESTART" starts the
+//! `VICTORY_MENU_FILE` names (`victory play`, which `scripts\play-nvidia.ps1`
+//! starts too, sets it to `sandbar-settings.txt` in `VICTORY_HOME` or
+//! `%LOCALAPPDATA%ictory` and applies it at every start) and takes effect at the next start; "SAVE AND RESTART" starts the
 //! launcher again (`VICTORY_MENU_PLAY`, with `VICTORY_MENU_ARGS`) and ends
 //! this run. The `VICTORY_MENU_...` settings are the launcher's own choices
 //! (DLSS mode, frame generation, frame rate, console, picture size), which it
