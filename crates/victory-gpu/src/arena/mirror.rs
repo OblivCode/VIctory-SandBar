@@ -1207,6 +1207,18 @@ fn insert(set: &mut BTreeMap<usize, usize>, mut from: usize, mut to: usize) {
     if from >= to {
         return;
     }
+    if let Some((&a, &b)) = set.range(..=to).next_back() {
+        if b < from {
+            set.insert(from, to);
+            return;
+        }
+        if a <= from && b >= to {
+            return;
+        }
+    } else {
+        set.insert(from, to);
+        return;
+    }
     // The ranges that touch it are taken out and joined into it.
     let touching: Vec<(usize, usize)> = set.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&a, &b)| (a, b)).collect();
     for (a, b) in touching {
@@ -1274,6 +1286,36 @@ fn mark(made: &Made, at: usize, len: usize) {
     for (a, b) in runs {
         let (a, b) = ((made.at + a * TILE).max(from), (made.at + b * TILE).min(to));
         insert(&mut dirty, a, b);
+    }
+}
+
+/// Batched [`mark`] for many `(start, end)` ranges under one `DIRTY` lock.
+fn mark_many(made: &Made, ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let mut dirty = {
+        let _locking = crate::timeline::span("mirror: the to-send lock");
+        DIRTY.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    let end_max = made.at + made.len;
+    for &(at, end) in ranges {
+        let (from, to) = (at.max(made.at), end.min(end_max));
+        if from >= to {
+            continue;
+        }
+        let first_tile = (from - made.at) / TILE;
+        let last_tile = (to - 1 - made.at) / TILE;
+        if first_tile == last_tile {
+            if made.is_committed(first_tile) {
+                insert(&mut dirty, from, to);
+            }
+            continue;
+        }
+        for (a, b) in made.committed_runs(first_tile, last_tile + 1) {
+            let (a, b) = ((made.at + a * TILE).max(from), (made.at + b * TILE).min(to));
+            insert(&mut dirty, a, b);
+        }
     }
 }
 
@@ -2093,6 +2135,15 @@ fn inside(set: &BTreeMap<usize, usize>, at: usize, end: usize) -> Vec<(usize, us
     out
 }
 
+/// Total bytes of `[at, end)` covered by `set`, without allocating.
+fn overlap_bytes(set: &BTreeMap<usize, usize>, at: usize, end: usize) -> usize {
+    set.range(..end)
+        .rev()
+        .take_while(|&(_, &e)| e > at)
+        .map(|(&a, &b)| b.min(end) - a.max(at))
+        .sum()
+}
+
 /// Takes `[a, b)` out of the ranges of `set` (a range over its edges cut).
 fn remove(set: &mut BTreeMap<usize, usize>, a: usize, b: usize) {
     if a >= b {
@@ -2159,6 +2210,14 @@ fn read_title(a: usize, b: usize) -> Box<[u32]> {
     let mut words = vec![0u32; (b - a) / 4].into_boxed_slice();
     crate::host::copy_mapped(words.as_mut_ptr().cast(), a as *const u8, words.len() * 4, false);
     words
+}
+
+/// [`read_title`] into a reused scratch buffer.
+fn read_title_into(buf: &mut Vec<u32>, a: usize, b: usize) {
+    let words = (b - a) / 4;
+    buf.resize(words, 0);
+    buf.fill(0);
+    crate::host::copy_mapped(buf.as_mut_ptr().cast(), a as *const u8, words * 4, false);
 }
 
 /// The title's CPU wrote `[at, end)` of the pool: the parts to send, and of
@@ -2378,23 +2437,31 @@ fn coherent_sweep(made: &Made, blocks: &[(usize, usize)]) {
     // [`narrow_on`]: the blocks seen in conflict, their copy now and runs.
     let mut fresh: BTreeMap<usize, (Box<[u32]>, Vec<(usize, usize)>)> = BTreeMap::new();
     let mut joinable: Vec<(usize, usize)> = Vec::with_capacity(blocks.len());
+    let mut scratch: Vec<u32> = Vec::new();
     for &(a, b) in blocks {
         if co.synced_whole(a, b) {
             if quiet > 0 {
                 co.last.insert(a, (b, now));
             }
             if mode == Mode::Diff {
-                let cur = read_title(a, b);
-                read += cur.len() * 4;
+                read_title_into(&mut scratch, a, b);
+                read += scratch.len() * 4;
                 match co.shadows.get_mut(&a) {
                     Some(old) => {
-                        let runs = diff_runs(old, &cur).into_iter().map(|(x, y)| (a + x * 4, a + y * 4)).collect();
-                        *old = cur;
+                        let dword_runs = diff_runs(old, &scratch);
+                        if old.len() == scratch.len() {
+                            for &(x, y) in &dword_runs {
+                                old[x..y].copy_from_slice(&scratch[x..y]);
+                            }
+                        } else {
+                            *old = scratch.as_slice().into();
+                        }
+                        let runs = dword_runs.into_iter().map(|(x, y)| (a + x * 4, a + y * 4)).collect();
                         diffed.push((a, runs));
                     }
                     // (None: not met; kept from now on, sent as outside the set.)
                     None => {
-                        co.shadows.insert(a, cur);
+                        co.shadows.insert(a, scratch.as_slice().into());
                     }
                 }
             }
@@ -2409,31 +2476,35 @@ fn coherent_sweep(made: &Made, blocks: &[(usize, usize)]) {
         if co.not_held(a, b).is_empty() || !meets(&GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()), a, b) {
             continue;
         }
-        let cur = read_title(a, b);
-        read += cur.len() * 4;
-        match co.candidates.remove(&a) {
-            Some(old) => {
-                co.candidate_bytes -= old.len() * 4;
-                let runs: Vec<(usize, usize)> = diff_runs(&old, &cur).into_iter().map(|(x, y)| (a + x * 4, a + y * 4)).collect();
-                let conflict = {
-                    let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-                    runs.iter().any(|&(x, y)| meets(&gpu, x, y))
-                };
-                if conflict {
-                    COH[COH_CONFLICTS].fetch_add(1, Relaxed);
-                    joinable.push((a, b));
-                    fresh.insert(a, (cur, runs));
-                } else {
-                    co.candidate_bytes += cur.len() * 4;
-                    co.candidates.insert(a, cur);
+        read_title_into(&mut scratch, a, b);
+        read += scratch.len() * 4;
+        if let Some(old) = co.candidates.get_mut(&a) {
+            let dword_runs = diff_runs(old, &scratch);
+            let runs: Vec<(usize, usize)> = dword_runs.iter().map(|&(x, y)| (a + x * 4, a + y * 4)).collect();
+            let conflict = {
+                let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+                runs.iter().any(|&(x, y)| meets(&gpu, x, y))
+            };
+            if old.len() == scratch.len() {
+                for &(x, y) in &dword_runs {
+                    old[x..y].copy_from_slice(&scratch[x..y]);
                 }
+            } else {
+                let old_bytes = old.len() * 4;
+                *old = scratch.as_slice().into();
+                co.candidate_bytes = co.candidate_bytes - old_bytes + scratch.len() * 4;
             }
-            None => {
-                if co.candidate_bytes + cur.len() * 4 <= coherent_most() {
-                    co.candidate_bytes += cur.len() * 4;
-                    co.candidates.insert(a, cur);
-                }
+            if conflict
+                && let Some(cur) = co.candidates.remove(&a)
+            {
+                co.candidate_bytes -= cur.len() * 4;
+                COH[COH_CONFLICTS].fetch_add(1, Relaxed);
+                joinable.push((a, b));
+                fresh.insert(a, (cur, runs));
             }
+        } else if co.candidate_bytes + scratch.len() * 4 <= coherent_most() {
+            co.candidate_bytes += scratch.len() * 4;
+            co.candidates.insert(a, scratch.as_slice().into());
         }
     }
     let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -2482,22 +2553,22 @@ fn coherent_sweep(made: &Made, blocks: &[(usize, usize)]) {
         {
             let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
             for (_, runs) in &diffed {
-                brought += runs.iter().flat_map(|&(a, b)| inside(&gpu, a, b)).map(|(a, b)| b - a).sum::<usize>();
+                brought += runs.iter().map(|&(a, b)| overlap_bytes(&gpu, a, b)).sum::<usize>();
                 send.extend(coalesce(runs, DIFF_GAP, &gpu));
             }
             let air = DECLARED_AIR.lock().unwrap_or_else(|e| e.into_inner());
             for &(x, y) in &whole {
                 for (a, b) in outside(&air, x, y) {
-                    brought += inside(&gpu, a, b).iter().map(|(s, e)| e - s).sum::<usize>();
+                    brought += overlap_bytes(&gpu, a, b);
                     send.push((a, b));
                 }
             }
         }
-        for (a, b) in send {
+        for &(a, b) in &send {
             sent += b - a;
             count += 1;
-            mark(made, a, b - a);
         }
+        mark_many(made, &send);
         COH[COH_SENT].fetch_add(sent as u64, Relaxed);
         COH[COH_BROUGHT].fetch_add(brought as u64, Relaxed);
         COH[COH_DIFF_RUNS].fetch_add(count as u64, Relaxed);
@@ -3006,14 +3077,23 @@ fn outside(set: &BTreeMap<usize, usize>, at: usize, end: usize) -> Vec<(usize, u
     out
 }
 
-/// The ranges to send, taken (cut at the windows' edges): title address,
-/// bytes, the window's buffer and the offset in it.
-pub(crate) fn take_dirty() -> Vec<(usize, usize, ID3D12Resource, u64)> {
+/// Dirty ranges taken for one submission, with deduplicated window handles.
+pub(crate) struct DirtyBatch {
+    /// Distinct mirror window buffers: `(buffer, gpu_va)`.
+    pub(crate) windows: Vec<(ID3D12Resource, u64)>,
+    /// Ranges cut at window edges: `(title_addr, bytes, window_idx, offset_in_window)`.
+    pub(crate) ranges: Vec<(usize, usize, usize, u64)>,
+}
+
+/// The ranges to send, taken (cut at the windows' edges): deduplicated windows
+/// plus `(title_addr, bytes, window_idx, offset_in_window)`.
+pub(crate) fn take_dirty() -> DirtyBatch {
+    let mut batch = DirtyBatch { windows: Vec::new(), ranges: Vec::new() };
     if !on() && !pool_on() {
-        return Vec::new();
+        return batch;
     }
     let taken = std::mem::take(&mut *DIRTY.lock().unwrap_or_else(|e| e.into_inner()));
-    let mut out = Vec::with_capacity(taken.len());
+    batch.ranges.reserve(taken.len());
     for (mut a, b) in taken {
         let Some(made) = region_of(a) else {
             continue;
@@ -3022,14 +3102,24 @@ pub(crate) fn take_dirty() -> Vec<(usize, usize, ID3D12Resource, u64)> {
         while a < b {
             let end = b.min(made.at + ((a - made.at) / WINDOW + 1) * WINDOW);
             match made.window_of(a) {
-                Some((window, offset)) => out.push((a, end - a, window.buffer.clone(), offset)),
+                Some((window, offset)) => {
+                    let win_idx = match batch.windows.iter().position(|w| w.1 == window.gpu) {
+                        Some(idx) => idx,
+                        None => {
+                            let idx = batch.windows.len();
+                            batch.windows.push((window.buffer.clone(), window.gpu));
+                            idx
+                        }
+                    };
+                    batch.ranges.push((a, end - a, win_idx, offset));
+                }
                 // (Marked only in committed tiles, whose window is made first.)
                 None => tracing::error!(at = format_args!("{a:#x}"), "arena mirror: a range to send in a window without a buffer dropped"),
             }
             a = end;
         }
     }
-    out
+    batch
 }
 
 /// Ranges `(at, len)` a submission could not send ([`Refused::NoUpload`]):
