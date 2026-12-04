@@ -826,6 +826,104 @@ fn format_bytes(fmt: DXGI_FORMAT) -> u64 {
     crate::resource::element(fmt.0 as u32).map_or(12, |(b, _)| b)
 }
 
+/// `VICTORY_HWRT_READABLE_CACHE=0`: [`readable_len`] asks Windows every
+/// time, as before. On by default: the 64 KiB blocks found readable are
+/// kept ([`READABLE`]) and asked about again only after the title unmaps
+/// them ([`title_memory_freed`]).
+///
+/// Why: `VirtualQuery` waits for the address space's lock, which the
+/// title's remaps hold (`XMemMapPhysicalPages`, 20-45 ms a frame on one of
+/// its threads). Asked on the list threads as a build's inputs are prepared
+/// (`inputs::small_copy`), single calls took 6-43 ms and the card sat idle
+/// 12 ms a frame on them (Series S, city, RT on, pages on the card,
+/// 2026-12-04, traces alias-trace and slow-query-2).
+fn readable_cache() -> bool {
+    crate::toggled!("VICTORY_HWRT_READABLE_CACHE")
+}
+
+/// Title memory last found committed and readable, by range: start ->
+/// (end, whether the end is where readable memory stops, as a look that ran
+/// past it found). Cut where the title unmaps or maps ([`readable_forget`]);
+/// a look a change overlapped while it looked keeps nothing ([`FORGOTTEN`]).
+static READABLE: Mutex<std::collections::BTreeMap<u64, (u64, bool)>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// The ranges forgotten lately, with [`READABLE_EPOCH`] after each.
+static FORGOTTEN: Mutex<std::collections::VecDeque<(u64, u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
+const FORGOTTEN_KEPT: usize = 1024;
+static READABLE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// [`readable_len`]'s answers from [`READABLE`] (all readable, readable up
+/// to a known end), and those asked of Windows (with the cache on).
+static READABLE_HITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The title unmaps or maps `[lo, hi)`: it is asked about again.
+pub(crate) fn readable_forget(lo: u64, hi: u64) {
+    if lo >= hi {
+        return;
+    }
+    {
+        let mut log = FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = READABLE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+        if log.len() >= FORGOTTEN_KEPT {
+            log.pop_front();
+        }
+        log.push_back((epoch, lo, hi));
+    }
+    let mut map = READABLE.lock().unwrap_or_else(|e| e.into_inner());
+    readable_cut(&mut map, lo, hi);
+}
+
+/// `[lo, hi)` taken out of `map`: what lay before it ends there, its end no
+/// longer known; what lay after keeps its own.
+fn readable_cut(map: &mut std::collections::BTreeMap<u64, (u64, bool)>, lo: u64, hi: u64) {
+    let hit: Vec<(u64, u64, bool)> = map
+        .range(..hi)
+        .rev()
+        .take_while(|&(_, &(e, _))| e > lo)
+        .map(|(&s, &(e, c))| (s, e, c))
+        .collect();
+    for (s, e, c) in hit {
+        map.remove(&s);
+        if s < lo {
+            map.insert(s, (lo, false));
+        }
+        if e > hi {
+            map.insert(hi, (e, c));
+        }
+    }
+}
+
+/// `[s, e)` readable (`stops`: and not past `e`), joined with what it
+/// overlaps.
+fn readable_put(map: &mut std::collections::BTreeMap<u64, (u64, bool)>, s: u64, e: u64, stops: bool) {
+    let (mut s, mut e, mut stops) = (s, e, stops);
+    let over: Vec<(u64, u64, bool)> = map.range(..=e).filter(|&(&a, &(b, _))| a <= e && b >= s).map(|(&a, &(b, c))| (a, b, c)).collect();
+    for (a, b, c) in over {
+        map.remove(&a);
+        s = s.min(a);
+        if b > e {
+            (e, stops) = (b, c);
+        } else if b == e {
+            stops |= c;
+        }
+    }
+    map.insert(s, (e, stops));
+}
+
+/// What [`READABLE`] says of `[addr, end)`: the readable bytes from `addr`
+/// (`end - addr` all of it), or `None` to ask.
+fn readable_known(addr: u64, end: u64) -> Option<u64> {
+    let map = READABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, &(e, stops)) = map.range(..=addr).next_back()?;
+    if e >= end {
+        Some(end - addr)
+    } else if e > addr && stops {
+        Some(e - addr)
+    } else {
+        None
+    }
+}
+
 /// Returns how many contiguous committed, CPU-readable bytes exist starting at
 /// `addr` (capped at `max_bytes`).
 fn readable_len(addr: u64, max_bytes: u64) -> u64 {
@@ -871,15 +969,21 @@ fn readable_len(addr: u64, max_bytes: u64) -> u64 {
     CPU_READS[0].fetch_add(1, Ordering::Relaxed);
     let mut cur = addr;
     let end = addr.saturating_add(max_bytes);
+    let cache = readable_cache();
+    if let Some(n) = cache.then(|| readable_known(addr, end)).flatten() {
+        READABLE_HITS[usize::from(n < max_bytes)].fetch_add(1, Ordering::Relaxed);
+        return n;
+    }
+    let epoch = READABLE_EPOCH.load(Ordering::Acquire);
+    // Whether the walk stopped at memory not readable (not at `end`).
+    let mut stopped = false;
     while cur < end {
         CPU_READS[1].fetch_add(1, Ordering::Relaxed);
         let mut mbi = MemBasicInfo::default();
         // SAFETY: plain VirtualQuery on a process VA.
         let got = unsafe { VirtualQuery(cur as *const std::ffi::c_void, &mut mbi, size_of::<MemBasicInfo>()) };
-        if got == 0 || mbi.state != MEM_COMMIT {
-            break;
-        }
-        if (mbi.protect & 0xFF) == PAGE_NOACCESS || (mbi.protect & PAGE_GUARD) != 0 {
+        if got == 0 || mbi.state != MEM_COMMIT || (mbi.protect & 0xFF) == PAGE_NOACCESS || (mbi.protect & PAGE_GUARD) != 0 {
+            stopped = got != 0;
             break;
         }
         let next = (mbi.base_address as u64).saturating_add(mbi.region_size as u64);
@@ -887,6 +991,20 @@ fn readable_len(addr: u64, max_bytes: u64) -> u64 {
             break;
         }
         cur = next.min(end);
+    }
+    if cache {
+        READABLE_HITS[2].fetch_add(1, Ordering::Relaxed);
+        // (Nothing kept if a change overlapped it while it looked: what was
+        // found there may be gone.)
+        let changed = {
+            let log = FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
+            log.front().is_some_and(|&(first, _, _)| first > epoch + 1)
+                || log.iter().any(|&(e, lo, hi)| e > epoch && lo < cur.max(addr + 1) && addr < hi)
+        };
+        if !changed && cur > addr {
+            let mut map = READABLE.lock().unwrap_or_else(|e| e.into_inner());
+            readable_put(&mut map, addr, cur, stopped);
+        }
     }
     cur.saturating_sub(addr)
 }
@@ -2891,6 +3009,11 @@ pub(crate) fn report_line(frames: f64) {
     );
     let [freed, walks] = FREED_COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
     tracing::info!("hardware RT, unmapped title memory forgotten per frame: {freed:.1} ranges (joined) in {walks:.1} walks");
+    let [known, unreadable, asked] = READABLE_HITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    let blocks = READABLE.lock().unwrap_or_else(|e| e.into_inner()).len();
+    tracing::info!(
+        "hardware RT, title memory's readability per frame: {known:.1} looks answered all readable by the ranges known, {unreadable:.1} readable up to a known end, {asked:.1} asked of Windows; {blocks} ranges known (VICTORY_HWRT_READABLE_CACHE)"
+    );
     if freeze_on() {
         tracing::info!(left_out = FROZEN.load(Ordering::Relaxed), "VICTORY_HWRT_FREEZE: BLAS requests left out so far (each BLAS keeps its first build)");
     }
@@ -6389,6 +6512,7 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     if len == 0 || !requested() {
         return;
     }
+    readable_forget(at as u64, (at as u64).saturating_add(len as u64));
     let Some(mgr) = manager() else { return };
     let lo = at as u64;
     let hi = lo.saturating_add(len as u64);
@@ -6499,6 +6623,21 @@ mod tests {
     use victory_shader::emit::RayQueries;
 
     const SMALL: Caps = Caps { builds: 2, bytes: 100, refits: 3 };
+
+    #[test]
+    fn readable_ranges_join_cut_and_keep_known_ends() {
+        let mut m = std::collections::BTreeMap::new();
+        super::readable_put(&mut m, 0x1000, 0x3000, false);
+        super::readable_put(&mut m, 0x2000, 0x5000, true);
+        assert_eq!(m.iter().map(|(&s, &v)| (s, v)).collect::<Vec<_>>(), vec![(0x1000, (0x5000, true))]);
+        // A change in the middle: before it, the end is no longer known.
+        super::readable_cut(&mut m, 0x2000, 0x3000);
+        assert_eq!(m.iter().map(|(&s, &v)| (s, v)).collect::<Vec<_>>(), vec![(0x1000, (0x2000, false)), (0x3000, (0x5000, true))]);
+        // Apart ranges stay apart; a cut over all of one takes it.
+        super::readable_put(&mut m, 0x8000, 0x9000, false);
+        super::readable_cut(&mut m, 0x2800, 0x6000);
+        assert_eq!(m.iter().map(|(&s, &v)| (s, v)).collect::<Vec<_>>(), vec![(0x1000, (0x2000, false)), (0x8000, (0x9000, false))]);
+    }
 
     /// #3706: every size the title is told, at prebuild and after a build,
     /// is a multiple of 256, so what the title places after a structure
