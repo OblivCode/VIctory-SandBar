@@ -885,6 +885,32 @@ fn placing() -> bool {
     !placed
 }
 
+/// `VICTORY_SUBMIT_FREE_CORE=1`: the logical processors of one fast core (both
+/// SMT siblings, the last fast core) that `victory-hle` keeps the title's
+/// threads off, so that [`decide`] finds that core free and gives it to the
+/// submitting thread alone; `0`: off (the default). A diagnostics or `ab`
+/// build can flip it while the title runs with `VICTORY_AB`.
+///
+/// Why: the title pins its threads to every processor (0xff, 0x3fff,
+/// 0xffffff, ...), so the submitting thread was put on 6-7 beside title
+/// threads, and stood ready for a processor 23 % of the time (1-4 ms at a
+/// time, about 107 times a frame) while 0-5 were 45 % idle (WPR trace, Ryzen
+/// AI 9 HX 370, 2026-12-03).
+pub fn submit_free_core() -> usize {
+    if crate::asked_for!("VICTORY_SUBMIT_FREE_CORE") { free_core_mask(Machine::here()) } else { 0 }
+}
+
+/// The last fast core's logical processors, where there is another fast core
+/// to leave the title (none otherwise).
+fn free_core_mask(m: &Machine) -> usize {
+    let fast = m.fast();
+    let Some(last) = m.lps.iter().filter(|l| l.bit() & fast != 0).max_by_key(|l| l.lp) else {
+        return 0;
+    };
+    let bits = m.core(last.core);
+    if fast & !bits == 0 { 0 } else { bits as usize }
+}
+
 /// A thread of the title's was given the logical processors `mask` of group
 /// `group` (`victory-hle`'s `SetThreadGroupAffinity`, after its remap): a
 /// mask not seen before decides our threads' places again.
@@ -1247,6 +1273,27 @@ mod tests {
         // nothing decided.
         assert_eq!(decide(&m, &[], None), None);
         assert_eq!(decide(&m, &[0xffff_ffff, u64::MAX], None), None);
+    }
+
+    /// Ryzen AI 9 HX 370: four fast cores (0-7) and eight slow ones (8-23),
+    /// SMT. The title's 0-7 are every fast processor: the submitting thread
+    /// shares a core with its threads, unless `VICTORY_SUBMIT_FREE_CORE`
+    /// keeps them off the last fast core (6-7), which is then its alone.
+    #[test]
+    fn with_the_title_on_every_fast_core_one_is_kept_free_for_the_submitting_thread() {
+        let m = machine(12, 2, |c| u8::from(c < 4), |c| usize::from(c >= 4), &[16 * MB, 8 * MB]);
+        assert_eq!(free_core_mask(&m), 0xc0);
+        assert_eq!(decide(&m, &TITLE, None).unwrap().submit, 0xc0);
+        let off = free_core_mask(&m) as u64;
+        let kept: Vec<u64> = TITLE.iter().map(|k| if k & !off != 0 { k & !off } else { *k }).collect();
+        assert!(kept.iter().all(|k| k & off == 0));
+        let p = decide(&m, &kept, None).unwrap();
+        // (Its caches, 16 and 8 MB, count as V-Cache: the helpers stay as
+        // they were, as in the run.)
+        assert_eq!((p.submit, p.helpers), (0xc0, 0));
+        // One fast core only: nothing kept from the title.
+        let m = machine(4, 2, |c| u8::from(c < 1), |_| 0, &[8 * MB]);
+        assert_eq!(free_core_mask(&m), 0);
     }
 
     /// Ryzen 9 7950X3D: two caches of eight cores with SMT, the larger on

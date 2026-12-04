@@ -368,7 +368,7 @@ fn world_reached(before: u64, drawn: u64) -> bool {
 }
 
 #[cfg(windows)]
-pub use cores::{title_affinities_again, title_affinity};
+pub use cores::{submit_free_core, title_affinities_again, title_affinity};
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
