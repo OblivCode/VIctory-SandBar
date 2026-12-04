@@ -46,15 +46,19 @@ copied there every frame.
 ## Download
 
 **[Latest release](https://github.com/SandBar-developer/VIctory-SandBar/releases)**:
-a zip with `victory.exe` and the rig launcher `Play-MyRig.cmd`. No game files.
+a zip with `victory.exe`, the launcher `Play-VIctory.cmd` and the rig launcher
+`Play-MyRig.cmd`. No game files.
 
 ## Quick start
 
 1. Put the zip's contents next to `game_scarlett_master.exe` in **your own
    dump** of the title's Xbox Series build v1.0.2.1.
-2. Double-click `victory.exe` (or `Play-MyRig.cmd`, which checks the PC first
-   and picks settings: [docs/rig-launcher.md](docs/rig-launcher.md)). Windows
-   may say the publisher is unknown: "More info", then "Run anyway".
+2. Double-click `Play-VIctory.cmd`: it starts the game through `victory play`
+   with every default setting, as Series X on a card with 12 GB of memory or
+   more and as Series S below (a console chosen in F1 wins). `Play-MyRig.cmd`
+   checks the PC first and picks settings
+   ([docs/rig-launcher.md](docs/rig-launcher.md)). Windows may say the
+   publisher is unknown: "More info", then "Run anyway".
 3. The first start asks once to download NVIDIA's DLSS files (about 70 MB), and
    builds every shader before the first frame. This takes a while, once per
    version.

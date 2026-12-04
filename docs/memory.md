@@ -475,11 +475,12 @@ The title's own threads, measured when `VICTORY_NO_GUARDS` and
 Other single measurements on the same machine are in the sections above
 (descriptor heap 35 ms → 1.3 ms; constant fills 37 ms; landing ~6 ms).
 
-Title thread priorities: `victory play` keeps the layer's default (the
-title's idle-priority threads raised to below normal), while
-`scripts\play.ps1` sets `VICTORY_TITLE_PRIORITIES=0` (as the title asks). One
-run with the layer's default measured 23.2 fps against 22.4-22.5 fps with
-`=0`, within noise.
+Title thread priorities: `victory play` sets `VICTORY_TITLE_PRIORITIES=0`
+(the title keeps the priorities it asks for); without it the layer raises the
+title's idle-priority threads to below normal. One run with the layer's default
+measured 23.2 fps against 22.4-22.5 fps with `=0`, within noise; again 15.0
+against 15.3 fps (2026-12-05, city save, RTX 3080, Series S, ray tracing on),
+within noise.
 
 The layer no longer holds the title back: what each present waits on is
 mostly the title's own threads, and the rest of the frame rests on the

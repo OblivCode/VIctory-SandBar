@@ -50,9 +50,9 @@ const FETCH_D3D12: &str = include_str!("../../../scripts/get-d3d12.ps1");
 /// The two AMD files FSR 3 frame generation loads.
 const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"];
 
-/// The settings the title is started with: the one list (`scripts\play-nvidia.ps1`
-/// and `scripts\play.ps1` start the title through `victory play` and add only their
-/// options with `--set`).
+/// The settings the title is started with: the one list (`Play-VIctory.cmd`,
+/// `Play-MyRig.cmd` and `scripts\play-nvidia.ps1` start the title through
+/// `victory play` and add only their options).
 const SETTINGS: &[(&str, &str)] = &[
     // Submission and copy machinery
     ("VICTORY_THIN", "1"),
@@ -126,6 +126,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // indices, unaligned transforms) on the card, from what this frame's shaders wrote: no smear
     // in reflections (RTX 3080, Jason's house, Series X 1440, 2026-12-04). Read only with RT on.
     ("VICTORY_HWRT_CARD_DECODE", "1"),
+    // The title's threads keep the priorities it asks for (its idle-priority threads are not
+    // raised to below normal): 15.3 fps against 15.0 raised (city save, RTX 3080, Series S, ray
+    // tracing on, 2026-12-05), within noise either way.
+    ("VICTORY_TITLE_PRIORITIES", "0"),
     // NaN and infinity in written colours become 0 (no black blobs spread
     // by blur and the temporal upscaler)
     ("VICTORY_NAN_SCRUB", "1"),

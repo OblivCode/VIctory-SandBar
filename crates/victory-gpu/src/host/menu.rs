@@ -888,7 +888,7 @@ fn index_of(item: &Item, value: &str) -> Option<usize> {
 }
 
 /// What the menu shows for `value`: its label, an unknown value as itself,
-/// and a value the launcher did not set (a start without play.ps1) as
+/// and a value the launcher did not set (a start without `victory play`) as
 /// "NOT SET" rather than a blank.
 fn shown_value(item: &Item, value: &str) -> String {
     match index_of(item, value) {
