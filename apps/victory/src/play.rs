@@ -85,7 +85,9 @@ const SETTINGS: &[(&str, &str)] = &[
     // Shader writes into big write-combined copies stay on the card
     ("VICTORY_WC_NO_BACK", "1"),
     ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
-    // The title's page-mapping copies kept without Windows views
+    // The title's page-mapping copies kept without Windows views (copies only: with the pool
+    // too, `1`, Series S city RT ran 11.4 fps against 12.3 and its worst hitches twice as long,
+    // 2026-12-04)
     ("VICTORY_SOFT_VIEWS", "copies"),
     // Textures
     ("VICTORY_TEXTURE_POOL", "1"),
@@ -135,6 +137,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // raised to below normal): 15.3 fps against 15.0 raised (city save, RTX 3080, Series S, ray
     // tracing on, 2026-12-05), within noise either way.
     ("VICTORY_TITLE_PRIORITIES", "0"),
+    // Hardware RT: shader writes stay on the card, as without RT (no 16-18 ms copy-back a frame).
+    // The first thing to set to 0 if the device is lost with RT on (1 in 6 runs on an RTX 3080
+    // with hwrt-direct, 2026-12-03; none in 3 city runs on the arena branch, 2026-12-04).
+    ("VICTORY_HWRT_CARD_WRITES", "1"),
     // NaN and infinity in written colours become 0 (no black blobs spread
     // by blur and the temporal upscaler)
     ("VICTORY_NAN_SCRUB", "1"),
