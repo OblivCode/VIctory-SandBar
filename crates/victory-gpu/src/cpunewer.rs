@@ -215,6 +215,46 @@ struct Tally {
     /// What the hooks saw: bytes landed, bytes the writers wrote.
     landed: u64,
     written: u64,
+    /// By part of the card pools' reservation ([`part::NAMES`]): bytes
+    /// compared, differing, and of these by who ([`part::LANDING`] ..).
+    parts: [[u64; part::KINDS]; part::PARTS],
+}
+
+/// The per-part split of [`Tally`]: which part of the card pools'
+/// reservation (`VICTORY_CARD_POOLS`) a page lies in, and what is counted
+/// there.
+pub(crate) mod part {
+    /// The PC lead before the card part (the descriptor heap; its last
+    /// 27 MiB the 174 MiB buffer's part before the card part).
+    pub(crate) const LEAD: usize = 0;
+    /// The 100 MiB cached back behind the card part.
+    pub(crate) const BACK: usize = 1;
+    /// Anywhere else (the card part itself counts as card_direct).
+    pub(crate) const ELSEWHERE: usize = 2;
+    pub(crate) const PARTS: usize = 3;
+    pub(crate) const NAMES: [&str; PARTS] = ["lead", "back", "elsewhere"];
+    pub(crate) const COMPARED: usize = 0;
+    pub(crate) const DIFFERING: usize = 1;
+    pub(crate) const LANDING: usize = 2;
+    pub(crate) const HEAP_HOOKS: usize = 3;
+    pub(crate) const GUARDS: usize = 4;
+    /// Writers the runtime serves, other journal notes, card direct, alias,
+    /// unexplained.
+    pub(crate) const OTHER: usize = 5;
+    pub(crate) const KINDS: usize = 6;
+    pub(crate) const KIND_NAMES: [&str; KINDS] = ["compared", "differing", "landing", "heap_hooks", "guards", "other"];
+
+    /// The part title address `at` lies in, of a reservation whose lead is
+    /// `[lead, front)` and back `[front_end, end)` (`lead` 0: none made).
+    pub(crate) fn of(at: usize, lead: usize, front: usize, front_end: usize, end: usize) -> usize {
+        if lead != 0 && (lead..front).contains(&at) {
+            LEAD
+        } else if lead != 0 && (front_end..end).contains(&at) {
+            BACK
+        } else {
+            ELSEWHERE
+        }
+    }
 }
 
 impl Tally {
@@ -245,6 +285,9 @@ impl Tally {
         sub(&self.landing_since, &o.landing_since, &mut t.landing_since);
         sub(&self.hle, &o.hle, &mut t.hle);
         sub(&self.journal, &o.journal, &mut t.journal);
+        for (p, (a, b)) in t.parts.iter_mut().zip(self.parts.iter().zip(&o.parts)) {
+            sub(a, b, p);
+        }
         t
     }
 }
@@ -395,8 +438,9 @@ pub(crate) fn compared(id: u64, key: (u64, u64), from: usize, title: &[u8], runs
         let copy = s.copies.entry(id).or_insert(CopyRow { key, home, compared: 0, differing: 0, unexplained: 0, mark: [0; 3] });
         copy.compared += title.len() as u64;
         let before = s.all.unexplained;
+        let (lead, front, front_end, end) = crate::cardpool::parts();
         sort(s, &Compare { id, from, title, runs, aliases: &aliases, copy_direct, seq, frame }, |at| {
-            crate::cardpool::in_front(at as u64, PAGE as u64)
+            (crate::cardpool::in_front(at as u64, PAGE as u64), part::of(at, lead, front, front_end, end))
         });
         let unexplained = s.all.unexplained - before;
         let differing: u64 = runs.iter().map(|r| r.1 as u64).sum();
@@ -428,17 +472,37 @@ fn alias_addresses(aliases: &[(usize, Vec<usize>)], at: usize) -> impl Iterator<
 }
 
 /// Counts the differing bytes of compare `c` by who put them, and notes the
-/// compared pages compared now. `pool_front(at)`: whether the 4 KiB page at
-/// `at` lies in front of a card pool.
-fn sort(s: &mut State, c: &Compare, pool_front: impl Fn(usize) -> bool) {
+/// compared pages compared now. `pool(at)`: whether the 4 KiB page at `at`
+/// lies in front of a card pool, and which part of the reservation it lies
+/// in ([`part`]).
+fn sort(s: &mut State, c: &Compare, pool: impl Fn(usize) -> (bool, usize)) {
     let to = c.from + c.title.len();
     s.all.compared += c.title.len() as u64;
+    for (page, _, len) in pages(c.from, c.title.len()) {
+        s.all.parts[pool(page * PAGE).1][part::COMPARED] += len as u64;
+    }
     for &(a, n) in c.runs {
         let at = c.from + a;
         for (page, off, len) in pages(at, n) {
             let here = page * PAGE + off;
             let t = &c.title[here - c.from..here - c.from + len];
             s.all.differing += len as u64;
+            let (pool_front, within) = pool(page * PAGE);
+            let by = &mut s.all.parts[within];
+            by[part::DIFFERING] += len as u64;
+            // (Whoever is found below; the landing's equal bytes left out
+            // when it is older are counted with it.)
+            let kind = |landing: bool, hooks: bool, guards: bool| {
+                if landing {
+                    part::LANDING
+                } else if hooks {
+                    part::HEAP_HOOKS
+                } else if guards {
+                    part::GUARDS
+                } else {
+                    part::OTHER
+                }
+            };
             let last = s.compared_at.get(&(c.id, page)).copied().unwrap_or(0);
             let mut addresses = vec![here];
             addresses.extend(alias_addresses(c.aliases, here));
@@ -453,11 +517,13 @@ fn sort(s: &mut State, c: &Compare, pool_front: impl Fn(usize) -> bool) {
             let mut left = len as u64;
             if let Some((m, equal)) = landing {
                 if m.seq > last {
+                    s.all.parts[within][kind(true, false, false)] += left;
                     s.all.landing_since[usize::from(m.who).min(who::LANDINGS - 1)] += left;
                     s.all.landing_equal += equal;
                     s.all.landing_age += age(m);
                     continue;
                 }
+                s.all.parts[within][part::LANDING] += equal;
                 s.all.equal_to_card += equal;
                 left -= equal;
                 if left == 0 {
@@ -466,11 +532,13 @@ fn sort(s: &mut State, c: &Compare, pool_front: impl Fn(usize) -> bool) {
             }
             let since = |m: &Option<Mark>| m.filter(|m| m.seq > last);
             if let Some(m) = since(&hle) {
+                s.all.parts[within][part::OTHER] += left;
                 s.all.hle[usize::from(m.who).min(who::HLE - 1)] += left;
                 s.all.hle_age += c.frame.saturating_sub(m.frame) * left;
                 continue;
             }
             if let Some(m) = since(&journal) {
+                s.all.parts[within][kind(false, m.who == HEAP_HOOKS, m.who == crate::watch::source::GUARDS)] += left;
                 if m.who == HEAP_HOOKS {
                     s.all.heap_hooks += left;
                 } else {
@@ -479,7 +547,8 @@ fn sort(s: &mut State, c: &Compare, pool_front: impl Fn(usize) -> bool) {
                 s.all.journal_age += c.frame.saturating_sub(m.frame) * left;
                 continue;
             }
-            if c.copy_direct || pool_front(page * PAGE) || under_placed(s, page * PAGE, (page + 1) * PAGE) {
+            s.all.parts[within][part::OTHER] += left;
+            if c.copy_direct || pool_front || under_placed(s, page * PAGE, (page + 1) * PAGE) {
                 s.all.card_direct += left;
                 continue;
             }
@@ -511,6 +580,16 @@ fn tick() {
     let frame = crate::frame::current();
     let frames = frame.saturating_sub(LINE_FRAME.swap(frame, Ordering::Relaxed)).max(1);
     say(secs, frames);
+}
+
+/// [`Tally::parts`] for the line: `part:kind=KB ..;` a frame.
+fn by_part(t: &Tally, frames: u64) -> String {
+    let mut out = Vec::new();
+    for (p, kinds) in t.parts.iter().enumerate() {
+        let v: Vec<String> = kinds.iter().zip(part::KIND_NAMES).map(|(&b, n)| format!("{n}={:.1}", b as f64 / frames as f64 / 1e3)).collect();
+        out.push(format!("{}:{}", part::NAMES[p], v.join(",")));
+    }
+    out.join(" ")
 }
 
 fn say(secs: u64, frames: u64) {
@@ -570,11 +649,14 @@ fn say(secs: u64, frames: u64) {
         hle_pages_kept = kept[1],
         journal_blocks_kept = kept[2],
         in_place_buffers = kept[3],
+        by_part = %by_part(&i, frames),
         "cpu newer why (VICTORY_CPU_NEWER_WHY): a frame's average since the last line of take_cpu_newer's MB compared and \
          KB differing, the differing KB by who put them: a landing since the copy last compared the page (card or PC copy; \
          of it, bytes equal to what it landed), bytes equal to an older landing's, a writer the runtime serves, the heap \
          hooks, the journal's other notes, memory the card writes directly, a page the title shows elsewhere too, and \
-         unexplained (of it, title bytes zero; a writer seen before the last compare)"
+         unexplained (of it, title bytes zero; a writer seen before the last compare); by_part: the same KB a frame by \
+         part of the card pools' reservation (lead: the PC part before the card part, its descriptor heap; back: the cached \
+         part behind it), compared, differing, and of it landing, heap hooks, guards and the rest"
     );
     top.sort_by_key(|(c, d)| (std::cmp::Reverse(d[2]), c.key));
     for (rank, (c, d)) in top.into_iter().take(TOP).enumerate() {
@@ -596,7 +678,7 @@ mod tests {
     use super::*;
 
     fn compare(s: &mut State, id: u64, from: usize, title: &[u8], runs: &[(usize, usize)], seq: u64) {
-        sort(s, &Compare { id, from, title, runs, aliases: &[], copy_direct: false, seq, frame: 10 }, |_| false);
+        sort(s, &Compare { id, from, title, runs, aliases: &[], copy_direct: false, seq, frame: 10 }, |_| (false, part::ELSEWHERE));
     }
 
     fn mark(seq: u64, who: u8) -> Mark {
@@ -644,6 +726,36 @@ mod tests {
         assert_eq!(s.all.unexplained_zero, 0);
     }
 
+    /// The split by part of the card pools' reservation: the lead, the back,
+    /// anywhere else; what is compared and differs, by who.
+    #[test]
+    fn differing_bytes_are_split_by_part_of_the_reservation() {
+        let (lead, front, front_end, end) = (0x1000_0000, 0x1260_0000, 0x1550_0000, 0x1b90_0000);
+        assert_eq!(part::of(0x1000_0000, lead, front, front_end, end), part::LEAD);
+        assert_eq!(part::of(0x125f_ffff, lead, front, front_end, end), part::LEAD);
+        assert_eq!(part::of(0x1260_0000, lead, front, front_end, end), part::ELSEWHERE, "the card part");
+        assert_eq!(part::of(0x1550_0000, lead, front, front_end, end), part::BACK);
+        assert_eq!(part::of(0x1b90_0000, lead, front, front_end, end), part::ELSEWHERE);
+        assert_eq!(part::of(0x1000_0000, 0, 0, 0, 0), part::ELSEWHERE, "no reservation made");
+        let mut s = State::new();
+        // Page 0 in the lead, noted by the heap hooks; page 1 in the back,
+        // noted by the guards; page 2 elsewhere, nothing noted.
+        let at = 0x20_0000;
+        *s.journal.slot(at / BLOCK, Mark::default) = mark(1, HEAP_HOOKS);
+        *s.journal.slot((at + BLOCK) / BLOCK, Mark::default) = mark(2, crate::watch::source::GUARDS);
+        let title = vec![1u8; 2 * BLOCK + PAGE];
+        let pool = |x: usize| (false, [part::LEAD, part::BACK, part::ELSEWHERE][(x - at) / BLOCK]);
+        sort(&mut s, &Compare { id: 1, from: at, title: &title, runs: &[(0, 8), (BLOCK, 16), (2 * BLOCK, 4)], aliases: &[], copy_direct: false, seq: 3, frame: 10 }, pool);
+        let p = s.all.parts;
+        assert_eq!(p[part::LEAD][part::COMPARED], BLOCK as u64);
+        assert_eq!(p[part::BACK][part::COMPARED], BLOCK as u64);
+        assert_eq!(p[part::ELSEWHERE][part::COMPARED], PAGE as u64);
+        assert_eq!((p[part::LEAD][part::DIFFERING], p[part::LEAD][part::HEAP_HOOKS]), (8, 8));
+        assert_eq!((p[part::BACK][part::DIFFERING], p[part::BACK][part::GUARDS]), (16, 16));
+        assert_eq!((p[part::ELSEWHERE][part::DIFFERING], p[part::ELSEWHERE][part::OTHER]), (4, 4));
+        assert!(by_part(&s.all, 1).starts_with("lead:compared=65.5,differing=0.0"));
+    }
+
     #[test]
     fn card_direct_alias_and_zero() {
         let mut s = State::new();
@@ -658,10 +770,10 @@ mod tests {
         let other = 0x80_0000;
         landed_into(&mut s, other + PAGE, &[0; 8], mark(2, who::LANDED_PC));
         let aliases = vec![(at / BLOCK * BLOCK, vec![at / BLOCK * BLOCK, other])];
-        sort(&mut s, &Compare { id: 1, from: at, title: &title, runs: &[(PAGE, 8)], aliases: &aliases, copy_direct: false, seq: 3, frame: 10 }, |_| false);
+        sort(&mut s, &Compare { id: 1, from: at, title: &title, runs: &[(PAGE, 8)], aliases: &aliases, copy_direct: false, seq: 3, frame: 10 }, |_| (false, part::ELSEWHERE));
         assert_eq!(s.all.landing_since[who::LANDED_PC as usize], 8);
         assert_eq!(s.all.landing_equal, 8);
-        sort(&mut s, &Compare { id: 1, from: at, title: &title, runs: &[(PAGE + 8, 8)], aliases: &aliases, copy_direct: false, seq: 4, frame: 10 }, |_| false);
+        sort(&mut s, &Compare { id: 1, from: at, title: &title, runs: &[(PAGE + 8, 8)], aliases: &aliases, copy_direct: false, seq: 4, frame: 10 }, |_| (false, part::ELSEWHERE));
         assert_eq!(s.all.alias_view, 8);
     }
 
