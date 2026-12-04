@@ -93,6 +93,11 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
     ("VICTORY_TEXTURE_CATCHUP", "1"),
     ("VICTORY_TEXTURE_STAGE_MS", "24"),
+    // Whether a texture's host copy is current is told by the writers' notices, not by hashing its
+    // memory, and uploaded slots are not looked at again on a timer. City save, RTX 3080, hardware RT,
+    // the camera turning (2026-12-04): uploads 2,300-5,000 -> 5,200-7,300 every 5 s, the oldest due
+    // slot 17-6,983 -> 22-31 frames old, 77 % of the checks answered unread; 11.65 -> 11.35 fps.
+    ("VICTORY_TEXTURE_WRITTEN_SINCE", "1"),
     // Off again (2026-11-28) while foliage flickers in play: was "auto".
     ("VICTORY_LEVELS_ON_DEMAND", "0"),
     // Off while foliage flickers in the combined build (#1006 with wave 1, 2026-11-28).

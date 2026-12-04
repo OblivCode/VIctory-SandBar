@@ -152,6 +152,7 @@ pub fn regions(from: usize, highest: usize) -> impl Iterator<Item = (usize, usiz
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: `info` is an out-parameter of the right size.
         let n = unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        WALK_QUERIES.fetch_add(1, Relaxed);
         let start = info.BaseAddress as usize;
         let next = start.saturating_add(info.RegionSize);
         if n == 0 || info.RegionSize == 0 || next <= at {
@@ -179,12 +180,43 @@ pub fn reserve(lowest: usize, highest: usize, size: usize, align: usize, kind: u
     let kind = kind & !MEM_TOP_DOWN;
     // Not from 0 (the 32-bit window's start): a null address is the system's
     // to choose, anywhere.
-    let (mut from, mut highest) = (lowest.max(step), highest);
+    let floor = lowest.max(step);
+    let window = (lowest, highest);
+    // Bottom up, the walk starts at the lowest address the last walk of this
+    // window found free ([`FREE_FROM`]): below it nothing is free, so the
+    // first fit is the same.
+    let (hint, released) = if top_down { (floor, 0) } else { free_from(window, floor) };
+    let (mut from, mut highest) = (hint, highest);
+    let mut first_walk = !top_down;
     for _ in 0..TRIES {
         let found = if top_down {
             last_fit(regions(from, highest), from, highest, size, align)
         } else {
-            first_fit(regions(from, highest), from, highest, size, align)
+            let mut first_free = None;
+            let walk = regions(from, highest).inspect(|&(start, _, free)| {
+                if free && first_free.is_none() {
+                    first_free = Some(start.max(from));
+                }
+            });
+            let found = first_fit(walk, from, highest, size, align);
+            if std::mem::take(&mut first_walk) {
+                if hint > floor {
+                    FREE_FROM_SKIPS.fetch_add(1, Relaxed);
+                }
+                // Nothing free seen up to the fit: free starts at the fit's
+                // end at the least. No fit: as it was (see below).
+                if let Some(low) = first_free.or_else(|| found.map(|at| at.saturating_add(size))) {
+                    set_free_from(window, low, released);
+                }
+                if found.is_none() && hint > floor {
+                    // Nothing from the hint: the whole window from its floor,
+                    // as before, for room a release we did not see made.
+                    FREE_FROM_MISSES.fetch_add(1, Relaxed);
+                    from = floor;
+                    continue;
+                }
+            }
+            found
         };
         let Some(at) = found else { break };
         // SAFETY: a free range of our own addresses, as the walk just found
@@ -204,6 +236,59 @@ pub fn reserve(lowest: usize, highest: usize, size: usize, align: usize, kind: u
     // SAFETY: plain call.
     unsafe { SetLastError(ERROR_NOT_ENOUGH_MEMORY) };
     std::ptr::null_mut()
+}
+
+/// For each window (`lowest`, `highest`) [`reserve`] walked bottom up: the
+/// lowest address its last walk found free. Below it every address is
+/// taken, so the next walk starts there and finds the same first fit
+/// without reading again, region by region, the reservations below. In the
+/// city's loading frames the title's `XMemVirtualAlloc` walked from the
+/// window's floor at every call, each region a `VirtualQuery` of 4-16 ms
+/// while the address space was busy (151 of the title thread's samples,
+/// RTX 3080, 2026-12-04). A release we see ([`released`]) lowers it; one we
+/// do not (a library's own) leaves a hole below it unused until then, never
+/// a wrong place: the system refuses an address taken.
+static FREE_FROM: std::sync::Mutex<Vec<((usize, usize), usize)>> = std::sync::Mutex::new(Vec::new());
+/// Releases seen ([`released`]): a walk that began before one does not
+/// raise [`FREE_FROM`] past it.
+static RELEASES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Walks that started above the window's floor ([`FREE_FROM`]).
+pub static FREE_FROM_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `VirtualQuery` calls of [`regions`]' walks.
+pub static WALK_QUERIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Walks from [`FREE_FROM`] that found no room, so walked again from the
+/// window's floor.
+pub static FREE_FROM_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Where [`reserve`]'s walk of `window` starts (`floor` at the least), and
+/// the count of releases as it was read.
+fn free_from(window: (usize, usize), floor: usize) -> (usize, u64) {
+    let hints = FREE_FROM.lock().unwrap_or_else(|e| e.into_inner());
+    let released = RELEASES.load(Relaxed);
+    let at = hints.iter().find(|(w, _)| *w == window).map_or(floor, |&(_, at)| at.clamp(floor, window.1));
+    (at, released)
+}
+
+fn set_free_from(window: (usize, usize), at: usize, released: u64) {
+    let mut hints = FREE_FROM.lock().unwrap_or_else(|e| e.into_inner());
+    if RELEASES.load(Relaxed) != released {
+        // Something was released while the walk ran: it may lie below.
+        return;
+    }
+    match hints.iter_mut().find(|(w, _)| *w == window) {
+        Some(hint) => hint.1 = at,
+        None => hints.push((window, at)),
+    }
+}
+
+/// Addresses from `at` were given back to the system (a release): every
+/// window's [`FREE_FROM`] above it comes down to it.
+pub fn released(at: usize) {
+    let mut hints = FREE_FROM.lock().unwrap_or_else(|e| e.into_inner());
+    RELEASES.fetch_add(1, Relaxed);
+    for (_, hint) in hints.iter_mut() {
+        *hint = (*hint).min(at);
+    }
 }
 
 /// Held for writing while a [`Fence`] stands: [`reserve`] waits for it.
@@ -284,6 +369,9 @@ impl Drop for Fence {
         for &at in &self.pieces {
             // SAFETY: our own reservation, nothing in it.
             unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+        }
+        if let Some(&lowest) = self.pieces.iter().min() {
+            released(lowest);
         }
         FENCED_BY.store(0, Relaxed);
         tracing::info!(free_mb = title_free() >> 20, "the title's window given back");
@@ -382,6 +470,30 @@ mod tests {
         assert!(b as usize >= at + 8 * M2 || (b as usize) + 8 * M2 <= at, "{b:p} overlaps {a:p}");
         release(b);
         release(a);
+    }
+
+    /// The walk starts at the lowest address the last one found free
+    /// ([`FREE_FROM`]), and the first fit stays the first: room released
+    /// below it ([`released`]) is taken again before room above.
+    #[test]
+    fn a_walk_from_the_free_hint_still_takes_the_first_room() {
+        // A window of its own: room for four, made free again.
+        let room = reserve(WINDOW.0, WINDOW.1, 4 * M2, M2, MEM_RESERVE, PAGE_NOACCESS) as usize;
+        assert_ne!(room, 0);
+        release(room as *mut c_void);
+        let (lowest, highest) = (room, room + 4 * M2 - 1);
+        let take = || reserve(lowest, highest, M2, M2, MEM_RESERVE, PAGE_NOACCESS) as usize;
+        let (a, b) = (take(), take());
+        assert_eq!((a, b), (room, room + M2));
+        assert!(free_from((lowest, highest), lowest).0 >= room + M2, "the hint is past `a`");
+        release(a as *mut c_void);
+        released(a);
+        assert_eq!(take(), a, "the room `a` left is found again");
+        let c = take();
+        assert_eq!(c, room + 2 * M2);
+        for at in [a, b, c] {
+            release(at as *mut c_void);
+        }
     }
 
     /// While fenced, nothing is free in the window and a reservation in it

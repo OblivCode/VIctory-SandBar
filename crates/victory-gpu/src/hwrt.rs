@@ -45,8 +45,8 @@
 //! buffer written anew is built, not refitted from the old triangles.
 //!
 //! What the CPU reads of title memory as a BLAS build is recorded (quant24
-//! vertices, meshlet indices, transforms not 16-byte aligned on the card, a
-//! deferred build's transform) is read before this frame's shaders ran on
+//! vertices, meshlet indices, transforms not 16-byte aligned on the card) is
+//! read before this frame's shaders ran on
 //! the card, and never sees what they wrote into a copy in the card's memory
 //! (`VICTORY_WC_NO_BACK`). `VICTORY_HWRT_NO_CPU_INPUTS` (diagnostic) leaves
 //! such geometries out, to tell by eye whether RT's flicker comes from there.
@@ -255,10 +255,12 @@ pub(crate) enum OwnedGeometry {
         index_buffer: u64,
         vertex_buffer: u64,
         vertex_stride: u64,
-        /// The transform's 12 floats as title memory held them when the
-        /// title recorded the build, and the frame it did: a build the
-        /// budget defers to a later frame takes these ([`tx_copy_on`]).
-        tx_copy: Option<[u32; 12]>,
+        /// The card address of the transform's copy taken when the budget
+        /// deferred the build ([`HwRtManager::copy_transforms`], from the
+        /// card's copy of title memory, on the card), and the frame the
+        /// title recorded it: a build deferred to a later frame reads this
+        /// copy ([`tx_copy_on`]). `None` for a build not deferred.
+        tx_copy: Option<u64>,
         asked: u64,
     },
     Aabbs {
@@ -289,7 +291,8 @@ pub(crate) enum HwRtOp {
 
 /// `VICTORY_HWRT_TX_COPY` (on unless `0`): a BLAS build the per-frame budget
 /// defers past the frame the title recorded it in takes the transform as
-/// title memory held it then ([`OwnedGeometry::Triangles::tx_copy`]), not
+/// title memory held it as it was deferred, in that frame, copied on the card
+/// ([`OwnedGeometry::Triangles::tx_copy`], [`HwRtManager::copy_transforms`]), not
 /// as it holds it at the build. In the original VIctory-NVIDIA (6a5f7ee) the title had used that
 /// memory for something else by then: 63 of 690 deferred builds read
 /// garbage there (2e18 and up), kilometre-wide triangles that shadowed and
@@ -298,6 +301,28 @@ pub(crate) enum HwRtOp {
 fn tx_copy_on() -> bool {
     crate::toggled!("VICTORY_HWRT_TX_COPY")
 }
+
+/// `VICTORY_HWRT_IB_SCAN=1` (off by default): a 16- or 32-bit index buffer
+/// is read on the CPU for its largest index, so a vertex count smaller than
+/// it is widened where the copy of the vertex buffer reaches. Two city runs
+/// (RTX 3080, Series X, hardware RT, 2026-12-04) scanned 2,067 buffers
+/// (16 MB of title memory, each behind a `VirtualQuery`) and widened none;
+/// the indices are clamped on the card against the count given either way.
+fn ib_scan() -> bool {
+    crate::asked_for!("VICTORY_HWRT_IB_SCAN")
+}
+
+/// Slots of [`HwRtManager::tx_ring`]: 4 MiB of 48-byte transforms.
+const TX_SLOTS: u64 = (4 << 20) / 48;
+
+/// What hardware RT's CPU reads of title memory cost, since the start:
+/// 0 `readable_len` calls, 1 `VirtualQuery` calls in them, 2 transforms of
+/// deferred requests copied on the card ([`HwRtManager::copy_transforms`]),
+/// 3 index buffers scanned for their largest index, 4 bytes so scanned, 5
+/// of those scans that widened the vertex count, 6 scans answered from the
+/// cache, 7 transforms of deferred requests with no copy on the card to
+/// take one from (built with the transform as it is then).
+static CPU_READS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// Inputs of a BLAS build the CPU reads out of title memory as the build is
 /// recorded ([`no_cpu_inputs`]): quant24 vertices decoded, meshlet indices
@@ -456,6 +481,198 @@ fn events_tick() {
     *last = (frame, now, last.2);
 }
 
+/// `VICTORY_HWRT_TLAS_FRAMES=1` (diagnostic, off by default): a log line for
+/// every frame with each TLAS address built or traced in it: its builds and
+/// the host lists they were recorded in; builds in a list that had built the
+/// same address before in that frame, of them those with the same instance
+/// address (the instances are refreshed once a list, at its submission: every
+/// such build sees the last version) and those with a trace recorded in that
+/// list between the two; ray-query bindings of it, and of them those in a
+/// list before that list built it; heap views made of it. The builds and the
+/// bindings are recorded into the host list in the title's order (`record_hwrt`
+/// is list work), so "between" is the order on the card within that list.
+/// A host list taken again for another of the title's lists in one frame
+/// counts as one (a diagnostic). And at submission (`Host::submit`, one host
+/// queue, under its lock): each trace by the build of its TLAS submitted
+/// last before it, of the frame the trace was recorded in, one before, two,
+/// older, or none: traces of one TLAS that see builds of different frames,
+/// or flip between them from frame to frame, show the passes seeing the
+/// structure of different frames.
+fn tlas_frames_on() -> bool {
+    crate::asked_for!("VICTORY_HWRT_TLAS_FRAMES")
+}
+
+mod tlas_frames {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    /// One TLAS address in one frame.
+    #[derive(Default)]
+    struct Address {
+        builds: u32,
+        lists: Vec<usize>,
+        again: u32,
+        again_same_instances: u32,
+        traced_between: u32,
+        traces: u32,
+        traces_before_build: u32,
+        views: u32,
+        instances: u32,
+        /// Traces submitted in this frame by the build they run after, in
+        /// submission order (one host queue): of the frame they were recorded
+        /// in, of one frame before, two, three or more, none yet.
+        seen: [u32; 5],
+    }
+
+    /// A build or a trace binding recorded on a host list, not yet submitted.
+    struct Event {
+        build: bool,
+        tlas: u64,
+        frame: u64,
+    }
+
+    struct Frames {
+        frame: u64,
+        by: HashMap<u64, Address>,
+        /// (host list, TLAS address) -> (instance address of its last build,
+        /// a trace recorded in that list since it).
+        last: HashMap<(usize, u64), (u64, bool)>,
+        /// By host list, in recorded order: kept over frames until submitted.
+        pending: HashMap<usize, Vec<Event>>,
+        /// TLAS address -> the frame its latest submitted build was recorded in.
+        latest: HashMap<u64, u64>,
+    }
+
+    static FRAMES: Mutex<Option<Frames>> = Mutex::new(None);
+
+    fn with(f: impl FnOnce(&mut Frames)) {
+        let frame = crate::frame::current();
+        let mut g = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+        let state = g.get_or_insert_with(|| Frames {
+            frame,
+            by: HashMap::new(),
+            last: HashMap::new(),
+            pending: HashMap::new(),
+            latest: HashMap::new(),
+        });
+        if state.frame != frame {
+            log(state);
+            state.frame = frame;
+            state.by.clear();
+            state.last.clear();
+        }
+        f(state);
+    }
+
+    fn log(state: &Frames) {
+        if state.by.is_empty() {
+            return;
+        }
+        let mut rows: Vec<(&u64, &Address)> = state.by.iter().collect();
+        rows.sort_by(|a, b| b.1.builds.cmp(&a.1.builds).then(b.1.traces.cmp(&a.1.traces)).then(a.0.cmp(b.0)));
+        let text: Vec<String> = rows
+            .iter()
+            .take(8)
+            .map(|(va, a)| {
+                format!(
+                    "{va:#x}: {} builds in {} lists ({} instances), again in a list {} (same instances {}, traced between {}), traces {} (before the list's build {}), heap views {}; traces submitted after the build of their own frame {}, of one before {}, two {}, older {}, none {}",
+                    a.builds,
+                    a.lists.len(),
+                    a.instances,
+                    a.again,
+                    a.again_same_instances,
+                    a.traced_between,
+                    a.traces,
+                    a.traces_before_build,
+                    a.views,
+                    a.seen[0],
+                    a.seen[1],
+                    a.seen[2],
+                    a.seen[3],
+                    a.seen[4]
+                )
+            })
+            .collect();
+        tracing::info!(
+            frame = state.frame,
+            addresses = rows.len(),
+            "TLAS per frame (VICTORY_HWRT_TLAS_FRAMES): {}",
+            text.join("; ")
+        );
+    }
+
+    /// A TLAS build of `tlas` from the instances at `instances` recorded on `list`.
+    pub(super) fn build(list: usize, tlas: u64, instances: u64, n: u32) {
+        with(|s| {
+            let a = s.by.entry(tlas).or_default();
+            a.builds += 1;
+            a.instances = n;
+            if !a.lists.contains(&list) {
+                a.lists.push(list);
+            }
+            if let Some(&(was, traced)) = s.last.get(&(list, tlas)) {
+                a.again += 1;
+                if was == instances {
+                    a.again_same_instances += 1;
+                }
+                if traced {
+                    a.traced_between += 1;
+                }
+            }
+            s.last.insert((list, tlas), (instances, false));
+            let frame = s.frame;
+            s.pending.entry(list).or_default().push(Event { build: true, tlas, frame });
+        });
+    }
+
+    /// `lists` (host lists) go to the card in this order: each trace they
+    /// hold runs after the latest build of its TLAS submitted before it.
+    pub(super) fn submitted(lists: impl IntoIterator<Item = usize>) {
+        with(|s| {
+            for list in lists {
+                let Some(events) = s.pending.remove(&list) else { continue };
+                for e in events {
+                    if e.build {
+                        s.latest.insert(e.tlas, e.frame);
+                        continue;
+                    }
+                    let age = match s.latest.get(&e.tlas) {
+                        Some(&built) => (e.frame.saturating_sub(built) as usize).min(3),
+                        None => 4,
+                    };
+                    s.by.entry(e.tlas).or_default().seen[age] += 1;
+                }
+            }
+        });
+    }
+
+    /// A ray-query binding of `tlas` recorded on `list`.
+    pub(super) fn trace(list: usize, tlas: u64) {
+        with(|s| {
+            let a = s.by.entry(tlas).or_default();
+            a.traces += 1;
+            match s.last.get_mut(&(list, tlas)) {
+                Some(last) => last.1 = true,
+                None => a.traces_before_build += 1,
+            }
+            let frame = s.frame;
+            s.pending.entry(list).or_default().push(Event { build: false, tlas, frame });
+        });
+    }
+
+    /// A heap view made of `tlas` (no list: the view is written at once).
+    pub(super) fn view(tlas: u64) {
+        with(|s| s.by.entry(tlas).or_default().views += 1);
+    }
+}
+
+/// [`tlas_frames`]: `lists` go to the card in this order.
+pub(crate) fn tlas_frames_submitted(lists: impl IntoIterator<Item = usize>) {
+    if tlas_frames_on() {
+        tlas_frames::submitted(lists);
+    }
+}
+
 /// Converts a slice of `XboxGeometryDesc` (array or array-of-pointers) into
 /// owned geometry descriptions.
 ///
@@ -506,10 +723,8 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
             let index_buffer = g.data[3];
             let vertex_buffer = g.data[4];
             let vertex_stride = g.data[5];
-            let tx_copy = (tx_copy_on() && transform3x4 != 0 && title_readable(transform3x4, 48)).then(|| {
-                // SAFETY: `title_readable(transform3x4, 48)` verified.
-                unsafe { (transform3x4 as *const [u32; 12]).read_unaligned() }
-            });
+            // No transform copy here, on the title's thread as it records:
+            // only a request the budget defers takes one ([`copy_transforms`]).
             out.push(OwnedGeometry::Triangles {
                 flags: g.flags & 0x3,
                 transform3x4,
@@ -520,7 +735,7 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
                 index_buffer,
                 vertex_buffer,
                 vertex_stride,
-                tx_copy,
+                tx_copy: None,
                 asked: crate::frame::current(),
             });
         } else {
@@ -651,9 +866,11 @@ fn readable_len(addr: u64, max_bytes: u64) -> u64 {
     // (`VICTORY_ARENA_NOACCESS_PROBE=1`): opened, counted, before asking.
     crate::arena::probe::open(addr as usize, max_bytes as usize);
     crate::arena::titleviews::open_range(addr as usize, max_bytes as usize);
+    CPU_READS[0].fetch_add(1, Ordering::Relaxed);
     let mut cur = addr;
     let end = addr.saturating_add(max_bytes);
     while cur < end {
+        CPU_READS[1].fetch_add(1, Ordering::Relaxed);
         let mut mbi = MemBasicInfo::default();
         // SAFETY: plain VirtualQuery on a process VA.
         let got = unsafe { VirtualQuery(cur as *const std::ffi::c_void, &mut mbi, size_of::<MemBasicInfo>()) };
@@ -1131,7 +1348,7 @@ void copy_vb(uint3 tid : SV_DispatchThreadID) {
 /// and meshlet records (counts and offsets, to size the pass) and, with
 /// `VICTORY_HWRT_MESHLET_CHECK`, stamps the buffer up to its vertex indices
 /// (a refit's topology). A deferred build's transform (`VICTORY_HWRT_TX_COPY`)
-/// stays the copy taken when the title recorded it.
+/// stays the copy taken when the budget deferred it.
 fn card_decode() -> bool {
     crate::asked_for!("VICTORY_HWRT_CARD_DECODE")
 }
@@ -1768,6 +1985,14 @@ impl<T> Backlog<T> {
 
     fn contains(&self, key: u64) -> bool {
         self.items.contains_key(&key)
+    }
+
+    fn get(&self, key: u64) -> Option<&T> {
+        self.items.get(&key).map(|w| &w.item)
+    }
+
+    fn get_mut(&mut self, key: u64) -> Option<&mut T> {
+        self.items.get_mut(&key).map(|w| &mut w.item)
     }
 
     /// How many of `job` wait.
@@ -2439,6 +2664,12 @@ struct HwRtManager {
     /// Only a hint for widening `VertexCount`: every build's indices are
     /// clamped on the card against the count given (`clamp_ib`).
     validated_ibs: RwLock<HashMap<(u64, u32, i32), u32>>,
+    /// The transforms of deferred BLAS requests, copied on the card as they
+    /// are deferred ([`Self::copy_transforms`]): a ring of [`TX_SLOTS`]
+    /// 48-byte slots in the card's memory, made on first use, and the next
+    /// slot. A slot is written again only after [`TX_SLOTS`] more deferrals.
+    tx_ring: Mutex<Option<(ID3D12Resource, u64)>>,
+    tx_next: AtomicU64,
     pool: Mutex<ScratchPool>,
     /// BLAS requests past the frame's budget (#3706). Lock order:
     /// `blas_table`, this, `as_map`.
@@ -2630,6 +2861,27 @@ pub(crate) fn report_line(frames: f64) {
         b(3),
         b(4),
         b(5),
+    );
+    let r = |i: usize| CPU_READS[i].load(Ordering::Relaxed);
+    tracing::info!(
+        "hardware RT CPU reads of title memory, so far: readable checks {} ({} VirtualQuery); transforms of \
+         deferred requests copied on the card {} (no copy to take one from {}); index buffers scanned {} ({} MB), \
+         vertex count widened {}, from the cache {}",
+        r(0),
+        r(1),
+        r(2),
+        r(7),
+        r(3),
+        r(4) >> 20,
+        r(5),
+        r(6),
+    );
+    #[cfg(windows)]
+    tracing::info!(
+        "address window walks, so far: {} VirtualQuery; walks started above the floor {}, of them walked again          from it {}",
+        crate::window::WALK_QUERIES.load(Ordering::Relaxed),
+        crate::window::FREE_FROM_SKIPS.load(Ordering::Relaxed),
+        crate::window::FREE_FROM_MISSES.load(Ordering::Relaxed),
     );
     // The BLAS budget (#3706): live in the lookup table (each structure
     // once), pinned (out of it, still held by a TLAS or a list in flight),
@@ -2892,6 +3144,8 @@ impl HwRtManager {
             blas_table: Mutex::new(CachedBlasTable::default()),
             decoded_ibs: RwLock::new(MeshletCache::new(MESHLET_CACHE_BYTES)),
             validated_ibs: RwLock::new(HashMap::new()),
+            tx_ring: Mutex::new(None),
+            tx_next: AtomicU64::new(0),
             pool: Mutex::new(ScratchPool {
                 postbuild,
                 stats,
@@ -4084,6 +4338,83 @@ impl HwRtManager {
         BlasJob::Build
     }
 
+    /// Takes the transform copies ([`tx_copy_on`]) of a BLAS request the
+    /// budget defers, as it is deferred: in the list the title submitted it
+    /// in, so the copy is title memory as the console's card would have read
+    /// it. Copied on the card (`copy_vb`, four float3) from the card's copy
+    /// of title memory into a slot of [`Self::tx_ring`]: no CPU read and no
+    /// `VirtualQuery`, which in a loading burst cost 4-16 ms each (2,440
+    /// deferred transforms read on the CPU held the list thread ~3 s, city,
+    /// RTX 3080). Before, every request's transform was read on the CPU as
+    /// the title recorded it, on its own thread ([`read_geometries`]).
+    /// `barrier`: whether this list has had the UAV barrier that makes this
+    /// frame's shader writes visible to the copies (once per call of
+    /// [`Self::blas_work`]).
+    fn copy_transforms(&self, list: &HostList, bound: &mut bool, barrier: &mut bool, b: &mut OwnedBuild) {
+        if !tx_copy_on() {
+            return;
+        }
+        let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>() else {
+            return;
+        };
+        for g in &mut b.geometries {
+            let OwnedGeometry::Triangles { transform3x4, tx_copy, .. } = g else {
+                continue;
+            };
+            if *transform3x4 == 0 || tx_copy.is_some() {
+                continue;
+            }
+            let Some(sh) = crate::shadow::find(*transform3x4, 48) else {
+                CPU_READS[7].fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            sh.refresh_rt(list, *transform3x4, 48);
+            list.keep(&sh.buffer);
+            let src = sh.gpu(*transform3x4);
+            if src == 0 || !src.is_multiple_of(4) {
+                CPU_READS[7].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let ring = {
+                let mut ring = self.tx_ring.lock().unwrap_or_else(|e| e.into_inner());
+                if ring.is_none() {
+                    *ring = create_default_buffer(
+                        &self.device,
+                        TX_SLOTS * 48,
+                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )
+                    .ok()
+                    .map(|r| {
+                        name(&r, || "hwrt deferred transforms".to_string());
+                        // SAFETY: live resource.
+                        let va = unsafe { r.GetGPUVirtualAddress() };
+                        (r, va)
+                    });
+                }
+                ring.clone()
+            };
+            let Some((_, ring_va)) = ring else {
+                CPU_READS[7].fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            if !*barrier {
+                let uav_barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+                // SAFETY: open list.
+                unsafe { list4.ResourceBarrier(&[uav_barrier]) };
+                *barrier = true;
+            }
+            let slot = self.tx_next.fetch_add(1, Ordering::Relaxed) % TX_SLOTS;
+            let dst = ring_va + slot * 48;
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| "hardware RT: deferred transform copy on the card".to_string());
+            self.sanitize(list, &list4, &self.copy_vb_pso, (&sh.buffer, src), dst, 4, 12, 3);
+            *bound = true;
+            *tx_copy = Some(dst);
+            CPU_READS[2].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// The BLAS requests `new` (in the title's order) within the frame's
     /// budget, after those waiting from earlier frames (oldest first); the
     /// rest waits ([`Backlog`]), its instances masked in the TLAS meanwhile.
@@ -4103,6 +4434,9 @@ impl HwRtManager {
             FROZEN.fetch_add((before - new.len()) as u64, Ordering::Relaxed);
         }
         let mut go: Vec<(OwnedBuild, BlasJob, u64)> = Vec::new();
+        // Requests deferred just now: their transforms are copied once the
+        // queue's lock is let go ([`Self::copy_transforms`]).
+        let mut tx_keys: Vec<u64> = Vec::new();
         let frame = crate::frame::current();
         let moved = {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -4156,6 +4490,7 @@ impl HwRtManager {
                 }
                 if waiting.contains(key) {
                     if b.postbuild.is_empty() {
+                        tx_keys.push(key);
                         waiting.push(key, b, job, bytes);
                         continue;
                     }
@@ -4177,6 +4512,7 @@ impl HwRtManager {
                     BUDGET[i].fetch_add(1, Ordering::Relaxed);
                     crate::rtcard::stale::add(crate::rtcard::stale::DEFERRED, 1);
                     budget.deferred += 1;
+                    tx_keys.push(key);
                     moved |= waiting.push(key, b, job, bytes);
                 }
             }
@@ -4194,6 +4530,36 @@ impl HwRtManager {
             }
             moved
         };
+        // With the queue's lock let go: the copies take the shadows' locks
+        // and record on the list, which nothing may do holding it (a game
+        // stopped in the city's loading, every thread waiting, with them
+        // taken inside it). A request taken or replaced meanwhile keeps
+        // what it has.
+        if !tx_keys.is_empty() && tx_copy_on() {
+            let mut tx_barrier = false;
+            for key in tx_keys {
+                let Some(mut b) = self.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.get(key).cloned() else {
+                    continue;
+                };
+                self.copy_transforms(list, bound, &mut tx_barrier, &mut b);
+                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(w) = q.waiting.get_mut(key)
+                    && w.geometries.len() == b.geometries.len()
+                {
+                    for (to, from) in w.geometries.iter_mut().zip(&b.geometries) {
+                        if let (
+                            OwnedGeometry::Triangles { transform3x4: t, tx_copy: copy, .. },
+                            OwnedGeometry::Triangles { transform3x4: f, tx_copy: Some(made), .. },
+                        ) = (to, from)
+                            && *t == *f
+                            && copy.is_none()
+                        {
+                            *copy = Some(*made);
+                        }
+                    }
+                }
+            }
+        }
         if moved {
             // The remap table masks those waiting, names those built.
             self.as_map_version.fetch_add(1, Ordering::Release);
@@ -4616,8 +4982,11 @@ impl HwRtManager {
                     None
                 };
                 let scanned_max = if let Some(m) = cached_max {
+                    CPU_READS[6].fetch_add(1, Ordering::Relaxed);
                     Some(m)
-                } else if title_readable(index_buffer, ibytes) {
+                } else if ib_scan() && title_readable(index_buffer, ibytes) {
+                    CPU_READS[3].fetch_add(1, Ordering::Relaxed);
+                    CPU_READS[4].fetch_add(ibytes, Ordering::Relaxed);
                     let m: u32 = if ifmt == DXGI_FORMAT_R16_UINT {
                         // SAFETY: `title_readable` verified `ibytes`.
                         unsafe { std::slice::from_raw_parts(index_buffer as *const u16, icount as usize) }
@@ -4654,6 +5023,7 @@ impl HwRtManager {
                         sh_exp.refresh_rt(list, vertex_buffer, exp_bytes);
                         list.keep(&sh_exp.buffer);
                         eff_vc = exp_vc;
+                        CPU_READS[5].fetch_add(1, Ordering::Relaxed);
                     } else {
                         // Before, the whole geometry was left out (and those
                         // after it took its `GeometryIndex`): now only its
@@ -4714,18 +5084,16 @@ impl HwRtManager {
         }
 
         // A build deferred past the frame the title recorded it in takes the
-        // transform as it was then ([`tx_copy_on`]; the original VIctory-NVIDIA 6a5f7ee).
+        // transform as it was then ([`tx_copy_on`]; the original VIctory-NVIDIA 6a5f7ee):
+        // the copy made on the card as it was deferred ([`Self::copy_transforms`]),
+        // made readable by the build with this batch's work pieces.
         let deferred_tx = (tx_copy_on() && crate::frame::current() != asked).then_some(tx_copy).flatten();
-        let host_tx = if let Some(words) = deferred_tx {
-            if leave_out_cpu(CPU_TX) {
-                return None;
+        let ring = deferred_tx.and_then(|_| self.tx_ring.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let host_tx = if let (Some(at), Some((ring, _))) = (deferred_tx, ring) {
+            if !work.touched.iter().any(|t| t.as_raw() == ring.as_raw()) {
+                work.touched.push(ring);
             }
-            let tx_off = align_stage(stage);
-            for w in words {
-                stage.extend_from_slice(&w.to_le_bytes());
-            }
-            staged |= 4;
-            tx_off
+            at
         } else if transform3x4 != 0 {
             if let Some(sh) = crate::shadow::find(transform3x4, 48) {
                 sh.refresh_rt(list, transform3x4, 48);
@@ -4812,6 +5180,9 @@ impl HwRtManager {
         };
         if b.dest_va == 0 {
             return;
+        }
+        if tlas_frames_on() {
+            tlas_frames::build(list.list.as_raw() as usize, b.dest_va, b.instance_descs_va, b.num_descs);
         }
         let started = std::time::Instant::now();
         let want_compaction = b.postbuild.iter().any(|&(_, kind)| kind == 0);
@@ -5630,6 +6001,9 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
 pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
     let Some(mgr) = manager() else { return 0 };
     settle_freed(mgr);
+    if tlas_frames_on() {
+        tlas_frames::trace(list.list.as_raw() as usize, console_tlas_va);
+    }
     if console_tlas_va != 0 {
         let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = map.get(&console_tlas_va)
@@ -5649,6 +6023,9 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
 pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Resource)> {
     let mgr = manager()?;
     settle_freed(mgr);
+    if tlas_frames_on() {
+        tlas_frames::view(console_tlas_va);
+    }
     if console_tlas_va != 0 {
         let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = map.get(&console_tlas_va)

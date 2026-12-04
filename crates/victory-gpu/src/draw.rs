@@ -1431,10 +1431,15 @@ fn reupload_when_full() -> bool {
 }
 
 /// Whether textures picked by index are looked at again after their upload
-/// (`VICTORY_HEAP_RECHECK=0`: no).
+/// (`VICTORY_HEAP_RECHECK=0`: no). Not with `VICTORY_TEXTURE_WRITTEN_SINCE=1`
+/// unless asked for (`=1`): the writers' notices make the slots due instead
+/// (`crate::descriptor::host::written_since_on`).
 fn heap_recheck() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_RECHECK").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_HEAP_RECHECK") {
+        Some(v) => v != "0",
+        None => !crate::descriptor::host::written_since_on(),
+    })
 }
 /// Times a placed texture's slot was passed over because its memory is not
 /// mapped.
@@ -5271,7 +5276,10 @@ impl State {
         // On again by default (2026-11-27): those dark patches were water tiles the tile
         // list had dropped (`VICTORY_LOOPS_WAVE`), not this; without it glass in a dark room
         // mirrors the bright sky (run fix2, spectacles 75 s into the opening). `=0`: off.
-        let alpha_too = !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0");
+        // Read once: this runs for every miss shader a list records.
+        static ALPHA_TOO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let alpha_too = *ALPHA_TOO
+            .get_or_init(|| !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0"));
         if role == Role::Miss
             && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
         {

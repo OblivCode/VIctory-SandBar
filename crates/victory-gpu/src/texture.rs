@@ -234,6 +234,12 @@ struct Last {
     plane_same: bool,
     plane_changes: u32,
     plane_trust_until: u64,
+    /// `hash` as it was when `hash_written` was taken: the count of write
+    /// notices ([`crate::descriptor::host::written_now`]) from before the
+    /// refresh that read the memory `hash` is of
+    /// (`VICTORY_TEXTURE_WRITTEN_SINCE`).
+    hash_stamped: Option<Digest>,
+    hash_written: u64,
 }
 
 impl Last {
@@ -2489,8 +2495,12 @@ impl Staging {
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`]).
     fn note_held(&self) {
-        let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
-        *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+        let (hash, written) = {
+            let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+            // (0, "from the start": a hash of another refresh than the stamp's.)
+            (last.hash, if last.hash_stamped == last.hash { last.hash_written } else { 0 })
+        };
+        *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash, written));
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
@@ -2579,10 +2589,26 @@ impl Staging {
     }
 
     fn refresh_timed(&self) -> usize {
+        let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
+        // Under the lock, before the memory is read: a hash this refresh
+        // makes is of bytes at least as new as this count of write notices
+        // (`VICTORY_TEXTURE_WRITTEN_SINCE`). A refresh that leaves the hash
+        // as it was leaves its count too (an older one: on the safe side).
+        let written = crate::descriptor::host::written_since_on().then(crate::descriptor::host::written_now);
+        let before = last.hash;
+        let read = self.refresh_locked(&mut last);
+        if let Some(written) = written
+            && last.hash != before
+        {
+            last.hash_stamped = last.hash;
+            last.hash_written = written;
+        }
+        read
+    }
+
+    fn refresh_locked(&self, last: &mut Last) -> usize {
         let size = self.read;
         let start = self.memory as usize;
-        let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
-        let last = &mut *last;
         let exact = self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
         // (Over the pool's mirror but read from title memory: counted.)
         #[cfg(windows)]
@@ -3159,6 +3185,11 @@ fn staged_from(resource: This) -> u32 {
         .map_or(u32::MAX, |s| s.first)
 }
 
+/// Since the start, with `VICTORY_TEXTURE_WRITTEN_SINCE`: [`unchanged`]'s
+/// askings answered by the write notices, and of them those told of a write
+/// since (then read and compared).
+pub(crate) static UNCHANGED_TOLD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Whether the levels from `first` on of `resource`'s host copy were filled
 /// from the bytes title memory holds now: an upload would bring nothing new.
 /// (Of 787 repeated uploads of a frame that streams 398 were equal in every
@@ -3172,7 +3203,7 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     let Some(copy) = crate::resource::made_copy(resource) else {
         return false;
     };
-    let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
+    let Some((from, held, written)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
         return false;
     };
     let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
@@ -3186,6 +3217,17 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
         return false;
     }
     let size = layout.bytes_from(from) as usize;
+    // `VICTORY_TEXTURE_WRITTEN_SINCE`: nothing told of a write, mapping or
+    // unmapping there since the bytes the copy holds were read: the same,
+    // unread. Told of one: read and compared as before (a stream that puts
+    // the same bytes in again is not uploaded again).
+    if crate::descriptor::host::written_since_on() && written != 0 {
+        UNCHANGED_TOLD[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !crate::descriptor::host::written_since(memory as u64, size as u64, written) {
+            return true;
+        }
+        UNCHANGED_TOLD[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     with_read(size, |read| {
         if crate::host::read_there(memory, read) == 0 {
             return false;
