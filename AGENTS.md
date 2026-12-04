@@ -135,7 +135,7 @@ cargo xtask install-hooks     # git config core.hooksPath .githooks
 
 Narrower checks while iterating: `cargo test -p victory-shader --lib`, `cargo test -p victory-gpu`, `cargo clippy -p victory-gpu --all-targets -- -D warnings`. There is **no `cargo fmt` gate** anywhere (CI, hook, docs), and the tree is far from rustfmt-clean: `cargo fmt --all -- --check` reports 3777 diff hunks, starting in `apps/victory/src/main.rs:73`. Never run `cargo fmt` here, and do not reformat lines you did not otherwise change.
 
-Running a title: `victory run <exe> --console series-s|series-x --execute`, or `victory play <exe>` (play.rs holds every default switch), which `Play-VIctory.cmd`, `Play-MyRig.cmd` and `scripts\play-nvidia.ps1 -Exe <exe>` start too.
+Running a title: `victory run <exe> --console series-s|series-x --execute`, or `victory play <exe>` (play.rs holds every default switch), which the launcher `Play-VIctory.cmd` (`scripts\play-nvidia.ps1`) starts too.
 
 ## Code Conventions & Common Patterns
 

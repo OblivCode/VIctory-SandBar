@@ -46,8 +46,8 @@ copied there every frame.
 ## Download
 
 **[Latest release](https://github.com/SandBar-developer/VIctory-SandBar/releases)**:
-a zip with `victory.exe`, the launcher `Play-VIctory.cmd` (with its `scripts`
-folder) and the rig launcher `Play-MyRig.cmd`. No game files.
+a zip with `victory.exe` and the launcher `Play-VIctory.cmd` (with its
+`scripts` folder). No game files.
 
 ## Quick start
 
@@ -55,12 +55,13 @@ folder) and the rig launcher `Play-MyRig.cmd`. No game files.
    dump** of the title's Xbox Series build v1.0.2.1.
 2. Double-click `Play-VIctory.cmd`: it starts the game through `victory play`
    with every default setting, as Series X on a card with 12 GB of memory or
-   more and as Series S below (a console chosen in F1 wins). If the game is
-   not beside it, a window asks for `game_scarlett_master.exe` once; a shader
-   preload (F1's PRELOAD SHADERS) shows its progress in a window. `Play-MyRig.cmd`
-   checks the PC first and picks settings
-   ([docs/rig-launcher.md](docs/rig-launcher.md)). Windows may say the
-   publisher is unknown: "More info", then "Run anyway".
+   more and as Series S below (Series X's 2560x1440 profile needs that much;
+   a console chosen in F1 wins). If the game is not beside it, a window asks
+   for `game_scarlett_master.exe` once and remembers it; a shader preload
+   (F1's PRELOAD SHADERS) shows its progress in a window. Options such as
+   `-Console series-s` or `-RT on`:
+   [docs/launcher.md](docs/launcher.md#requirements-and-the-script-launcher).
+   Windows may say the publisher is unknown: "More info", then "Run anyway".
 3. The first start asks once to download NVIDIA's DLSS files (about 70 MB), and
    builds every shader before the first frame. This takes a while, once per
    version.
@@ -156,8 +157,7 @@ Attach both logs (the play log in `%LOCALAPPDATA%\victory\logs\` and
 ## Docs
 
 - [docs/settings.md](docs/settings.md): the F1 menu, controls, pads.
-- [docs/launcher.md](docs/launcher.md): first start, Steam, building, script launcher options.
-- [docs/rig-launcher.md](docs/rig-launcher.md): `Play-MyRig.cmd`.
+- [docs/launcher.md](docs/launcher.md): first start, Steam, building, `Play-VIctory.cmd`'s options.
 - [docs/memory.md](docs/memory.md): the memory model, measurements, switches.
 - [docs/dlss.md](docs/dlss.md): DLSS, frame generation, MFG Unlocker.
 - [docs/troubleshooting.md](docs/troubleshooting.md): common errors.

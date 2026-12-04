@@ -50,9 +50,9 @@ const FETCH_D3D12: &str = include_str!("../../../scripts/get-d3d12.ps1");
 /// The two AMD files FSR 3 frame generation loads.
 const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"];
 
-/// The settings the title is started with: the one list (`Play-VIctory.cmd`,
-/// `Play-MyRig.cmd` and `scripts\play-nvidia.ps1` start the title through
-/// `victory play` and add only their options).
+/// The settings the title is started with: the one list (the launcher,
+/// `Play-VIctory.cmd` with `scripts\play-nvidia.ps1`, starts the title through
+/// `victory play` and adds only its options).
 const SETTINGS: &[(&str, &str)] = &[
     // Submission and copy machinery
     ("VICTORY_THIN", "1"),

@@ -1,11 +1,14 @@
 # Starts your own copy of the title on VIctory-SandBar through `victory.exe play` (apps\victory\src\play.rs), so it
 # plays with the same switches as victory.exe started by hand: play.rs holds them all, this script adds only its
-# options on top. Series X profile, 2560x1440 output, DLSS Quality when NVIDIA's files are there.
+# options on top. Play-VIctory.cmd starts this; its options are this script's. Series X on a card with 12 GB of
+# memory or more, else Series S (see -Console); 2560x1440 output, DLSS Quality when NVIDIA's files are there.
 #
-#   .\scripts\play-nvidia.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
+#   .\scripts\play-nvidia.ps1                               the game remembered (asked for in a window the first time)
+#   .\scripts\play-nvidia.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'   another game folder (remembered)
+#   .\scripts\play-nvidia.ps1 -Console series-s             Series S (1280x720 inside, faster, softer); series-x, auto
+#   .\scripts\play-nvidia.ps1 -RT on                        ray tracing on (off, on, hardware, software); saved as F1's
 #   .\scripts\play-nvidia.ps1 -Exe ... -Dlss off            the title's own upscaling, no DLSS
 #   .\scripts\play-nvidia.ps1 -Exe ... -Dlss balanced -FrameGen
-#   .\scripts\play-nvidia.ps1 -Exe ... -SeriesS             Series S profile (1280x720 inside, faster, softer)
 #   .\scripts\play-nvidia.ps1 -Exe ... -Build diag          diagnostics build (slower; captures, timelines)
 #   .\scripts\play-nvidia.ps1 -Exe ... -FrameGen -ForceMfg   3x DLSS frame generation on an RTX 40 through MFG Unlocker (a mod)
 #   .\scripts\play-nvidia.ps1 -Exe ... -FgType fsr4 -FrameGen   AMD FSR 4 upscaling (quality) and FSR 4 frame generation (experimental)
@@ -26,12 +29,24 @@
 # the logs folder under VICTORY_HOME (default %LOCALAPPDATA%\victory); the preload's lines go to a log there too.
 # Every VICTORY_... switch is described in a comment where the code reads it.
 param(
-    # The title: without -Exe, game_scarlett_master.exe in VICTORY_GAME_DIR, beside this repository (the release
-    # zip's place), the one chosen before (rig-launcher.json, shared with Play-MyRig.cmd), victory.toml's game_dir,
-    # or ..\NVIDIA.Xbox.v1.0.2.1; else a window asks for it, and the choice is remembered.
+    # The title. Remembered after the first start (VICTORY_GAME_EXE in sandbar-settings.txt); -Exe changes it.
+    # Without either: game_scarlett_master.exe in VICTORY_GAME_DIR, beside this folder (the release zip's place),
+    # in victory.toml's game_dir, or in ..\NVIDIA.Xbox.v1.0.2.1; else a window asks for it.
     [string]$Exe = '',
     [ValidateSet('diag', 'release')][string]$Build = 'release',
+    # Which console the title runs as. auto (the default): a console chosen in F1 before, else Series X on a card
+    # with 12 GB of memory or more and Series S below. The Series X profile renders 2560x1440 with the title's
+    # full-size render targets and textures, and needs more card memory than a card under 12 GB has to spare;
+    # Series S renders 1280x720 inside and fits.
+    # series-x / series-s (or x / s): that one, saved as F1's CONSOLE row, so it stays until F1 or this changes it;
+    # -Console auto given: the saved one is forgotten, the card's memory decides again.
+    [ValidateSet('auto', 'series-x', 'series-s', 'x', 's')][string]$Console = 'auto',
+    # The same as -Console series-s.
     [switch]$SeriesS,
+    # Ray tracing, saved as F1's RAY TRACING row (it stays until F1 or this changes it); not given: as F1 has it
+    # (off at first). on: ray tracing, on the card's ray tracing cores where it has them (DXR 1.1), else in
+    # shaders; hardware: on the cores only; software: as on (F1's name for it); off: none.
+    [ValidateSet('', 'off', 'on', 'software', 'hardware')][string]$RT = '',
     # 1440: output and scene 2560x1440 (Series X, the image is patched); 1080to1440: scene 1920x1080 upscaled by
     # the title; 4k: the stock Series X output (3840x2160).
     [ValidateSet('1440', '1080to1440', '4k')][string]$Res = '1440',
@@ -129,16 +144,36 @@ if (-not (Test-Path $victory)) {
     } finally { Pop-Location }
     if (-not (Test-Path $victory)) { Write-Host "The build did not make $victory."; exit 1 }
 }
+# sandbar-settings.txt: F1's file. A line of it, or '' (the last one wins, as victory.exe play reads it).
+function Get-SettingsLine([string]$Name) {
+    if (-not (Test-Path -LiteralPath $menuFile)) { return '' }
+    $value = ''
+    foreach ($line in [IO.File]::ReadAllLines($menuFile)) {
+        if ($line -match '^\s*([A-Z0-9_]+)\s*=(.*)$' -and $Matches[1] -eq $Name) { $value = $Matches[2].Trim() }
+    }
+    return $value
+}
+# Sets one line of it (others as they are; the F1 menu keeps lines it does not know); -Remove: no such line (an
+# empty value is not the same: `VICTORY_MENU_CONSOLE=` reads as Series X).
+function Set-SettingsLine([string]$Name, [string]$Value, [switch]$Remove) {
+    $lines = [Collections.Generic.List[string]]::new()
+    if (Test-Path -LiteralPath $menuFile) { $lines.AddRange([string[]][IO.File]::ReadAllLines($menuFile)) }
+    else { $lines.Add('# Saved by the F1 menu; applied over the play settings at every start (an empty value: unset).') }
+    $kept = [Collections.Generic.List[string]]::new()
+    foreach ($line in $lines) { if (-not ($line -match '^\s*([A-Z0-9_]+)\s*=' -and $Matches[1] -eq $Name)) { $kept.Add($line) } }
+    if (-not $Remove) { $kept.Add("$Name=$Value") }
+    New-Item -ItemType Directory -Force -Path $homeDir | Out-Null
+    [IO.File]::WriteAllLines($menuFile, [string[]]$kept, [Text.UTF8Encoding]::new($false))
+}
+
 # The title (see -Exe): absolute before the folder changes below.
-$stateFile = Join-Path $homeDir 'rig-launcher.json'
-$state = [pscustomobject]@{}
-if (Test-Path -LiteralPath $stateFile) { try { $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json } catch { } }
+$saved = Get-SettingsLine 'VICTORY_GAME_EXE'
 $candidates = @()
 if ($Exe) { $candidates += $Exe }
 else {
+    if ($saved) { $candidates += $saved }
     if ($env:VICTORY_GAME_DIR) { $candidates += $env:VICTORY_GAME_DIR }
     $candidates += $repo
-    if ($state.PSObject.Properties['exe']) { $candidates += $state.exe }
     $toml = Join-Path $repo 'victory.toml'
     if ((Test-Path -LiteralPath $toml) -and ((Get-Content -LiteralPath $toml -Raw) -match "(?m)^\s*game_dir\s*=\s*['""]([^'""]+)['""]")) { $candidates += $Matches[1] }
     $candidates += (Join-Path $repo '..\NVIDIA.Xbox.v1.0.2.1')
@@ -157,10 +192,31 @@ if (-not $found) {
     if (-not $found) { Write-Host 'No game_scarlett_master.exe: give it with -Exe, or set VICTORY_GAME_DIR.'; exit 2 }
 }
 $Exe = $found
-if (-not $state.PSObject.Properties['exe'] -or $state.exe -ne $Exe) {
-    $state | Add-Member -NotePropertyName exe -NotePropertyValue $Exe -Force
-    New-Item -ItemType Directory -Force -Path $homeDir | Out-Null
-    $state | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $stateFile -Encoding UTF8
+if ($saved -ne $Exe) { Set-SettingsLine 'VICTORY_GAME_EXE' $Exe; Write-Host "Game: $Exe (remembered in $menuFile)" }
+
+# -Console and -RT given: saved as F1's rows, which win over victory.exe play's options at every start.
+if ($SeriesS) { $Console = 'series-s' }
+switch ($Console) { 'x' { $Console = 'series-x' } 's' { $Console = 'series-s' } }
+if ($Console -ne 'auto') { Set-SettingsLine 'VICTORY_MENU_CONSOLE' $Console }
+elseif ($PSBoundParameters.ContainsKey('Console')) { Set-SettingsLine 'VICTORY_MENU_CONSOLE' -Remove }
+if ($RT) { Set-SettingsLine 'VICTORY_MENU_RT' $(if ($RT -eq 'on') { 'software' } else { $RT }) }
+# auto: a console F1 saved stands; else the card's memory decides (12 GB, see -Console).
+$seriesSOption = $false
+$chosen = Get-SettingsLine 'VICTORY_MENU_CONSOLE'
+if ($chosen) { Write-Host "Console: $chosen (saved; -Console or F1 changes it)" }
+else {
+    $cardGb = 0
+    try {
+        $m = [uint64]0
+        foreach ($k in (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -ErrorAction SilentlyContinue)) {
+            $v = $k.'HardwareInformation.qwMemorySize'
+            if ($v -is [byte[]]) { $v = [BitConverter]::ToUInt64($v, 0) }
+            if ($v -and [uint64]$v -gt $m) { $m = [uint64]$v }
+        }
+        $cardGb = [int][math]::Floor($m / 1GB)
+    } catch { }
+    $seriesSOption = $cardGb -lt 12
+    Write-Host ('Console: {0} ({1} GB of card memory; Series X needs 12 GB or more; -Console or F1 changes it)' -f $(if ($seriesSOption) { 'series-s' } else { 'series-x' }), $cardGb)
 }
 
 # -ForceMfg: MFG Unlocker (github.com/dashdogy/MFG-Unlocker, someone else's MIT mod) fetched by `victory get-mfg`
@@ -191,7 +247,7 @@ if ($env:NVIDIA_ADA_MFG -eq '1') {
 
 # victory.exe play's options; -More as --set.
 $playArgs = @('play', $Exe, '--res', $Res, '--dlss', $Dlss, '--fg-type', $FgType, '--fps', [string]$Fps)
-if ($SeriesS) { $playArgs += '--series-s' }
+if ($seriesSOption) { $playArgs += '--series-s' }
 if ($FrameGen) { $playArgs += @('--framegen', [string]$FrameGenX) }
 elseif ($FrameGenReady -and -not $NoFrameGenReady) { $playArgs += '--framegen-ready' }
 foreach ($k in $set.Keys) { $playArgs += @('--set', "$k=$($set[$k])") }
@@ -201,7 +257,8 @@ foreach ($k in $set.Keys) { $playArgs += @('--set', "$k=$($set[$k])") }
 $q = { param($v) "'" + ("$v" -replace "'", "''") + "'" }
 $again = @('-Exe', '$env:VICTORY_MENU_EXE')
 foreach ($name in $PSBoundParameters.Keys) {
-    if ($name -in 'Exe', 'Preload', 'WarmUsed', 'More', 'NoMenu', 'FixedStep') { continue }
+    # -Console and -RT are saved already; given again they would undo what F1 changed before its restart.
+    if ($name -in 'Exe', 'Preload', 'WarmUsed', 'More', 'NoMenu', 'FixedStep', 'Console', 'SeriesS', 'RT') { continue }
     $v = $PSBoundParameters[$name]
     if ($v -is [System.Management.Automation.SwitchParameter]) { if ($v.IsPresent) { $again += "-$name" } }
     else { $again += @("-$name", (& $q $v)) }

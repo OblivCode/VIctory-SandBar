@@ -124,7 +124,7 @@ title reads). Steam starts `victory.exe` itself:
   `victory.exe`, the title), so Steam counts the game as running and keeps its
   overlay and Steam Input on it until the game window closes.
 - The F1 menu's saved settings are `victory.exe play`'s
-  (`%LOCALAPPDATA%ictory\sandbar-settings.txt`, or in `VICTORY_HOME`), because the script starts
+  (`%LOCALAPPDATA%\victory\sandbar-settings.txt`, or in `VICTORY_HOME`), because the script starts
   the game through it.
 - **`victory.exe` in your dump's folder instead:** add *that* to Steam with no
   launch options — started with no arguments it plays the title beside it. Its switches are the built-in launcher's own, though,
@@ -164,18 +164,24 @@ are saved beside them; this repository does not carry them and may not. Nothing
 is downloaded unless you run that file; `VICTORY_STREAMLINE_DIR` names another
 folder if you have the Streamline SDK already.
 
-`scripts\play-nvidia.ps1` is the launcher for a build of your own. It runs
-the layer's general settings without the memory model (add it with
-`-More`, as [docs/memory.md](memory.md#defaults-and-turning-one-off)
-shows; `victory.exe play` has it on). Its options:
+`Play-VIctory.cmd` is the launcher, for the release zip and for a build of
+your own alike. It starts `scripts\play-nvidia.ps1`, which starts the game
+through `victory.exe play` with every default switch, and takes that script's
+options (`Play-VIctory.cmd -RT on`). The first start asks for
+`game_scarlett_master.exe` in a window, unless it is beside the launcher, in
+`VICTORY_GAME_DIR`, or in victory.toml's `game_dir`; the choice is remembered
+as `VICTORY_GAME_EXE` in `sandbar-settings.txt`. Its options:
 
 | Option | What |
 |---|---|
-| *(none)* | Series X profile, 2560x1440, DLSS Quality, no frame rate cap, frame generation ready but off |
+| *(none)* | the game remembered, Series X on a card with 12 GB of memory or more and Series S below (a console chosen in F1 before stays), 2560x1440, DLSS Quality, no frame rate cap, frame generation ready but off |
+| `-Console series-x` / `series-s` / `auto` | which console the title runs as, saved as F1's CONSOLE row; `auto` forgets the saved one and lets the card's memory decide again. Series X needs 12 GB of card memory or more: its profile renders 2560x1440 with the title's full-size render targets and textures, more than a smaller card has to spare; Series S renders 1280x720 inside and fits |
+| `-RT on` / `off` / `hardware` / `software` | ray tracing, saved as F1's RAY TRACING row: `on` uses the card's ray tracing cores where it has them (DXR 1.1), else shaders; `hardware` the cores only |
+| `-Exe <path>` | another copy of the title (remembered from then on) |
 | `-FrameGen`, `-FrameGenX 4` | frame generation on from the start, 2 to 6 frames shown for each one rendered |
 | `-Dlss off` / `dlaa` / `balanced` / `performance` | the title's own upscaling, or another DLSS mode |
 | `-Fps 60` | a frame rate cap (30 is the title's own) |
-| `-SeriesS` | the Series S profile: 1280x720 inside, faster, softer |
+| `-SeriesS` | the same as `-Console series-s` |
 | `-Res 1080to1440` / `4k` | scene at 1080p upscaled by the title / the stock 3840x2160 output |
 | `-FrameGenReady` | frame generation made ready but off, so the F1 menu can switch it while playing (costs frame rate: ready, frames go through Streamline's swap chain; without it, a change in F1 takes effect at the next start) |
 | `-FgType auto` / `dlss` / `fsr` | which frame generation (see [dlss.md](dlss.md#frame-generation-what-your-card-supports)); FSR 3's DLLs from `VICTORY_FIDELITYFX_DIR`, else `amd-sdk\FidelityFX\bin` here |
@@ -185,19 +191,13 @@ shows; `victory.exe play` has it on). Its options:
 | `-More @{VICTORY_X='1'}`, `-More VICTORY_X=1` | add or override any switch (the second form where a hashtable cannot be written: Steam's launch options) |
 
 The script starts the game through `victory.exe play`, so its switches are
-play's own (`appsictory\src\play.rs`) and the F1 settings are play's
+play's own (`apps\victory\src\play.rs`) and the F1 settings are play's
 `sandbar-settings.txt` in `VICTORY_HOME` when set, else in
-`%LOCALAPPDATA%ictory` (one kept in the repository folder by an older script
+`%LOCALAPPDATA%\victory` (one kept in the repository folder by an older script
 is moved there at the first start). Rename that file to restore the defaults. To switch to full screen, start the game and run
 `.\scripts\fullscreen.ps1` in another window. Alt+Enter toggles borderless
 full screen; exclusive full screen isn't used. The launcher prints its
 log path at startup. Run `victory.exe config` to see the active save directory.
-
-`Play-MyRig.cmd` (`scripts\play-rig.ps1`) is a wrapper around `victory.exe play`
-that checks the PC first (commit room, a game process left behind, fast and slow
-cores, the card's memory) and picks the settings for it. Its `-Summary` turns a
-run's log into frame rate, stalls and memory numbers, so settings can be compared.
-See [docs/rig-launcher.md](rig-launcher.md).
 
 If the menu works but loading a scene closes the game, see the
 [Windows memory troubleshooting guide](windows-memory.md). It shows how

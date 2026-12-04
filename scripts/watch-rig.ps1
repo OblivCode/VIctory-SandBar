@@ -1,4 +1,4 @@
-# Live performance watch for a VIctory run, in a window of its own (play-rig.ps1 -Watch opens it), read-only:
+# Live performance watch for a VIctory run, in a window of its own (start it beside the game), read-only:
 # the newest play log in %LOCALAPPDATA%\victory\logs, Windows' commit, the game's processes, nvidia-smi. It waits
 # for victory.exe, reports every -ReportEvery seconds (rendered fps, stalls, memory, GPU), alerts at once on low
 # commit, out-of-memory, errors in the log, stalls and GPU heat, and ends with a line for the whole run.
