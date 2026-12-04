@@ -8022,6 +8022,9 @@ impl Shadow {
             let us = started.elapsed().as_micros() as u64;
             crate::unwatch::refreshed(self.census_key(), self.watched.load(Ordering::Relaxed), n as u64, us, || self.census_facts());
         }
+        if fill_stats_on() {
+            fill_stat(self.id, self.window, address, len, n);
+        }
         #[cfg(feature = "diagnostics")]
         crate::facewatch::looked(self.face_side(), address as u64, len as u64, self.data.cast_const());
         n
@@ -11186,6 +11189,69 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// `VICTORY_FILL_STATS=1` (off by default): what the copies over the arena
+/// copy at their refreshes, per frame every 5 s: a copy's first fill against
+/// its later updates, windows of loose memory against copies of buffers, and
+/// the bytes asked. Which of them to make smaller.
+fn fill_stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_STATS").is_some_and(|v| v == "1"))
+}
+
+struct FillStats {
+    filled: std::collections::HashSet<u64>,
+    /// Copied bytes and refreshes: [window first, window later, buffer first, buffer later] x
+    /// [bytes, refreshes, bytes asked].
+    counts: [[u64; 3]; 4],
+    frames: (u64, u64),
+    logged: Option<std::time::Instant>,
+}
+
+static FILL_STATS: Mutex<Option<FillStats>> = Mutex::new(None);
+
+fn fill_stat(id: u64, window: bool, address: usize, asked: usize, copied: usize) {
+    if !crate::arena::range().is_some_and(|(lo, hi)| (lo..hi).contains(&address)) {
+        return;
+    }
+    let frame = crate::host::moment() >> 32;
+    let mut guard = FILL_STATS.lock().unwrap_or_else(|e| e.into_inner());
+    let f = guard.get_or_insert_with(|| FillStats {
+        filled: Default::default(),
+        counts: [[0; 3]; 4],
+        frames: (frame, 0),
+        logged: None,
+    });
+    if frame != f.frames.0 {
+        f.frames = (frame, f.frames.1 + 1);
+    }
+    if copied == 0 {
+        return;
+    }
+    let first = f.filled.insert(id);
+    let k = usize::from(!window) * 2 + usize::from(!first);
+    f.counts[k][0] += copied as u64;
+    f.counts[k][1] += 1;
+    f.counts[k][2] += asked as u64;
+    let now = std::time::Instant::now();
+    if f.logged.is_none_or(|t| now.duration_since(t).as_secs() >= 5) {
+        if f.logged.is_some() {
+            let n = f.frames.1.max(1) as f64;
+            let mb = |b: u64| b as f64 / n / 1e6;
+            let part = |c: [u64; 3]| format!("{:.2} MB in {:.0} refreshes ({:.2} MB asked)", mb(c[0]), c[1] as f64 / n, mb(c[2]));
+            tracing::info!(
+                "arena refreshes per frame (VICTORY_FILL_STATS): windows first fill {}, windows later {}; buffers first fill {}, buffers later {}",
+                part(f.counts[0]),
+                part(f.counts[1]),
+                part(f.counts[2]),
+                part(f.counts[3]),
+            );
+        }
+        f.counts = [[0; 3]; 4];
+        f.frames.1 = 0;
+        f.logged = Some(now);
+    }
+}
+
 /// Held while [`loose`] makes a window: one made at a time, outside [`LOOSE`]'s lock.
 static MAKING: Mutex<()> = Mutex::new(());
 
@@ -11309,6 +11375,10 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         remember_placed(&shadow);
         return Some(shadow);
+    }
+    #[cfg(windows)]
+    if crate::inplace::gpu_fill_probe_on() && crate::arena::range().is_some_and(|(lo, hi)| (lo..hi).contains(&(start as usize))) {
+        crate::inplace::gpu_fill_probe(start, len);
     }
     #[cfg(windows)]
     if let Some(placed) = crate::arena::mirror::placed(start, len) {
