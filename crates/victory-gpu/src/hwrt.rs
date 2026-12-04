@@ -58,7 +58,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -2524,6 +2524,8 @@ pub(crate) fn report_line(frames: f64) {
         "ray queries: lifted shaders {whole}, partly {partly}, fell back {none} (software); per frame \
          {dw:.1} dispatches all lifted, {dp:.1} partly, {dn:.1} none"
     );
+    let [freed, walks] = FREED_COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    tracing::info!("hardware RT, unmapped title memory forgotten per frame: {freed:.1} ranges (joined) in {walks:.1} walks");
     if freeze_on() {
         tracing::info!(left_out = FROZEN.load(Ordering::Relaxed), "VICTORY_HWRT_FREEZE: BLAS requests left out so far (each BLAS keeps its first build)");
     }
@@ -5568,6 +5570,7 @@ pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
 /// bound a pipeline of its own.
 pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
     let Some(mgr) = manager() else { return false };
+    settle_freed(mgr);
     events_tick();
     let mut bound = false;
     let _span = crate::timeline::span("hwrt: an op");
@@ -5626,6 +5629,7 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
 /// alive on `list`), or the valid empty dummy TLAS if not built yet.
 pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
     let Some(mgr) = manager() else { return 0 };
+    settle_freed(mgr);
     if console_tlas_va != 0 {
         let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = map.get(&console_tlas_va)
@@ -5644,6 +5648,7 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
 /// Returns `(host_tlas_gpu_va, kept_resource)` for a host descriptor heap SRV.
 pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Resource)> {
     let mgr = manager()?;
+    settle_freed(mgr);
     if console_tlas_va != 0 {
         let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = map.get(&console_tlas_va)
@@ -5659,6 +5664,15 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
 
 /// Evicts any host acceleration structures keyed inside `[at, at + len)` when
 /// the title frees or unmaps that memory.
+///
+/// The range is queued here and forgotten at the next of our entries that
+/// looks structures up or builds them ([`settle_freed`]), before it does:
+/// each forgetting walked every structure, BLAS recipe and request (some
+/// 4,000 BLASes in the city), on the title's thread inside its unmap, for
+/// each unmap, most of which hold none (8.4% of the title's main thread's
+/// samples, RTX 3080, city, RT on, 2026-12-04; the card idle 0.67 ms a
+/// frame behind it). Queued, the ranges of all unmaps since are forgotten
+/// in one walk. `VICTORY_HWRT_FREED_NOW=1`: at once, as before.
 pub(crate) fn title_memory_freed(at: usize, len: usize) {
     if len == 0 || !requested() {
         return;
@@ -5666,28 +5680,97 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     let Some(mgr) = manager() else { return };
     let lo = at as u64;
     let hi = lo.saturating_add(len as u64);
+    if freed_now() {
+        forget_freed(mgr, &[(lo, hi)]);
+        return;
+    }
+    let mut freed = FREED.lock().unwrap_or_else(|e| e.into_inner());
+    freed.push((lo, hi));
+    // With no RT entry for a while (menus, loading): kept joined.
+    if freed.len() >= 1 << 13 {
+        let all = std::mem::take(&mut *freed);
+        *freed = joined(all);
+    }
+    FREED_ANY.store(true, Ordering::Release);
+}
+
+fn freed_now() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HWRT_FREED_NOW").is_some_and(|v| v == "1"))
+}
+
+/// Ranges the title unmapped or freed since the last [`settle_freed`].
+static FREED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static FREED_ANY: AtomicBool = AtomicBool::new(false);
+/// Ranges forgotten, and the walks they took ([`report_line`]).
+static FREED_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Forgets what the title unmapped since the last call: at each entry that
+/// looks structures up or builds them, before it does, with no lock of the
+/// manager held (the structures dropped may take them).
+fn settle_freed(mgr: &HwRtManager) {
+    if !FREED_ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let ranges = {
+        let mut freed = FREED.lock().unwrap_or_else(|e| e.into_inner());
+        FREED_ANY.store(false, Ordering::Release);
+        std::mem::take(&mut *freed)
+    };
+    if ranges.is_empty() {
+        return;
+    }
+    let _span = crate::timeline::span("hwrt: unmapped memory forgotten, queued");
+    forget_freed(mgr, &joined(ranges));
+}
+
+/// `ranges` sorted and joined where they meet or overlap.
+fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (lo, hi) in ranges {
+        match out.last_mut() {
+            Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+            _ => out.push((lo, hi)),
+        }
+    }
+    out
+}
+
+/// Whether `va` lies in one of `ranges` (sorted, apart).
+fn in_ranges(ranges: &[(u64, u64)], va: u64) -> bool {
+    let i = ranges.partition_point(|r| r.1 <= va);
+    i < ranges.len() && ranges[i].0 <= va
+}
+
+/// Forgets every structure, request and cache entry keyed inside `ranges`
+/// (sorted, apart): one walk of each for all of them.
+fn forget_freed(mgr: &HwRtManager, ranges: &[(u64, u64)]) {
+    FREED_COUNTS[0].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+    FREED_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+    let gone = |va: u64| in_ranges(ranges, va);
     let mut map = {
         let _span = crate::timeline::span("hwrt: waiting for the structures' map");
         let _waiting = crate::arena::remapcost::timer(crate::arena::remapcost::RemapPart::HwrtLock);
         mgr.as_map.write().unwrap_or_else(|e| e.into_inner())
     };
     let before = map.len();
-    map.retain(|&va, _| !(lo <= va && va < hi));
+    map.retain(|&va, _| !gone(va));
     let mut removed = before - map.len();
     drop(map);
-    mgr.hide(|va| lo <= va && va < hi);
+    mgr.hide(gone);
     // Requests waiting for a structure there go with it.
-    removed += mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.retain(|va| !(lo <= va && va < hi));
+    removed += mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.retain(|va| !gone(va));
     // Nor are those evicted built again.
-    mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).forget(|va| lo <= va && va < hi);
-    let stale = {
+    mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).forget(gone);
+    let stale: Vec<_> = {
         let mut ibs = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
-        ibs.forget(lo, hi)
+        ranges.iter().flat_map(|&(lo, hi)| ibs.forget(lo, hi)).collect()
     };
     drop(stale);
     {
         let mut vibs = mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner());
-        vibs.retain(|&(ib_va, ..), _| !(lo <= ib_va && ib_va < hi));
+        vibs.retain(|&(ib_va, ..), _| !gone(ib_va));
     }
     if removed > 0 {
         mgr.as_map_version.fetch_add(1, Ordering::Release);
@@ -5708,6 +5791,15 @@ mod tests {
     /// #3706: every size the title is told, at prebuild and after a build,
     /// is a multiple of 256, so what the title places after a structure
     /// keeps its alignment, whatever the host's own numbers are.
+    #[test]
+    fn freed_ranges_join_and_are_found() {
+        let r = super::joined(vec![(30, 40), (0, 10), (10, 15), (35, 50), (60, 61)]);
+        assert_eq!(r, [(0, 15), (30, 50), (60, 61)]);
+        let hit: Vec<u64> = [0, 14, 15, 29, 30, 49, 50, 60, 61].into_iter().filter(|&v| super::in_ranges(&r, v)).collect();
+        assert_eq!(hit, [0, 14, 30, 49, 60]);
+        assert!(!super::in_ranges(&[], 5));
+    }
+
     #[test]
     fn every_size_told_to_the_title_is_a_multiple_of_256() {
         use super::{PostbuildAnswer, postbuild_answer, told_size};

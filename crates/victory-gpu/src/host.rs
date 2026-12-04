@@ -902,19 +902,26 @@ fn idle_reclaim() -> bool {
 /// `VICTORY_SWEEP=0` keeps everything, as before.
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
+    {
+    let _s = crate::timeline::span("sweep: in-place probe");
     crate::inplace::tick();
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
     let mut reclaimed_request = false;
     if crate::draw::take_idle_reclaim_request() {
+        let _s = crate::timeline::span("sweep: idle reclaim asked for");
         crate::resource::let_go_idle();
         reclaimed_request = true;
     }
     // Slot eviction chosen off this thread since the last sweep: carried out
     // here, at every submission's sweep (`VICTORY_SLOT_EVICT_ASIDE`).
+    {
+    let _s = crate::timeline::span("sweep: slot eviction");
     crate::resource::slot_evict_ready();
+    }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -932,26 +939,30 @@ fn sweep() {
     crate::residency::refresh();
     // (Every sweep: the send memory in use lately, which its trim keeps.)
     }
-    send::tick();
+    { let _t = crate::timeline::span("sweep: send tick"); send::tick(); }
     let pressured = crate::residency::pressured();
     if pressured {
+        let _s = crate::timeline::span("sweep: trims under pressure");
         if idle_reclaim() {
-            crate::list::trim_idle(now);
+            { let _t = crate::timeline::span("sweep: trim, idle lists"); crate::list::trim_idle(now); }
             // As the idle lists: a warm few stay for the next submissions.
-            trim_preludes(16);
+            { let _t = crate::timeline::span("sweep: trim, preludes"); trim_preludes(16); }
         }
-        optimize_heaps(now);
-        trim_spare_uploads();
-        trim_spare_chunks();
-        crate::texback::sweep_read_backs();
-        send::trim();
-        crate::texture::trim_spare_linear();
+        { let _t = crate::timeline::span("sweep: trim, heaps"); optimize_heaps(now); }
+        { let _t = crate::timeline::span("sweep: trim, spare uploads"); trim_spare_uploads(); }
+        { let _t = crate::timeline::span("sweep: trim, spare chunks"); trim_spare_chunks(); }
+        { let _t = crate::timeline::span("sweep: trim, texture read-backs"); crate::texback::sweep_read_backs(); }
+        { let _t = crate::timeline::span("sweep: trim, send memory"); send::trim(); }
+        { let _t = crate::timeline::span("sweep: trim, spare linear textures"); crate::texture::trim_spare_linear(); }
     }
     {
     let _s = crate::timeline::span("sweep: snapshot pool");
     crate::shadow::trim_snapshot_pool(pressured);
     }
+    {
+    let _s = crate::timeline::span("sweep: spare UAVs");
     uav_pool::sweep_uav_spare();
+    }
     {
     let _s = crate::timeline::span("sweep: video memory, pool room, memory line");
     let video = host().and_then(|h| h.video_memory());
@@ -971,6 +982,7 @@ fn sweep() {
     crate::texture::let_go_idle();
     }
     if !reclaimed_request {
+        let _s = crate::timeline::span("sweep: texture look woken");
         textures_let_go();
     }
 }
