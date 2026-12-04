@@ -889,6 +889,44 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// What a trim under pressure took out of its pool, released on a thread
+/// of its own (`VICTORY_TRIM_RELEASE_ASIDE`, on unless `0`): the trims run
+/// in the sweep, with nothing in the air, and their releases (D3D12 objects,
+/// memory) were card idle time, about 9 ms a frame summed (spare chunks 2.9,
+/// preludes 3.0, idle lists 3.0; city save, RTX 3080, Series S, RT on,
+/// 2026-12-04 timeline). What is handed here is in no pool and no list any
+/// more, so when it is released does not matter. Off: released here.
+pub(crate) fn release_aside<T: Send + 'static>(gone: T) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TRIM_RELEASE_ASIDE").is_none_or(|v| v != "0")) {
+        drop(gone);
+        return;
+    }
+    type Gone = Box<dyn Send>;
+    static SEND: OnceLock<Option<std::sync::Mutex<std::sync::mpsc::Sender<Gone>>>> = OnceLock::new();
+    let send = SEND.get_or_init(|| {
+        let (send, take) = std::sync::mpsc::channel::<Gone>();
+        std::thread::Builder::new()
+            .name("victory-trim-release".into())
+            .spawn(move || {
+                while let Ok(gone) = take.recv() {
+                    let _s = crate::timeline::span("trim: released aside");
+                    drop(gone);
+                }
+            })
+            .ok()
+            .map(|_| std::sync::Mutex::new(send))
+    });
+    match send {
+        Some(send) => {
+            if let Err(e) = send.lock().unwrap_or_else(|e| e.into_inner()).send(Box::new(gone)) {
+                drop(e.0);
+            }
+        }
+        None => drop(gone),
+    }
+}
+
 /// Pressure-only retirement of idle host lists and oversized fetch buffers.
 /// A process-wide opt-out for matched measurements and compatibility diagnosis.
 fn idle_reclaim() -> bool {
@@ -2560,7 +2598,7 @@ pub(crate) fn trim_preludes(keep: usize) -> usize {
     let n = gone.len();
     PRELUDES_ALIVE.fetch_sub(n as u64, Ordering::Relaxed);
     // Released outside the lock.
-    drop(gone);
+    release_aside(gone);
     n
 }
 
@@ -4039,7 +4077,7 @@ pub fn trim_spare_chunks() -> u64 {
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    drop(freed);
+    release_aside(freed);
     bytes
 }
 
