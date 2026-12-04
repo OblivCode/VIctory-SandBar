@@ -630,6 +630,164 @@ pub(crate) fn log(frames: f64) {
     );
 }
 
+#[cfg(feature = "diagnostics")]
+fn pool_map_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_CLASSES_POOL_MAP").is_some_and(|v| v == "1"))
+}
+
+/// The title's GPU pool (the one `VICTORY_POOL_MIRROR` mirrors) by 64 KiB
+/// blocks against the classes (`VICTORY_HEAP_CLASSES_POOL_MAP=1`,
+/// diagnostics builds, with the classes kept and the mirror on): how much of
+/// it could go to the card a block at a time (only GPU-only allocations in
+/// it) and how much must stay where the CPU reads it.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn log_pool_map() {
+    if parts() == 0 || !pool_map_on() {
+        return;
+    }
+    let Some((start, end)) = crate::arena::mirror::pool_range() else {
+        return;
+    };
+    let (start, end) = (start as u64, end as u64);
+    let held = crate::arena::mirror::pool_committed();
+    let map = PoolMap::of(&MAP.read().unwrap_or_else(|e| e.into_inner()), start, end, &held);
+    let mb = |b: u64| b >> 20;
+    let blk = |n: u64| (n * BLOCK) >> 20;
+    tracing::info!(
+        "heap classes over the pool (VICTORY_HEAP_CLASSES_POOL_MAP): {} MB in {} blocks of 64 KiB; GPU-only whole {} MB ({} \
+         runs, longest {} MB), GPU-only with a part unclassed {} MB, CPU access only {} MB, mixed GPU-only and CPU {} MB, \
+         nothing classed {} MB; classed bytes in it GPU-only {} MB, CPU-write {} MB, CPU-read {} MB, both {} MB (heap 1: {} MB, \
+         heap 2: {} MB, other {} MB); {} allocations, {} not on 64 KiB edges, {} sharing a block with another class; the mirror holds {} MB of card memory: GPU-only whole {} MB, GPU-only part {} MB, CPU only {} MB, mixed {} MB, no live allocation {} MB",
+        mb(end - start),
+        map.blocks,
+        blk(map.gpu_whole),
+        map.gpu_runs,
+        blk(map.gpu_longest),
+        blk(map.gpu_part),
+        blk(map.cpu),
+        blk(map.mixed),
+        blk(map.empty),
+        mb(map.bytes[0]),
+        mb(map.bytes[1]),
+        mb(map.bytes[2]),
+        mb(map.bytes[3]),
+        mb(map.heap_bytes[1]),
+        mb(map.heap_bytes[2]),
+        mb(map.heap_bytes[0] + map.heap_bytes[3]),
+        map.allocations,
+        map.unaligned,
+        map.shared,
+        blk(map.held.iter().sum()),
+        blk(map.held[0]),
+        blk(map.held[1]),
+        blk(map.held[2]),
+        blk(map.held[3]),
+        blk(map.held[4]),
+    );
+}
+
+/// The block [`PoolMap`] counts by.
+#[cfg(any(feature = "diagnostics", test))]
+const BLOCK: u64 = 64 << 10;
+
+/// [`log_pool_map`]'s counts.
+#[cfg(any(feature = "diagnostics", test))]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PoolMap {
+    blocks: u64,
+    /// Blocks wholly of GPU-only allocations.
+    gpu_whole: u64,
+    /// Runs of such blocks, and the longest (in blocks).
+    gpu_runs: u64,
+    gpu_longest: u64,
+    /// Blocks with GPU-only allocations and the rest of the block unclassed.
+    gpu_part: u64,
+    /// Blocks with only allocations the CPU writes or reads.
+    cpu: u64,
+    /// Blocks with both.
+    mixed: u64,
+    /// Blocks with no allocation known.
+    empty: u64,
+    /// Bytes of allocations in the pool by declared access, and by heap.
+    bytes: [u64; 4],
+    heap_bytes: [u64; 4],
+    allocations: u64,
+    /// Allocations whose first or end byte is not on a block's edge.
+    unaligned: u64,
+    /// Allocations in a block with one of the other side (GPU-only and CPU).
+    shared: u64,
+    /// Blocks the mirror holds card memory for, by kind: GPU-only whole,
+    /// GPU-only part, CPU only, mixed, no live allocation.
+    held: [u64; 5],
+}
+
+#[cfg(any(feature = "diagnostics", test))]
+impl PoolMap {
+    fn of(map: &BTreeMap<u64, Entry>, start: u64, end: u64, held: &[(usize, usize)]) -> Self {
+        let mut out = PoolMap { blocks: (end - start).div_ceil(BLOCK), ..Default::default() };
+        let n = out.blocks as usize;
+        // Per block: bytes covered, and the sides seen (1 GPU-only, 2 CPU).
+        let mut covered = vec![0u32; n];
+        let mut sides = vec![0u8; n];
+        let first = map.range(..start).next_back().filter(|(_, e)| e.end > start);
+        let entries: Vec<(u64, Entry)> = first.into_iter().chain(map.range(start..end)).map(|(&k, &e)| (k, e)).collect();
+        for &(at, e) in &entries {
+            let (lo, hi) = (at.max(start), e.end.min(end));
+            if lo >= hi {
+                continue;
+            }
+            out.allocations += 1;
+            out.bytes[usize::from(e.access & 3)] += hi - lo;
+            out.heap_bytes[usize::from(e.heap & 3)] += hi - lo;
+            if at % BLOCK != 0 || e.end % BLOCK != 0 {
+                out.unaligned += 1;
+            }
+            let side = if e.access & 3 == GPU_ONLY { 1 } else { 2 };
+            for b in (lo - start) / BLOCK..=(hi - 1 - start) / BLOCK {
+                let (b_lo, b_hi) = (start + b * BLOCK, (start + (b + 1) * BLOCK).min(end));
+                covered[b as usize] += (hi.min(b_hi) - lo.max(b_lo)) as u32;
+                sides[b as usize] |= side;
+            }
+        }
+        for &(at, e) in &entries {
+            let (lo, hi) = (at.max(start), e.end.min(end));
+            if lo < hi && ((lo - start) / BLOCK..=(hi - 1 - start) / BLOCK).any(|b| sides[b as usize] == 3) {
+                out.shared += 1;
+            }
+        }
+        let mut run = 0u64;
+        let mut kinds = vec![0u8; n];
+        for b in 0..n {
+            let size = ((start + (b as u64 + 1) * BLOCK).min(end) - (start + b as u64 * BLOCK)) as u32;
+            let whole_gpu = sides[b] == 1 && covered[b] >= size;
+            kinds[b] = match sides[b] {
+                0 => 4,
+                1 if whole_gpu => 0,
+                1 => 1,
+                2 => 2,
+                _ => 3,
+            };
+            *[&mut out.gpu_whole, &mut out.gpu_part, &mut out.cpu, &mut out.mixed, &mut out.empty][usize::from(kinds[b])] += 1;
+            if whole_gpu {
+                if run == 0 {
+                    out.gpu_runs += 1;
+                }
+                run += 1;
+                out.gpu_longest = out.gpu_longest.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        for &(from, to) in held {
+            for b in from..to.min(n) {
+                out.held[usize::from(kinds[b])] += 1;
+            }
+        }
+        out
+    }
+}
+
 /// Demotions since the start (the line's count).
 static DEMOTED_ALL: AtomicU64 = AtomicU64::new(0);
 
@@ -652,6 +810,28 @@ mod tests {
         GENERATION.fetch_add(1, Release);
         TEST_PARTS.store(parts, Relaxed);
         guard
+    }
+
+    #[test]
+    fn the_pool_map_sorts_blocks_by_the_classes_in_them() {
+        let e = |end, access| Entry { end, access, heap: 1, id: 1, owner: 0, demoted: false };
+        let p = 0x10_0000_0000u64;
+        let mut map = BTreeMap::new();
+        // Blocks 0-1 GPU-only whole; block 2 half GPU-only; block 3 CPU and
+        // GPU-only (mixed); block 4 CPU-write only; block 5 empty.
+        map.insert(p, e(p + 2 * BLOCK, 0));
+        map.insert(p + 2 * BLOCK, e(p + 2 * BLOCK + BLOCK / 2, 0));
+        map.insert(p + 3 * BLOCK, e(p + 3 * BLOCK + 0x100, 0));
+        map.insert(p + 3 * BLOCK + 0x100, e(p + 5 * BLOCK, 1));
+        // Before the pool, reaching into nothing of it.
+        map.insert(p - BLOCK, e(p, 0));
+        let m = PoolMap::of(&map, p, p + 6 * BLOCK, &[(1, 2), (4, 6)]);
+        assert_eq!((m.blocks, m.gpu_whole, m.gpu_runs, m.gpu_longest), (6, 2, 1, 2));
+        assert_eq!((m.gpu_part, m.mixed, m.cpu, m.empty), (1, 1, 1, 1));
+        assert_eq!((m.allocations, m.unaligned, m.shared), (4, 3, 2));
+        assert_eq!(m.bytes[0], 2 * BLOCK + BLOCK / 2 + 0x100);
+        assert_eq!(m.bytes[1], 2 * BLOCK - 0x100);
+        assert_eq!(m.held, [1, 0, 1, 0, 1]);
     }
 
     #[test]
