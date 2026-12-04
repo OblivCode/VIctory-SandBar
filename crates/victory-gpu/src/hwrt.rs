@@ -873,6 +873,25 @@ pub(crate) fn readable_forget(lo: u64, hi: u64) {
     readable_cut(&mut map, lo, hi);
 }
 
+/// The title mapped `[lo, hi)` (`crate::watch::title_memory_remapped`):
+/// forgotten as by [`readable_forget`] (a look that began before the change
+/// keeps none of what it found there), then known readable, its end not a
+/// known stop (`VICTORY_HWRT_READABLE_REMAP`, on unless `0`; off: forgotten
+/// only, the next look asks Windows). A remap leaves the range read-write,
+/// or a view in the books alone that [`readable_len`] makes a mapping of
+/// before it looks. Asking Windows after each remap queued behind the
+/// title's next ones for the address space: 1-12 asks a frame of 2-10 ms
+/// each, 5.4 ms a frame in BLAS batches on the list threads (city save,
+/// RTX 3080, Series S, RT on, 2026-12-04 timeline).
+pub(crate) fn readable_mapped(lo: u64, hi: u64) {
+    readable_forget(lo, hi);
+    if lo >= hi || !readable_cache() || !crate::toggled!("VICTORY_HWRT_READABLE_REMAP") {
+        return;
+    }
+    let mut map = READABLE.lock().unwrap_or_else(|e| e.into_inner());
+    readable_put(&mut map, lo, hi, false);
+}
+
 /// `[lo, hi)` taken out of `map`: what lay before it ends there, its end no
 /// longer known; what lay after keeps its own.
 fn readable_cut(map: &mut std::collections::BTreeMap<u64, (u64, bool)>, lo: u64, hi: u64) {
@@ -897,7 +916,12 @@ fn readable_cut(map: &mut std::collections::BTreeMap<u64, (u64, bool)>, lo: u64,
 /// overlaps.
 fn readable_put(map: &mut std::collections::BTreeMap<u64, (u64, bool)>, s: u64, e: u64, stops: bool) {
     let (mut s, mut e, mut stops) = (s, e, stops);
-    let over: Vec<(u64, u64, bool)> = map.range(..=e).filter(|&(&a, &(b, _))| a <= e && b >= s).map(|(&a, &(b, c))| (a, b, c)).collect();
+    // The ranges are apart and in order: those that touch `[s, e]` are the
+    // last ones that begin at or before `e`, back to the first that ends
+    // before `s` (a scan of all before `e` was ~9,600 entries a remap once
+    // remaps were put here, under the lock the BLAS batches look up in).
+    let over: Vec<(u64, u64, bool)> =
+        map.range(..=e).rev().take_while(|&(_, &(b, _))| b >= s).map(|(&a, &(b, c))| (a, b, c)).collect();
     for (a, b, c) in over {
         map.remove(&a);
         s = s.min(a);

@@ -5710,9 +5710,9 @@ pub fn title_memory_remapped(at: usize, len: usize) {
         crate::copycount::noted_write("remaps (pages newly shown)", at as u64, len as u64);
     }
     crate::texback::remapped(at, len);
-    // Hardware RT's readability of these blocks: asked again.
+    // Hardware RT's readability of these blocks: readable now.
     #[cfg(windows)]
-    crate::hwrt::readable_forget(at as u64, (at as u64).saturating_add(len as u64));
+    crate::hwrt::readable_mapped(at as u64, (at as u64).saturating_add(len as u64));
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
     // The arena uploaded on write: all that it shows now is new.
     crate::arena::remapped(at, len);
