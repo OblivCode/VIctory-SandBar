@@ -4772,6 +4772,11 @@ enum Step {
     /// once per submission, whichever lists ask, until a `Copy` or `Run`
     /// intervenes.
     Refresh(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
+    /// A use (address, bytes) of a copy over the arena that its lines keep
+    /// up to date (`VICTORY_ARENA_LINE_REFRESH`, `crate::arena::lines`): no
+    /// refresh, unless a step before it in its submission may have written
+    /// the arena ([`Batch::lines_closed`]); then it is a `Refresh`.
+    Lines(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
     /// Work that may write title memory.
     Run(Box<dyn Fn() + Send>),
     /// Work that writes host memory only, and the title memory it reads
@@ -6490,7 +6495,7 @@ fn blocked_with(written: &[(usize, usize)], runs: &[&HostList], count: bool, fil
                         return Some(WHY_READ);
                     }
                 },
-                Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..) => {}
+                Step::Refresh(..) | Step::Lines(..) | Step::GpuWrite(..) | Step::Host(..) => {}
             }
         }
     }
@@ -6517,7 +6522,9 @@ fn pending_refresh_spans(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shado
     let mut places: ByCopy<usize> = ByCopy::default();
     for list in runs {
         for step in &list.deferred().copies {
-            let Step::Refresh(shadow, address, len) = step else { continue };
+            // (A mark of a copy kept by its lines too: `Shadow::put_lines`
+            // leaves what shaders write as a refresh does.)
+            let (Step::Refresh(shadow, address, len) | Step::Lines(shadow, address, len)) = step else { continue };
             if !shadow.writes_pending() {
                 continue;
             }
@@ -10601,6 +10608,9 @@ impl Host {
         // noted told (in the journal, and to the arena's mirror), before this
         // submission asks the write watch and sends the mirror.
         crate::arena::hooks::sweep();
+        // `VICTORY_ARENA_LINE_REFRESH=1`: the due blocks under copies kept by
+        // their lines noted, as their askings would have.
+        crate::arena::lines::submission_began();
         crate::arena::pagecensus::tick();
         let mut batch = Batch::reused();
         // `VICTORY_ASK_FIRST`: the submission's one asking begun now, on a
@@ -12941,6 +12951,28 @@ impl HostList {
             deferred.placed_held.entry(key.0).or_insert_with(|| shadow.clone());
             return;
         }
+        // `VICTORY_ARENA_LINE_REFRESH=1`: a copy over the arena kept up to
+        // date by its lines is marked, not refreshed; one registered and not
+        // ready yet is refreshed whole (`crate::arena::lines`).
+        #[cfg(windows)]
+        if crate::arena::lines::on() {
+            match crate::arena::lines::at_record(shadow) {
+                crate::arena::lines::Record::Lines => {
+                    if deferred.refreshed.insert(key) {
+                        deferred.copies.push(Step::Lines(shadow.clone(), address, len));
+                    }
+                    return;
+                }
+                crate::arena::lines::Record::Whole => {
+                    let (start, bytes) = shadow.span();
+                    if deferred.refreshed.insert((key.0, start as usize, bytes as usize)) {
+                        deferred.copies.push(Step::Refresh(shadow.clone(), start as usize, bytes as usize));
+                    }
+                    return;
+                }
+                crate::arena::lines::Record::AsBefore => {}
+            }
+        }
         if deferred.refreshed.insert(key) {
             deferred
                 .copies
@@ -13631,6 +13663,7 @@ impl HostList {
                 batch.flush_copy();
                 batch.fill();
                 batch.title_written();
+                batch.lines_written(Some((dst, len)));
                 batch.copy = Some((dst, src, len));
                 if !join_copies() {
                     batch.flush_copy();
@@ -13685,6 +13718,7 @@ impl HostList {
                     if free {
                         batch.title_written();
                     }
+                    batch.lines_written(Some((p.dst, p.len)));
                     let kept = batch.forwards.iter().any(|f| f.copy == (n, i));
                     match p.prepare(free, kept) {
                         Some((bytes, true)) => {
@@ -13719,12 +13753,24 @@ impl HostList {
                     batch.add(shadow, *address, *len);
                     continue;
                 }
+                Step::Lines(shadow, address, len) => {
+                    // Kept up to date by the drains (`crate::arena::lines`),
+                    // but behind a step of this submission that may have
+                    // written the arena: refreshed, as before.
+                    if batch.lines_closed {
+                        #[cfg(windows)]
+                        crate::arena::lines::mark_refreshed();
+                        batch.add(shadow, *address, *len);
+                    }
+                    continue;
+                }
                 Step::Run(work) | Step::Host(work, _) => {
                     batch.fill();
                     #[cfg(feature = "diagnostics")]
                     let run_started = std::time::Instant::now();
                     if matches!(step, Step::Run(_)) {
                         batch.title_written();
+                        batch.lines_written(None);
                         // (It may write anywhere, a heap's records too.)
                         if crate::heap_marks::on() {
                             crate::heap_marks::prep_wrote();
@@ -13760,6 +13806,12 @@ impl HostList {
                     // the next flush of all (flushing all of them at every
                     // range a dispatch writes made thousands of write-watch
                     // askings a frame).
+                    // (A copy the arena's lines keep: those noted so far go
+                    // in first, `crate::arena::lines`.)
+                    #[cfg(windows)]
+                    if !batch.lines_closed && crate::arena::lines::registered(shadow) {
+                        crate::arena::lines::drain();
+                    }
                     batch.flush_one(shadow);
                     #[cfg(feature = "diagnostics")]
                     add(C::GpuWrites, 1);
@@ -14269,6 +14321,10 @@ struct Batch {
     gpu_writes_seen: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     declared: Vec<Declared>,
     declared_at: ByCopy<usize>,
+    /// `VICTORY_ARENA_LINE_REFRESH`: a step of the submission may have
+    /// written the arena ([`Batch::lines_written`]): its drains stop, and its
+    /// marks ([`Step::Lines`]) from here on are refreshes.
+    lines_closed: bool,
 }
 
 thread_local! {
@@ -14667,7 +14723,27 @@ impl Batch {
         self.gpu_writes_seen.clear();
         self.declared.clear();
         self.declared_at.clear();
+        self.lines_closed = false;
         SPARE_BATCH.set(Some(self));
+    }
+
+    /// `VICTORY_ARENA_LINE_REFRESH` (`crate::arena::lines`): a step writes
+    /// title memory `[at, at + len)` (`None`: anywhere). If that may be the
+    /// arena, what was noted before it goes in now, and the submission's
+    /// drains stop: a list ahead of the step reads a copy as it was then,
+    /// the marks behind it are refreshed as before.
+    fn lines_written(&mut self, at: Option<(usize, usize)>) {
+        #[cfg(windows)]
+        if !self.lines_closed
+            && crate::arena::lines::on()
+            && at.is_none_or(|(at, len)| crate::arena::part(at, len.max(1)).is_some())
+        {
+            crate::arena::lines::drain();
+            crate::arena::lines::closed();
+            self.lines_closed = true;
+        }
+        #[cfg(not(windows))]
+        let _ = at;
     }
 
     fn note_gpu_write(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) -> bool {
@@ -14702,8 +14778,13 @@ impl Batch {
         let mut last = (0, 0);
         for list in runs {
             for step in &list.deferred().copies {
-                let Step::Refresh(shadow, address, len) = step else {
-                    continue;
+                let (shadow, address, len) = match step {
+                    Step::Refresh(shadow, address, len) => (shadow, address, len),
+                    // A copy kept by its lines asks nothing, but for the
+                    // title's bytes under flights' writes, which its drains
+                    // leave (`stale_under_flights`).
+                    Step::Lines(shadow, address, len) if shadow.writes_pending() => (shadow, address, len),
+                    _ => continue,
                 };
                 // Its refreshes are left out (`VICTORY_HEAP_CLASSES`).
                 if shadow.class_asks_nothing() {
@@ -14826,6 +14907,12 @@ impl Batch {
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
+        // The arena's lines noted so far, in front of the steps as the
+        // refreshes are (`crate::arena::lines`).
+        #[cfg(windows)]
+        if !self.lines_closed {
+            crate::arena::lines::drain();
+        }
         // The copies refreshed, by address: as the submission's one asking
         // found them, or found here.
         if self.spans.is_empty() {
@@ -15132,6 +15219,12 @@ impl Batch {
     }
 
     fn flush(&mut self) {
+        // The arena's lines noted so far, where the refreshes are done
+        // (`crate::arena::lines`).
+        #[cfg(windows)]
+        if !self.lines_closed {
+            crate::arena::lines::drain();
+        }
         self.refresh_textures();
         self.index.clear();
         if self.refreshes.is_empty() {

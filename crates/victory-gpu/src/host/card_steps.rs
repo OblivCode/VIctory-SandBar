@@ -528,6 +528,20 @@ fn copied_reads(copies: &[Writer], runs: &[&HostList], mut forwards: Option<&mut
                         });
                     }
                 }
+                // A copy kept by its lines (`crate::arena::lines`): its
+                // drains put in title memory, never another copy's bytes,
+                // so a copy done on the card into it is waited for.
+                Step::Lines(shadow, at, len) => {
+                    if let Some(w) = copies.iter().find(|w| {
+                        meet((w.from, w.to), (*at, *at + *len)) && !w.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, shadow))
+                    }) {
+                        return Some(Seen {
+                            host: false,
+                            copy: span(w),
+                            other: shadow.span(),
+                        });
+                    }
+                }
                 Step::Host(_, (from, to)) => {
                     if let Some(w) = copies.iter().find(|w| meet((w.from, w.to), (*from, *to))) {
                         return Some(Seen {
@@ -875,7 +889,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     asked: touches(written, at, at.saturating_add(len)),
                 },
                 &Step::Host(_, (from, to)) if from < to => Does::Read { from, to, asked: false },
-                Step::Refresh(shadow, at, len) => Does::Refresh {
+                Step::Refresh(shadow, at, len) | Step::Lines(shadow, at, len) => Does::Refresh {
                     shadow: Arc::as_ptr(shadow) as usize,
                     from: *at,
                     to: *at + *len,

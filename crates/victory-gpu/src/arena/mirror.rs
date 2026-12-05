@@ -534,6 +534,9 @@ pub(crate) fn refreshed(from: usize, bytes: u64, us: u64) {
         e.1 += bytes;
         e.2 += us;
     }
+    if region == 1 {
+        super::lines::old_path(bytes, us);
+    }
     COUNTS[30 + region * 3].fetch_add(1, Relaxed);
     COUNTS[31 + region * 3].fetch_add(bytes, Relaxed);
     COUNTS[32 + region * 3].fetch_add(us, Relaxed);
@@ -3610,6 +3613,7 @@ pub(crate) fn sent(ranges: u64, bytes: u64, us: u64) {
 pub(crate) fn line(frames: f64) {
     crate::cardpool::census();
     super::hooks::line(frames);
+    super::lines::line(frames);
     super::pagecensus::line();
     if !asked() && !pool_on() {
         return;

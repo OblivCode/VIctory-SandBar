@@ -57,7 +57,20 @@ fn parts_on() -> bool {
 impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
+    /// With the arena's line refresh (`crate::arena::lines`) the parts'
+    /// lines are kept there too, after the page's number is set.
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        let before = self.note_only(page, parts, now);
+        #[cfg(windows)]
+        if self.sync_epochs && crate::arena::lines::on() {
+            crate::arena::lines::noted_parts(page, parts);
+        }
+        before
+    }
+
+    /// [`Journal::note`] but for the line refresh: for a writer whose bytes
+    /// are told it exactly ([`owner_wrote`]).
+    fn note_only(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.written.insert(page, now).unwrap_or(0);
         #[cfg(feature = "diagnostics")]
         if crate::unwatch::on() {
@@ -321,7 +334,13 @@ pub(crate) fn owner_wrote(at: usize, len: usize) {
         let (from, to) = (at.max(page * PAGE) - page * PAGE, (at + len).min((page + 1) * PAGE) - page * PAGE);
         let (a, b) = (from / KERNEL_PAGE, to.div_ceil(KERNEL_PAGE));
         let parts = if b - a >= PARTS { WHOLE } else { (((1u32 << (b - a)) - 1) << a) as u16 };
-        j.note(page, parts, now);
+        j.note_only(page, parts, now);
+    }
+    // The arena's line refresh keeps the bytes themselves, by line (with the
+    // pages' numbers set, and the journal still held, as `Journal::note`).
+    #[cfg(windows)]
+    if crate::arena::lines::on() {
+        crate::arena::lines::noted(at, len);
     }
 }
 
@@ -2670,6 +2689,21 @@ pub(crate) fn hot_left() -> u64 {
 #[inline]
 fn arena_due_any(first: usize, last: usize) -> bool {
     first < last && crate::arena::range().is_some() && ARENA_DUE.any(first, last)
+}
+
+/// For the arena's line refresh (`crate::arena::lines`): the blocks of
+/// `[at, end)` that are due or whose views changed ([`ARENA_DUE`],
+/// [`ARENA_COVER`]), in order: what an asking of them would cover and note.
+pub(crate) fn arena_flagged(at: usize, end: usize) -> Vec<usize> {
+    let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+    if first >= last || !(ARENA_COVER.any(first, last) || ARENA_DUE.any(first, last)) {
+        return Vec::new();
+    }
+    (first / 64..=(last - 1) / 64)
+        .flat_map(|word| {
+            BitsOf((ARENA_COVER.word(word) | ARENA_DUE.word(word)) & in_word(word * 64, first, last)).map(move |bit| word * 64 + bit)
+        })
+        .collect()
 }
 
 /// For the arena's check line: blocks of `[at, end)` in [`ARENA_DUE`].

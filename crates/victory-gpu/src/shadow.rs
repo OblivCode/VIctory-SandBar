@@ -191,6 +191,10 @@ pub(crate) struct Shadow {
     /// Times it was disarmed or a whole refresh did not arm it: at
     /// [`CLASS_TRIES`] it stops trying.
     class_misses: std::sync::atomic::AtomicU32,
+    /// `VICTORY_ARENA_LINE_REFRESH` (`crate::arena::lines`): where the copy
+    /// stands with the arena's line refresh (not looked at yet, registered,
+    /// ready, or why not), as that module numbers it.
+    line: AtomicU8,
 }
 
 /// Disarmings and whole refreshes that did not arm after which a copy stops
@@ -6225,6 +6229,88 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// Whether it is one copy of one range of title memory: not in place,
+    /// and not split at a card pool's front ([`Shadow::parts`]).
+    pub(crate) fn one_copy(&self) -> bool {
+        self.place.is_none() && self.parts.is_empty()
+    }
+
+    /// Where the copy stands with the arena's line refresh
+    /// (`crate::arena::lines` numbers it).
+    pub(crate) fn line_state(&self) -> u8 {
+        self.line.load(Ordering::Acquire)
+    }
+
+    /// [`Shadow::line_state`] is `state` from here on.
+    pub(crate) fn set_line_state(&self, state: u8) {
+        self.line.store(state, Ordering::Release);
+    }
+
+    /// [`Shadow::line_state`] goes from `from` to `to`, if it is `from`.
+    pub(crate) fn move_line_state(&self, from: u8, to: u8) -> bool {
+        self.line.compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    /// `VICTORY_ARENA_LINE_REFRESH` (`crate::arena::lines`): `title`, title
+    /// memory read at title address `at`, goes into the copy at `runs`
+    /// (title addresses, in order, inside `[at, at + title.len())`): those
+    /// bytes and no others, written into the copy's memory and never read
+    /// back, with nothing compared (but where the card's side keeps shaders'
+    /// undeclared stores, [`Shadow::keep_stores`], whose dwords are compared
+    /// as [`Shadow::take`] compares them). What lies in ranges shaders of a
+    /// submission not yet copied back may be writing is left as a refresh
+    /// leaves it ([`Shadow::update_ranges`]), and given back to be put in
+    /// later. Returns the bytes put, and the runs left.
+    #[cfg(windows)]
+    pub(crate) fn put_lines(&self, at: usize, title: &[u8], runs: &[(usize, usize)]) -> (usize, Vec<(usize, usize)>) {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (lo, hi) = (start.max(at), end.min(at + title.len()));
+        let clipped: Vec<(usize, usize)> = runs.iter().map(|&(a, b)| (a.max(lo), b.min(hi))).filter(|r| r.0 < r.1).collect();
+        let (Some(&(first, _)), Some(&(_, last))) = (clipped.first(), clipped.last()) else {
+            return (0, Vec::new());
+        };
+        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let busy: Vec<(usize, usize)> = if self.has_pending.load(Ordering::Acquire) {
+            let mut busy: Vec<(usize, usize)> = self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .filter(|&(a, e)| a < last && e > first)
+                .collect();
+            busy.sort_unstable();
+            busy
+        } else {
+            Vec::new()
+        };
+        let (free, left) = crate::arena::lines::around(&clipped, &busy);
+        let keep_stores = self.card.is_some() && self.changes_only.load(Ordering::Relaxed);
+        let mut put = Vec::with_capacity(free.len());
+        let mut bytes = 0;
+        for (a, b) in free {
+            let src = &title[a - at..b - at];
+            // SAFETY: `[a, b)` lies inside the copy (cut to it above), so
+            // inside the mapping of its CPU side; the copy's lock is held,
+            // and no shader's range holds it (cut around `pending`).
+            let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(a - start), b - a) };
+            if keep_stores {
+                for (o, n) in word_runs_and_update(a, src, held) {
+                    put.push((a - start + o, a - start + o + n));
+                    bytes += n;
+                }
+            } else {
+                held.copy_from_slice(src);
+                put.push((a - start, b - start));
+                bytes += b - a;
+            }
+        }
+        // After the bytes are in, as `Shadow::copy` tells them.
+        self.changed_runs(put.iter().copied());
+        self.card_changed_runs(put.into_iter());
+        (bytes, left)
+    }
+
     /// Whether it is over the card pool's front with copies of its own for
     /// the parts before or behind it ([`Shadow::parts`]).
     pub(crate) fn has_parts(&self) -> bool {
@@ -6527,6 +6613,7 @@ impl Shadow {
             stale_class: AtomicU8::new(0),
             class_armed: AtomicU64::new(0),
             class_misses: Default::default(),
+            line: AtomicU8::new(0),
             unwatch: Default::default(),
             #[cfg(windows)]
             readback: std::sync::OnceLock::new(),

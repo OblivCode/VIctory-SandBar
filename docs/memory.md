@@ -184,6 +184,26 @@ written to disk.
 a frame: places queued, patched and refused, deltas set, and lines and bytes
 told.
 
+### Arena line refresh: copies over the arena take the lines written
+
+`VICTORY_ARENA_LINE_REFRESH=1` (off; `crates/victory-gpu/src/arena/lines.rs`;
+with `VICTORY_ARENA_UPLOAD=1`, best with the hooks).
+
+The journal keeps a write by its 4 KiB part, so a 64-byte line the hooks
+told was copied as 4 KiB into every copy over it, and a block made due by a
+fault as 64 KiB. With the switch, a copy wholly in the arena (16 MiB or
+less, not in place) is registered by block at its first use, and refreshed
+whole once. From then on every line noted in its blocks (the writers' own
+bytes, else the journal's parts or whole blocks) is written into it where
+the steps would refresh it: title memory read once per block, nothing read
+back from the copy or compared. A list's use of such a copy is a mark, not
+a refresh step, so the flushes do not walk it. After a step that may write
+the arena in the same submission (a buffer copy into it, our own work), the
+marks behind it are refreshed as before. Copies shaders write, across the
+arena's edge or bigger stay on the old path. A line at each frame-rate line
+counts the drains, lines and MB put, the marks, why uses fell back, and the
+old path's refreshes in the arena.
+
 ### Pool mirror: the 1277 MiB pool in reserved card buffers
 
 `VICTORY_POOL_MIRROR=1277` (`crates/victory-gpu/src/arena/mirror.rs`,
