@@ -33,6 +33,7 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
 
 use victory_formats::bcpack::{self, Tables};
+use victory_formats::bcpack_fast;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
@@ -2457,7 +2458,9 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
-    let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    let fast_bc = bc != 0 && bcpack_fast_on();
+    let fast_tables = if fast_bc { Some(bcpack_fast_tables()?) } else { None };
+    let tables = if bc != 0 && !fast_bc { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     landed();
     // The console's order: zlib first, then BCPack.
@@ -2469,11 +2472,14 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
+    into_destination(request, size, |out| match (fast_tables, tables) {
+        (Some(ft), _) => bcpack_fast::decode(bc, &source, out, ft)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        (_, Some(tables)) => bcpack::decode(bc, &source, out, tables)
+            .map(|()| out.len())
+            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+        (None, None) => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -2529,6 +2535,45 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
             }
         }
     })
+}
+
+fn bcpack_fast_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_BCPACK_FAST").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("dstorage: fast BCPack decoder on (VICTORY_BCPACK_FAST=1)");
+        }
+        on
+    })
+}
+
+fn bcpack_fast_tables() -> Result<&'static bcpack_fast::Tables, HRESULT> {
+    static TABLES: OnceLock<Result<bcpack_fast::Tables, String>> = OnceLock::new();
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    match TABLES.get_or_init(load_bcpack_fast_tables) {
+        Ok(tables) => Ok(tables),
+        Err(why) if !WARNED.swap(true, Ordering::Relaxed) => {
+            tracing::warn!("dstorage: fast BCPack requests fail: {why} (more at debug)");
+            Err(E_NOTIMPL)
+        }
+        Err(_) => {
+            tracing::debug!("dstorage: fast BCPack request failed: no tables");
+            Err(E_NOTIMPL)
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn load_bcpack_fast_tables() -> Result<bcpack_fast::Tables, String> {
+    bcpack_fast::Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+}
+
+#[cfg(test)]
+fn load_bcpack_fast_tables() -> Result<bcpack_fast::Tables, String> {
+    let dir = BCPACK_DIR.get().ok_or("no folder set for the test tables")?;
+    let bytes = std::fs::read(dir.join("tables.bin")).map_err(|e| e.to_string())?;
+    bcpack_fast::Tables::parse(&bytes).map_err(|e| e.to_string())
 }
 
 /// The BCPack format's constant tables, parsed once for the process. If
