@@ -1535,6 +1535,42 @@ pub(super) fn give_back(want: usize, frames: u32, fence: u64) -> Vec<u32> {
     nulls
 }
 
+/// `super::evict`'s [`super::evict::unshown_on`]: of homes `numbers`, which
+/// no tile of the mirror has shown for `frames` frames (the homes journal),
+/// those still no page's but a home, not pinned, not shown again and not
+/// touched in those frames are given back: held until the host fence passes
+/// `fence` (its value signalled last; no tile is to be mapped to nothing,
+/// none shows them). Returns the homes touched lately, to be looked at again.
+pub(super) fn give_back_unshown(numbers: &[u32], frames: u32, fence: u64) -> Vec<u32> {
+    if numbers.is_empty() {
+        return Vec::new();
+    }
+    let now = super::evict::now();
+    let mut kept = Vec::new();
+    let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+    for &n in numbers {
+        let Some(&key) = homes.back.get(&n) else {
+            continue;
+        };
+        let home = homes.of[&key];
+        if home.pinned || super::mirror::shows(n) {
+            continue;
+        }
+        if now.wrapping_sub(home.touched) < frames {
+            kept.push(n);
+            super::evict::counted(super::evict::UNSHOWN_KEPT, 1);
+            continue;
+        }
+        homes.of.remove(&key);
+        homes.back.remove(&n);
+        homes.held.push((n, fence.max(1), now));
+        homes.evicted.insert(key, now);
+        COUNTS[GIVEN_BACK].fetch_add(1, Relaxed);
+        super::evict::counted(super::evict::UNSHOWN, 1);
+    }
+    kept
+}
+
 /// The homes' state for `super::evict`'s line: homes, heaps, free, held,
 /// pinned.
 pub(super) fn evict_state() -> String {

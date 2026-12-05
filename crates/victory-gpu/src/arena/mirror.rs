@@ -1086,7 +1086,8 @@ fn map_region(device: &ID3D12Device, queue: &ID3D12CommandQueue, made: &Made, mu
             .zip(numbers)
             .filter_map(|(p, n)| match n {
                 Some(n) => {
-                    made.home[p.0 as usize].store(n + 1, Relaxed);
+                    let old = made.home[p.0 as usize].swap(n + 1, Relaxed);
+                    showing_moved(old, n + 1);
                     Some(p)
                 }
                 None => {
@@ -1185,7 +1186,7 @@ fn unmap_tiles(queue: &ID3D12CommandQueue, made: &Made, mut tiles: Vec<u32>) {
     let mut runs: Vec<(u32, u32)> = Vec::new();
     for &tile in &tiles {
         if let Some(h) = made.home.get(tile as usize) {
-            h.store(0, Relaxed);
+            showing_moved(h.swap(0, Relaxed), 0);
         }
         match runs.last_mut() {
             Some(last) if last.0 + last.1 == tile && !(tile as usize).is_multiple_of(WINDOW_TILES) => last.1 += 1,
@@ -1282,6 +1283,88 @@ pub(crate) fn card_writes(at: usize, len: usize) {
     }
     used(at, len);
     super::homes::pin(at, len);
+}
+
+/// The homes journal (`super::evict`'s [`super::evict::unshown_on`]): for
+/// each home (its number), how many of the mirror's tiles show it, which is
+/// how many arena addresses the title shows its page at; and the homes whose
+/// count went to 0, with the frame it did. Kept where a tile's home is
+/// noted or forgotten ([`map_region`], [`unmap_tiles`]), both on the
+/// submitting thread, so it is exactly the tiles' `home` books counted.
+struct Showing {
+    tiles: std::collections::HashMap<u32, u32>,
+    unshown: Vec<(u32, u32)>,
+}
+static SHOWING: Mutex<Option<Showing>> = Mutex::new(None);
+
+/// A tile's home went from `old` to `new` (home numbers plus one, 0: none).
+fn showing_moved(old: u32, new: u32) {
+    if old == new || !super::evict::unshown_on() {
+        return;
+    }
+    let mut guard = SHOWING.lock().unwrap_or_else(|e| e.into_inner());
+    let s = guard.get_or_insert_with(|| Showing { tiles: std::collections::HashMap::new(), unshown: Vec::new() });
+    if new != 0 {
+        *s.tiles.entry(new - 1).or_default() += 1;
+    }
+    if old != 0
+        && let Some(n) = s.tiles.get_mut(&(old - 1))
+    {
+        *n -= 1;
+        if *n == 0 {
+            s.tiles.remove(&(old - 1));
+            s.unshown.push((old - 1, super::evict::now()));
+        }
+    }
+}
+
+/// Homes no tile has shown for `frames` frames and still shows none: taken
+/// out of the journal's list (those shown again meanwhile dropped, the
+/// younger kept for a later look).
+pub(super) fn take_unshown(frames: u32) -> Vec<u32> {
+    let now = super::evict::now();
+    let mut guard = SHOWING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = guard.as_mut() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let tiles = &s.tiles;
+    s.unshown.retain(|&(n, at)| {
+        if tiles.contains_key(&n) {
+            return false;
+        }
+        if now.wrapping_sub(at) < frames {
+            return true;
+        }
+        out.push(n);
+        false
+    });
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Homes [`take_unshown`] gave that were not given back (touched lately):
+/// looked at again later.
+pub(super) fn unshown_again(homes: &[u32]) {
+    if homes.is_empty() {
+        return;
+    }
+    let now = super::evict::now();
+    let mut guard = SHOWING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = guard.as_mut() {
+        s.unshown.extend(homes.iter().map(|&n| (n, now)));
+    }
+}
+
+/// Whether a tile shows home `n` now (the journal).
+pub(super) fn shows(n: u32) -> bool {
+    SHOWING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.tiles.contains_key(&n))
+}
+
+/// Homes the journal counts as shown, and homes waiting in its list.
+pub(super) fn showing_state() -> (usize, usize) {
+    SHOWING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or((0, 0), |s| (s.tiles.len(), s.unshown.len()))
 }
 
 /// Every tile of the arena mapped to a home, by home number: the last frame
