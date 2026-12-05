@@ -32,6 +32,9 @@ ab = []
 workspace = true
 
 [target.'cfg(windows)'.dependencies]
+# iced-x86 (MIT), the decoder only: lengths and branch targets for the arena
+# hooks' spans (src/arena/spans.rs).
+iced-x86 = { version = "1.21", default-features = false, features = ["decoder", "std"] }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_WinTrust", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D",

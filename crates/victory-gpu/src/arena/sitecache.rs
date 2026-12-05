@@ -3,7 +3,8 @@
 //! title image in `VICTORY_HOME` or `%LOCALAPPDATA%\victory`, under
 //! `hook-sites\<key>.txt`, the key a hash of the image's headers (its base
 //! left out), so each title, and each version of it, has its own. A line is a
-//! place's offset in its image and its instruction's bytes, both in hex.
+//! place's offset in its image and its instruction's bytes (a span's, all of
+//! them: `super::spans`), both in hex.
 //!
 //! When an image's first place is queued, the places its file names are
 //! queued with it, those whose bytes are still the ones written, so the first

@@ -34,8 +34,12 @@
 //!   a later submission) and the bytes must be as they were when decoded.
 //!   Then a 5-byte `jmp` to the stub (the rest `nop`s); an instruction of 2 to
 //!   4 bytes gets a 2-byte `jmp` to 5 bytes of `int3` padding nearby that is in
-//!   no function (`RtlLookupFunctionEntry`), which jumps to the stub. Resumed,
-//!   then the instruction cache flushed and the protection put back.
+//!   no function (`RtlLookupFunctionEntry`), which jumps to the stub. With
+//!   no such padding, the instruction and those after it, at least 5 bytes,
+//!   are patched as one span (`super::spans`, `VICTORY_ARENA_HOOK_SPANS`, on
+//!   with the hooks unless `0`): a `jmp` to a stub that runs them all, each
+//!   store hooked, then `int3` over the rest of the span. Resumed, then the
+//!   instruction cache flushed and the protection put back.
 //! - **Consume.** At the same sweep, before the arena's: each slot's noted lines
 //!   are taken and told at every address the title shows the page at
 //!   (`crate::watch::hooked_lines`): the arena's addresses with exactly those
@@ -329,7 +333,17 @@ const F_DONE: usize = 16;
 const F_NO_PLACE: usize = 17;
 const F_OURS: usize = 18;
 const F_OWN: usize = 19;
-static COUNTS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+/// Spans patched (`super::spans`), and those refused by why (`spans::Why`).
+const SPAN_PATCHED: usize = 20;
+const SPAN_DECODE: usize = 21;
+const SPAN_INSIDE: usize = 22;
+const SPAN_NO_FUNCTION: usize = 23;
+const SPAN_INDIRECT: usize = 24;
+const SPAN_TOO_LONG: usize = 25;
+const SPAN_FORM: usize = 26;
+const N_COUNTS: usize = 27;
+static COUNTS: [AtomicU64; N_COUNTS] = [const { AtomicU64::new(0) }; N_COUNTS];
+static SPANS_ALL: AtomicU64 = AtomicU64::new(0);
 /// Places patched since the start.
 static PATCHED_ALL: AtomicU64 = AtomicU64::new(0);
 static CACHED_ALL: AtomicU64 = AtomicU64::new(0);
@@ -344,13 +358,13 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     refused_census(frames);
-    let c: [u64; 20] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+    let c: [u64; N_COUNTS] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     let per = |n: u64| n as f64 / frames;
     tracing::info!(
         "arena hooks (VICTORY_ARENA_HOOKS=1): {} places patched in all, {} slots; a frame: {:.2} places queued, {:.2} patched, \
          refused {:.2} for their form, {:.2} with no room for a jump (too short with no padding near, or no stub in reach), \
          {:.2} changed; {:.2} tried again (a thread inside); {:.1} deltas set, {:.1} not ({:.2} with no slot left); \
-         {:.1} lines noted, {:.3} MB told the arena; {:.3} ms taking them, {:.3} ms patching;          {} queued from the site files in all, {} added to them; guard faults a frame: {:.1} from stubs (patched places),          {:.1} at places not patched yet, {:.1} at refused places, {:.1} at patched places (a thread inside), {:.1} with no place,          {:.1} ours, {:.1} at the arena's own address",
+         {:.1} lines noted, {:.3} MB told the arena; {:.3} ms taking them, {:.3} ms patching;          {} queued from the site files in all, {} added to them; guard faults a frame: {:.1} from stubs (patched places),          {:.1} at places not patched yet, {:.1} at refused places, {:.1} at patched places (a thread inside), {:.1} with no place,          {:.1} ours, {:.1} at the arena's own address; spans (VICTORY_ARENA_HOOK_SPANS): {} patched in all, a frame {:.2} patched,          refused {:.2} not decoded, {:.2} a target inside, {:.2} no function, {:.2} an indirect jump, {:.2} too long, {:.2} a form not taken",
         PATCHED_ALL.load(Relaxed),
         USED.load(Relaxed) - 1,
         per(c[QUEUED]),
@@ -375,6 +389,14 @@ pub(crate) fn line(frames: f64) {
         per(c[F_NO_PLACE]),
         per(c[F_OURS]),
         per(c[F_OWN]),
+        SPANS_ALL.load(Relaxed),
+        per(c[SPAN_PATCHED]),
+        per(c[SPAN_DECODE]),
+        per(c[SPAN_INSIDE]),
+        per(c[SPAN_NO_FUNCTION]),
+        per(c[SPAN_INDIRECT]),
+        per(c[SPAN_TOO_LONG]),
+        per(c[SPAN_FORM]),
     );
 }
 
@@ -1084,19 +1106,24 @@ struct Ready {
     old: [u8; 16],
     stub: usize,
     cave: Option<usize>,
+    /// A span of instructions (`super::spans`): `int3` after the jump.
+    span: bool,
 }
 
 /// The stub for the instruction at `at`, written; its jump's way.
 fn prepare(at: usize, taken: &[usize]) -> Result<Ready, Refusal> {
+    let mut code = [0u8; 32];
+    let n = read(at, &mut code);
     let mut old = [0u8; 16];
-    let n = read(at, &mut old);
-    let insn = parse(&old[..n])?;
+    old.copy_from_slice(&code[..16]);
+    let insn = parse(&code[..n.min(16)])?;
     let len = insn.len;
     let (cave, from) = if len >= 5 {
         (None, at)
-    } else if len >= 2 {
-        let c = cave(at, len, taken).ok_or(Refusal::Room)?;
+    } else if let Some(c) = (len >= 2).then(|| cave(at, len, taken)).flatten() {
         (Some(c), c)
+    } else if super::spans::on() {
+        return prepare_span(at, &code[..n]);
     } else {
         return Err(Refusal::Room);
     };
@@ -1108,7 +1135,38 @@ fn prepare(at: usize, taken: &[usize]) -> Result<Ready, Refusal> {
     }
     // SAFETY: room of ours for this stub, not yet reachable.
     unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), place as *mut u8, code.len()) };
-    Ok(Ready { place: None, at, len, old, stub: place, cave })
+    Ok(Ready { place: None, at, len, old, stub: place, cave, span: false })
+}
+
+/// A store too short for a jump, with no padding in reach: the span of it
+/// and the instructions after it (`super::spans`), its stub written.
+fn prepare_span(at: usize, code: &[u8]) -> Result<Ready, Refusal> {
+    use super::spans::Why;
+    let span = super::spans::find(at, code).map_err(|why| {
+        count(
+            match why {
+                Why::Decode => SPAN_DECODE,
+                Why::Inside => SPAN_INSIDE,
+                Why::NoFunction => SPAN_NO_FUNCTION,
+                Why::Indirect => SPAN_INDIRECT,
+                Why::TooLong => SPAN_TOO_LONG,
+                Why::Form => SPAN_FORM,
+            },
+            1,
+        );
+        Refusal::Room
+    })?;
+    let size = super::spans::stub(code, &span, at).ok_or(Refusal::Room)?.len();
+    let place = room(at, size).ok_or(Refusal::Room)?;
+    let stub = super::spans::stub(code, &span, place).ok_or(Refusal::Room)?;
+    if stub.len() != size || i32::try_from(place as i64 - (at + 5) as i64).is_err() {
+        return Err(Refusal::Room);
+    }
+    // SAFETY: room of ours for this stub, not yet reachable.
+    unsafe { std::ptr::copy_nonoverlapping(stub.as_ptr(), place as *mut u8, stub.len()) };
+    let mut old = [0u8; 16];
+    old[..span.len].copy_from_slice(&code[..span.len]);
+    Ok(Ready { place: None, at, len: span.len, old, stub: place, cave: None, span: true })
 }
 
 /// Whether a place may be patched now: no thread's next instruction inside
@@ -1126,7 +1184,7 @@ pub(crate) fn window_ok(at: usize, len: usize, cave: Option<usize>, rips: &[u64]
 
 /// The jump's bytes at a place, and at its cave.
 fn jumps(r: &Ready) -> ([u8; 16], Option<[u8; 5]>) {
-    let mut at = [0x90u8; 16];
+    let mut at = [if r.span { 0xcc } else { 0x90 }; 16];
     let rel32 = |from: usize| ((r.stub as i64 - (from + 5) as i64) as i32).to_le_bytes();
     match r.cave {
         Some(c) => {
@@ -1294,6 +1352,10 @@ fn patch_queued() {
                 kept.push((r.at, r.old[..r.len].to_vec()));
                 count(PATCHED, 1);
                 PATCHED_ALL.fetch_add(1, Relaxed);
+                if r.span {
+                    count(SPAN_PATCHED, 1);
+                    SPANS_ALL.fetch_add(1, Relaxed);
+                }
             }
             Err(Refusal::Busy) if p.tries.fetch_add(1, Relaxed) < TRIES => {
                 count(RETRIED, 1);
@@ -1769,5 +1831,238 @@ mod tests {
             assert_eq!(*(f2 as *const u8), 0xeb);
         }
         assert_eq!(lines_of(&m), vec![0x140, 0x1000]);
+    }
+
+    /// Where the span tests put their function, its unwind data and a cell
+    /// it reads.
+    const F_AT: usize = 0x900;
+    const UNWIND_AT: usize = 0xe00;
+    const CELL_AT: usize = 0xd00;
+
+    /// `code` written at `page + F_AT` and known to the unwind tables as a
+    /// function of its own.
+    fn function_at(page: usize, code: &[u8]) -> usize {
+        use windows_sys::Win32::System::Diagnostics::Debug::{IMAGE_RUNTIME_FUNCTION_ENTRY, IMAGE_RUNTIME_FUNCTION_ENTRY_0, RtlAddFunctionTable};
+        let f = page + F_AT;
+        let entry = Box::leak(Box::new(IMAGE_RUNTIME_FUNCTION_ENTRY {
+            BeginAddress: F_AT as u32,
+            EndAddress: (F_AT + code.len()) as u32,
+            Anonymous: IMAGE_RUNTIME_FUNCTION_ENTRY_0 { UnwindData: UNWIND_AT as u32 },
+        }));
+        // SAFETY: our own page; unwind data of version 1 with no codes; the
+        // entry stays (leaked) as long as the table is added.
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), f as *mut u8, code.len());
+            std::ptr::copy_nonoverlapping([1u8, 0, 0, 0].as_ptr(), (page + UNWIND_AT) as *mut u8, 4);
+            assert!(RtlAddFunctionTable(entry, 1, page as u64));
+        }
+        f
+    }
+
+    /// The run's memory with 256 bytes under `rsp` left out (the function's
+    /// frame and the stub's pushes below it).
+    fn same_memory_deep(a: &[u8], b: &[u8], m: &Mem, rsp: u64, name: &str) {
+        let hole = (rsp as usize - m.title - 256)..(rsp as usize - m.title);
+        for i in 0..MEM {
+            if !hole.contains(&i) {
+                assert_eq!(a[i], b[i], "{name}: byte {i:#x} of memory differs");
+            }
+        }
+    }
+
+    /// The function `code` called (its store at `place`) as it is, then
+    /// patched as a span of `len` bytes and called again (beside, and with no
+    /// delta): registers, flags and memory the same each way, the lines noted
+    /// `lines` (offsets in the memory) beside, none without. `prep` sets the
+    /// memory up after the pattern, for each of `cases`.
+    #[allow(clippy::too_many_arguments)]
+    fn check_span(
+        name: &str,
+        code: &[u8],
+        place: usize,
+        len: usize,
+        setup: impl Fn(&mut State, &Mem),
+        prep: impl Fn(&Mem, usize),
+        cases: usize,
+        flags: &[u64],
+        lines: &[usize],
+    ) {
+        let m = mem();
+        let page = exec_page();
+        let f = function_at(page, code);
+        // SAFETY: our own page: the cell the function may read.
+        unsafe { *((page + CELL_AT) as *mut u32) = 0x1357_9bdf };
+        let at_call = runner(page, Some(&[0x90; 5])) - 5;
+        let mut to_f = vec![0xe8];
+        to_f.extend(((f as i64 - (at_call + 5) as i64) as i32).to_le_bytes());
+        runner(page, Some(&to_f));
+        let start = |flag: u64| {
+            let mut s = State { gpr: [0; 16], flags: 0x202 | flag, xmm1: [0; 16], xmm9: [0; 16] };
+            for (i, g) in s.gpr.iter_mut().enumerate() {
+                *g = 0x1111_1111_1111_1111u64.wrapping_mul(i as u64 + 1) ^ 0x0102_0304_0506_0708;
+            }
+            s.gpr[4] = (m.title + MEM - 0x1000) as u64;
+            setup(&mut s, &m);
+            s
+        };
+        let mut plain = Vec::new();
+        for case in 0..cases {
+            for &flag in flags {
+                fill_pattern(&m);
+                prep(&m, case);
+                let mut s = start(flag);
+                call(page, &mut s);
+                plain.push((s, snapshot(&m)));
+            }
+        }
+        set_delta(&m, true);
+        let r = prepare(f + place, &[]).unwrap_or_else(|e| panic!("{name}: refused {e:?}"));
+        assert!(r.span && r.cave.is_none(), "{name}: not a span");
+        assert_eq!(r.len, len, "{name}: the span's length");
+        assert_eq!(apply(&[r]), vec![Ok(())], "{name}: not patched");
+        // SAFETY: our own page.
+        let now = unsafe { std::slice::from_raw_parts((f + place) as *const u8, len) };
+        assert_eq!(now[0], 0xe9, "{name}: no jump");
+        assert!(now[5..].iter().all(|&b| b == 0xcc), "{name}: the rest not int3: {now:x?}");
+        let mut k = 0;
+        for case in 0..cases {
+            for &flag in flags {
+                let (want, want_mem) = &plain[k];
+                k += 1;
+                for delta in [true, false] {
+                    fill_pattern(&m);
+                    prep(&m, case);
+                    set_delta(&m, delta);
+                    let mut s = start(flag);
+                    call(page, &mut s);
+                    let tag = format!("{name} (case {case}, flags {flag:#x}, beside {delta})");
+                    assert_eq!(*want, s, "{tag}: registers or flags differ");
+                    same_memory_deep(want_mem, &snapshot(&m), &m, s.gpr[4], &tag);
+                    let noted = lines_of(&m);
+                    if delta {
+                        assert_eq!(noted, lines, "{tag}: lines noted");
+                    } else {
+                        assert!(noted.is_empty(), "{tag}: lines noted {noted:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn no_prep(_: &Mem, _: usize) {}
+
+    /// `mov [rsi], rax` before an epilogue: the span takes `add rsp, 28h`
+    /// and goes on at `pop rdi`.
+    #[test]
+    fn span_before_an_epilogue() {
+        let code = [
+            0x56, 0x57, 0x48, 0x83, 0xec, 0x28, // push rsi; push rdi; sub rsp, 28h
+            0x48, 0x89, 0x06, // mov [rsi], rax
+            0x48, 0x83, 0xc4, 0x28, // add rsp, 28h
+            0x5f, 0x5e, 0xc3, 0xcc, // pop rdi; pop rsi; ret; int3
+        ];
+        check_span("mov [rsi], rax; add rsp, 28h", &code, 6, 7, |s, m| s.gpr[6] = (m.title + 0x3008) as u64, no_prep, 1, ARITH, &[0x3000]);
+    }
+
+    /// A counter brought down in a loop: the span is the store and the `jmp
+    /// short` back to the loop's head, outside it; the loop runs three times.
+    #[test]
+    fn span_with_a_jump_back() {
+        let code = [
+            0xc7, 0x02, 0xff, 0xff, 0xff, 0xff, // mov dword [rdx], -1
+            0x83, 0x7e, 0x1c, 0x00, // head: cmp dword [rsi+1Ch], 0
+            0x74, 0x0a, // je done
+            0x8b, 0x46, 0x1c, // mov eax, [rsi+1Ch]
+            0xff, 0xc8, // dec eax
+            0x89, 0x46, 0x1c, // mov [rsi+1Ch], eax
+            0xeb, 0xf0, // jmp short head
+            0xc3, // done: ret
+        ];
+        check_span(
+            "mov [rsi+1Ch], eax; jmp short",
+            &code,
+            17,
+            5,
+            |s, m| {
+                s.gpr[6] = (m.title + 0x3000) as u64;
+                s.gpr[2] = (m.title + 0x3100) as u64;
+            },
+            // SAFETY: our own view.
+            |m, _| unsafe { *((m.title + 0x301c) as *mut u32) = 3 },
+            1,
+            ARITH,
+            &[0x3000],
+        );
+    }
+
+    /// `mov [rax], rdx` then a RIP-relative load re-aimed from the stub.
+    #[test]
+    fn span_with_a_rip_relative_load() {
+        let page_cell = CELL_AT as i64 - (F_AT as i64 + 9);
+        let mut code = vec![0x48, 0x89, 0x10, 0x8b, 0x0d]; // mov [rax], rdx; mov ecx, [rip+disp]
+        code.extend((page_cell as i32).to_le_bytes());
+        // mov rdx, gs:[30h]; ret (the title's loads gs:[58h], the TLS array,
+        // which another test loading a DLL may move between the runs).
+        code.extend([0x65, 0x48, 0x8b, 0x14, 0x25, 0x30, 0, 0, 0, 0xc3]);
+        check_span("mov [rax], rdx; mov ecx, [rip+disp]", &code, 0, 9, |s, m| s.gpr[0] = (m.title + 0x3040) as u64, no_prep, 1, &[0], &[0x3040]);
+    }
+
+    /// `lock dec` then `jne short`: both ways of the branch, the flags of the
+    /// decrement.
+    #[test]
+    fn span_with_a_conditional_branch() {
+        let code = [
+            0xf0, 0xff, 0x49, 0x10, // lock dec dword [rcx+10h]
+            0x75, 0x05, // jne skip
+            0xbb, 0x55, 0, 0, 0, // mov ebx, 55h
+            0xc3, // skip: ret
+        ];
+        check_span(
+            "lock dec dword [rcx+10h]; jne short",
+            &code,
+            0,
+            6,
+            |s, m| s.gpr[1] = (m.title + 0x3ff0) as u64,
+            // SAFETY: our own view.
+            |m, case| unsafe { *((m.title + 0x4000) as *mut u32) = case as u32 + 1 },
+            2,
+            ARITH,
+            &[0x4000],
+        );
+    }
+
+    /// A `call` last in the span: the callee comes back to the title's
+    /// code after it, with the same return address on the stack.
+    #[test]
+    fn span_ending_with_a_call() {
+        let code = [
+            0x89, 0x11, // mov [rcx], edx
+            0xe8, 0x01, 0, 0, 0, // call g
+            0xc3, // ret
+            0xb8, 0x07, 0, 0, 0, 0xc3, // g: mov eax, 7; ret
+        ];
+        check_span("mov [rcx], edx; call", &code, 0, 7, |s, m| s.gpr[1] = (m.title + 0x3080) as u64, no_prep, 1, &[0], &[0x3080]);
+    }
+
+    /// A jump into the span's middle refuses it; so does no function.
+    #[test]
+    fn spans_refused_for_a_target_inside() {
+        let page = exec_page();
+        let code = [
+            0x89, 0x11, // mov [rcx], edx
+            0x90, 0x90, 0x90, 0x90, // nop x4 (the third byte a target)
+            0xeb, 0xfb, // jmp short to the second nop
+            0xc3,
+        ];
+        let f = function_at(page, &code);
+        let mut bytes = [0u8; 32];
+        bytes[..code.len()].copy_from_slice(&code);
+        assert_eq!(super::super::spans::find(f, &bytes).err(), Some(super::super::spans::Why::Inside));
+        assert_eq!(prepare(f, &[]).err(), Some(Refusal::Room));
+        // The same code where no unwind table knows it.
+        let other = exec_page();
+        // SAFETY: our own page.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), (other + F_AT) as *mut u8, code.len()) };
+        assert_eq!(super::super::spans::find(other + F_AT, &bytes).err(), Some(super::super::spans::Why::NoFunction));
     }
 }

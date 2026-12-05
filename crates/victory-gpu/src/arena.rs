@@ -39,6 +39,7 @@ pub(crate) mod probe;
 pub(crate) mod remapcost;
 pub(crate) mod remaps;
 pub(crate) mod sitecache;
+pub(crate) mod spans;
 pub(crate) mod titleviews;
 
 use std::sync::Mutex;
