@@ -1048,6 +1048,15 @@ fn ds_line(frames: f64) -> String {
     ) + &checked
 }
 
+/// The home of the page the title shows at `at` (its number and the CPU's
+/// address of it), if it has one.
+pub(crate) fn home_at(at: usize) -> Option<(u32, usize)> {
+    let (section, offset) = crate::inplace::page_at(at)?;
+    let homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+    let home = homes.of.get(&(section, offset))?;
+    Some((index(home.heap, home.page), homes.cpu(home)))
+}
+
 /// [`copy_in`] of the hooks' runs in one page (`super::wrote_runs`): the
 /// runs `[a, b)` (byte offsets in the page at `page`, in order) copied from
 /// title memory into its home, if it has one, under one look and one lock.
@@ -1403,6 +1412,7 @@ pub(crate) fn section_gone(section: usize) {
         if let Some(home) = homes.of.remove(&key) {
             homes.back.remove(&index(home.heap, home.page));
             super::mirror::life_gone(index(home.heap, home.page), 2, &[]);
+            super::hooks::home_gone(index(home.heap, home.page));
             if super::evict::on() {
                 homes.held.push((index(home.heap, home.page), 0, now));
                 super::evict::counted(super::evict::GONE, 1);
@@ -1587,6 +1597,7 @@ pub(super) fn give_back(want: usize, frames: u32, fence: u64, unbound: u32) -> V
             homes.of.remove(&key);
             homes.back.remove(&n);
             super::mirror::life_gone(n, 1, t);
+            super::hooks::home_gone(n);
             homes.held.push((n, 0, now));
             homes.evicted.insert(key, now);
             COUNTS[GIVEN_BACK].fetch_add(1, Relaxed);
@@ -1636,6 +1647,7 @@ pub(super) fn give_back_unshown(numbers: &[u32], frames: u32, fence: u64) -> Vec
         homes.of.remove(&key);
         homes.back.remove(&n);
         super::mirror::life_gone(n, 0, &[]);
+        super::hooks::home_gone(n);
         homes.held.push((n, fence.max(1), now));
         homes.evicted.insert(key, now);
         COUNTS[GIVEN_BACK].fetch_add(1, Relaxed);

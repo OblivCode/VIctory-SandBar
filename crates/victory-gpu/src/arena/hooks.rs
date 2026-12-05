@@ -74,11 +74,71 @@ struct Slot {
     delta: AtomicUsize,
     block: AtomicUsize,
     section: AtomicUsize,
-    _rest: [u64; 5],
+    /// `VICTORY_ARENA_HOOK_DIRECT`: from our view of the page to its home on
+    /// the card (0: none), and the home's number plus one.
+    home: AtomicUsize,
+    home_n: AtomicUsize,
+    _rest: [u64; 3],
     lines: [AtomicU64; WORDS],
 }
 const SLOT: usize = size_of::<Slot>();
 const _: () = assert!(SLOT == 192 && std::mem::offset_of!(Slot, lines) == LINES_AT as usize);
+const HOME_AT: u8 = 24;
+const _: () = assert!(std::mem::offset_of!(Slot, home) == HOME_AT as usize);
+
+/// `VICTORY_ARENA_HOOK_DIRECT=1` (off by default, with homes): the stubs also
+/// put the bytes a store left into the page's home on the card, so the
+/// sweep has nothing to copy into the homes for their lines.
+pub(crate) fn direct_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    #[cfg(test)]
+    if tests::DIRECT.load(Relaxed) {
+        return true;
+    }
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ARENA_HOOK_DIRECT"))
+}
+
+/// Slots given a home, by the home's number ([`home_gone`]).
+static HOME_SLOTS: Mutex<Option<std::collections::HashMap<u32, Vec<u32>>>> = Mutex::new(None);
+
+/// [`direct_on`]: home `n` is given back: no stub puts bytes there from now on.
+pub(crate) fn home_gone(n: u32) {
+    if !direct_on() {
+        return;
+    }
+    let Some(t) = tables() else {
+        return;
+    };
+    let slots = HOME_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(&n)).unwrap_or_default();
+    for i in slots {
+        let slot = &t.slots[i as usize];
+        if slot.home_n.load(Relaxed) == n as usize + 1 {
+            slot.home.store(0, Release);
+            slot.home_n.store(0, Relaxed);
+        }
+    }
+}
+
+/// [`direct_on`]: slot `i` given the home of its page if it has none and the
+/// page has one. Whether it had one already (the stubs put its bytes there).
+fn home_for(t: &Tables, i: usize) -> bool {
+    let slot = &t.slots[i];
+    if slot.home.load(Acquire) != 0 {
+        return true;
+    }
+    let delta = slot.delta.load(Acquire);
+    if delta == 0 {
+        return false;
+    }
+    let block = slot.block.load(Relaxed) * BLOCK;
+    let Some((n, cpu)) = super::homes::home_at(block) else {
+        return false;
+    };
+    HOME_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry(n).or_default().push(i as u32);
+    slot.home_n.store(n as usize + 1, Relaxed);
+    slot.home.store(cpu.wrapping_sub(block.wrapping_add(delta)), Release);
+    false
+}
 
 /// Whether the hooks are on (`VICTORY_ARENA_HOOKS=1`).
 pub(crate) fn on() -> bool {
@@ -256,6 +316,8 @@ fn take_lines(slot: &Slot) -> [u64; WORDS] {
 /// No more stores beside through `slot`; what it noted is told at the next
 /// sweep at the addresses that show its page now (`keep`), or dropped.
 fn clear(slot: &Slot, keep: bool) {
+    slot.home.store(0, Release);
+    slot.home_n.store(0, Relaxed);
     slot.delta.store(0, Release);
     let lines = take_lines(slot);
     if keep && lines.iter().any(|&w| w != 0) {
@@ -282,7 +344,11 @@ pub(crate) fn views_gone(at: usize, len: usize) {
             continue;
         };
         let n = leaf[block % LEAF].load(Acquire) as usize;
-        if n != 0 && (t.slots[n].delta.load(Relaxed) != 0 || t.slots[n].lines.iter().any(|w| w.load(Relaxed) != 0)) {
+        if n != 0
+            && (t.slots[n].delta.load(Relaxed) != 0
+                || t.slots[n].home.load(Relaxed) != 0
+                || t.slots[n].lines.iter().any(|w| w.load(Relaxed) != 0))
+        {
             clear(&t.slots[n], true);
         }
         block += 1;
@@ -347,7 +413,9 @@ const SWEEP_TELL_US: usize = 27;
 const SWEEP_VIEWS_US: usize = 28;
 /// Sweeps.
 const SWEEPS: usize = 29;
-const N_COUNTS: usize = 30;
+/// Slots told with their home holding their bytes already (`VICTORY_ARENA_HOOK_DIRECT`).
+const DIRECT_SLOTS: usize = 30;
+const N_COUNTS: usize = 31;
 static COUNTS: [AtomicU64; N_COUNTS] = [const { AtomicU64::new(0) }; N_COUNTS];
 static SPANS_ALL: AtomicU64 = AtomicU64::new(0);
 /// Places patched since the start.
@@ -373,6 +441,12 @@ pub(crate) fn line(frames: f64) {
     }
     let c: [u64; N_COUNTS] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     let per = |n: u64| n as f64 / frames;
+    if direct_on() {
+        tracing::info!(
+            "arena hooks: stores put into the pages' homes by the stubs (VICTORY_ARENA_HOOK_DIRECT): a frame {:.1} slots told with their home holding their bytes",
+            per(c[DIRECT_SLOTS])
+        );
+    }
     tracing::info!(
         "arena hooks (VICTORY_ARENA_HOOKS=1): {} places patched in all, {} slots; a frame: {:.2} places queued, {:.2} patched, \
          refused {:.2} for their form, {:.2} with no room for a jump (too short with no padding near, or no stub in reach), \
@@ -966,6 +1040,26 @@ pub(crate) fn stub(code: &[u8], insn: &Insn, at: usize, back: usize) -> Option<V
     if insn.size > 1 {
         m.note(a, s, c, insn.size as u8 - 1);
     }
+    if direct_on() {
+        // The bytes the store left (read back from our view), put into the
+        // page's home on the card if it has one: c = home - our view.
+        m.b(&[0x48, 0x8b, 0x40 | c << 3 | s, HOME_AT]);
+        m.b(&[0x48, 0x85, 0xc0 | c << 3 | c]);
+        let mut put = vec![0x48, 0x01, 0xc0 | a << 3 | c];
+        match insn.size {
+            1 => put.extend([0x40, 0x8a, s << 3 | a, 0x40, 0x88, s << 3 | c]),
+            2 => put.extend([0x66, 0x8b, s << 3 | a, 0x66, 0x89, s << 3 | c]),
+            4 => put.extend([0x8b, s << 3 | a, 0x89, s << 3 | c]),
+            8 => put.extend([0x48, 0x8b, s << 3 | a, 0x48, 0x89, s << 3 | c]),
+            16 => put.extend([
+                0x48, 0x8b, s << 3 | a, 0x48, 0x89, s << 3 | c,
+                0x48, 0x8b, 0x40 | s << 3 | a, 8, 0x48, 0x89, 0x40 | s << 3 | c, 8,
+            ]),
+            _ => return None,
+        }
+        m.b(&[0x74, put.len() as u8]);
+        m.b(&put);
+    }
     m.b(&[0x9d, 0x58 + c, 0x58 + s, 0x58 + a]);
     m.jmp(back)?;
     // As the title would.
@@ -1469,7 +1563,7 @@ pub(crate) fn sweep() {
         tell_ns += at.elapsed().as_nanos() as u64;
     };
     let pending = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
-    if wide_on() {
+    if wide_on() && !direct_on() {
         // The slots' lines taken here, then told on the helpers too: each
         // block's telling is apart from the others' (the arena's notices are
         // made from any thread, the title's writers' included).
@@ -1518,16 +1612,25 @@ pub(crate) fn sweep() {
     for (views, taken) in &pending {
         tell(views, taken);
     }
-    for slot in &t.slots[1..USED.load(Acquire) as usize] {
+    let direct = direct_on();
+    for (i, slot) in t.slots[..USED.load(Acquire) as usize].iter().enumerate().skip(1) {
         if slot.lines.iter().all(|w| w.load(Relaxed) == 0) {
             continue;
         }
+        // (Its home given before its lines are taken: a store after that
+        // puts its bytes there itself, one before is among the lines.)
+        let had_home = direct && home_for(t, i);
         let taken = take_lines(slot);
         let at = std::time::Instant::now();
         let views = crate::inplace::pages_of(slot.block.load(Relaxed) * BLOCK);
         views_ns += at.elapsed().as_nanos() as u64;
         if !views.is_empty() {
-            tell(&views, &taken);
+            if had_home {
+                count(DIRECT_SLOTS, 1);
+                crate::arena::homes_had_it(|| tell(&views, &taken));
+            } else {
+                tell(&views, &taken);
+            }
         }
     }
     count(LINES, lines);
@@ -1847,6 +1950,63 @@ mod tests {
             &[0],
             Some(0x880f),
         );
+    }
+
+    /// Stubs made with [`direct_on`] (`VICTORY_ARENA_HOOK_DIRECT`).
+    pub(super) static DIRECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    #[test]
+    fn direct_puts_the_bytes_into_the_home() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        DIRECT.store(true, Relaxed);
+        // With no home: as before (registers, flags, memory, lines).
+        check("mov [rbx+0x100], rax (direct, no home)", &[0x48, 0x89, 0x83, 0, 1, 0, 0], rbx, &[0], Some(RBX_AT + 0x100));
+        check("lock xadd [rbx+0x60], eax (direct, no home)", &[0xf0, 0x0f, 0xc1, 0x43, 0x60], rbx, ARITH, Some(RBX_AT + 0x60));
+        let cases: &[(&str, &[u8], usize, usize)] = &[
+            ("mov [rbx+0x100], rax", &[0x48, 0x89, 0x83, 0, 1, 0, 0], RBX_AT + 0x100, 8),
+            ("mov [rbx+0x3e], dx", &[0x66, 0x89, 0x53, 0x3e], RBX_AT + 0x3e, 2),
+            ("mov [rbx+7], sil", &[0x40, 0x88, 0x73, 0x07], RBX_AT + 7, 1),
+            ("mov [rbx+5], ah", &[0x88, 0x63, 0x05], RBX_AT + 5, 1),
+            ("add [rbx+0x40], ecx", &[0x01, 0x4b, 0x40], RBX_AT + 0x40, 4),
+            ("lock xadd [rbx+0x68], rdx", &[0xf0, 0x48, 0x0f, 0xc1, 0x53, 0x68], RBX_AT + 0x68, 8),
+            ("movdqu [rbx+0x21], xmm1", &[0xf3, 0x0f, 0x7f, 0x4b, 0x21], RBX_AT + 0x21, 16),
+            ("movdqu [rbx+0x7f], xmm9", &[0xf3, 0x44, 0x0f, 0x7f, 0x4b, 0x7f], RBX_AT + 0x7f, 16),
+        ];
+        for &(name, code, at, size) in cases {
+            let m = mem();
+            let page = exec_page();
+            // SAFETY: new memory of our own, standing for the page's home.
+            let home = unsafe { VirtualAlloc(std::ptr::null(), MEM, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+            assert_ne!(home, 0);
+            let insn = parse(code).unwrap();
+            let mut start = State { gpr: [0; 16], flags: 0x202, xmm1: [0; 16], xmm9: [0; 16] };
+            for (i, g) in start.gpr.iter_mut().enumerate() {
+                *g = 0x1111_1111_1111_1111u64.wrapping_mul(i as u64 + 1) ^ 0x0102_0304_0506_0708;
+            }
+            start.gpr[4] = (m.title + MEM - 0x1000) as u64;
+            start.xmm1 = std::array::from_fn(|i| (i * 13 + 1) as u8);
+            start.xmm9 = std::array::from_fn(|i| (i * 29 + 5) as u8);
+            rbx(&mut start, &m);
+            fill_pattern(&m);
+            set_delta(&m, true);
+            for k in 0..2 {
+                slot_of(m.title / BLOCK + k).unwrap().home.store(home.wrapping_sub(m.ours), Release);
+            }
+            let after = runner(page, None);
+            let s = stub(code, &insn, page + STUB_AT, after).unwrap();
+            // SAFETY: our own page.
+            unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), (page + STUB_AT) as *mut u8, s.len()) };
+            let mut hooked = start;
+            call(page, &mut hooked);
+            let title = snapshot(&m);
+            // SAFETY: our own memory, MEM bytes.
+            let homed = unsafe { std::slice::from_raw_parts(home as *const u8, MEM) };
+            assert_eq!(&homed[at..at + size], &title[at..at + size], "{name}: the home holds the bytes stored");
+            assert!(homed[..at].iter().chain(&homed[at + size..]).all(|&b| b == 0), "{name}: nothing else put into the home");
+            for k in 0..2 {
+                slot_of(m.title / BLOCK + k).unwrap().home.store(0, Release);
+            }
+        }
     }
 
     #[test]

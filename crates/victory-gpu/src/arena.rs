@@ -301,6 +301,15 @@ pub(crate) fn wrote_not_homes(at: usize, len: usize) {
     REMAP.set(false);
 }
 
+/// Runs `f` with the homes left out of this thread's [`wrote`]s and
+/// [`wrote_runs`]: the hooks' stubs put those bytes there already
+/// (`VICTORY_ARENA_HOOK_DIRECT`).
+pub(crate) fn homes_had_it(f: impl FnOnce()) {
+    let was = REMAP.replace(true);
+    f();
+    REMAP.set(was);
+}
+
 thread_local! {
     /// Whether this thread's [`wrote_by`] is for a remap ([`remapped`]).
     static REMAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
