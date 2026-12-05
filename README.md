@@ -170,7 +170,6 @@ Attach both logs (the play log in `%LOCALAPPDATA%\victory\logs\` and
 - [docs/dlss.md](docs/dlss.md): DLSS, frame generation, MFG Unlocker.
 - [docs/troubleshooting.md](docs/troubleshooting.md): common errors.
 - [docs/windows-memory.md](docs/windows-memory.md): RAM and VRAM limits on Windows.
-- [docs/crash-addresses.md](docs/crash-addresses.md): known crash addresses.
 - [docs/architecture.md](docs/architecture.md), [docs/findings.md](docs/findings.md),
   [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md),
   [docs/unified-memory-classes.md](docs/unified-memory-classes.md),
