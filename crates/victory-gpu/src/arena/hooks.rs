@@ -1308,6 +1308,12 @@ fn apply(ready: &[Ready]) -> Vec<Result<(), Refusal>> {
                 std::ptr::copy_nonoverlapping(c as *const u8, cave_now.as_mut_ptr(), 5);
             }
             *out = window_ok(r.at, r.len, r.cave, &rips, &r.old, &now, &cave_now);
+            if r.span && *out == Err(Refusal::Changed) {
+                CHANGED_SPAN.store(r.at, Relaxed);
+                // (No allocation here: the bytes are kept, logged after the resume.)
+                CHANGED_BYTES[0].store(u64::from_le_bytes(r.old[..8].try_into().unwrap()), Relaxed);
+                CHANGED_BYTES[1].store(u64::from_le_bytes(now[..8].try_into().unwrap()), Relaxed);
+            }
             if out.is_err() {
                 continue;
             }
@@ -1334,8 +1340,19 @@ fn apply(ready: &[Ready]) -> Vec<Result<(), Refusal>> {
             VirtualProtect(at as *const _, len, was, &mut now);
         }
     }
+    if CHANGED_SPAN.swap(0, Relaxed) != 0 {
+        tracing::info!(
+            old = format_args!("{:016x}", CHANGED_BYTES[0].load(Relaxed).swap_bytes()),
+            now = format_args!("{:016x}", CHANGED_BYTES[1].load(Relaxed).swap_bytes()),
+            ready = ready.len(),
+            "arena hooks: a span's bytes changed between its look and its patch"
+        );
+    }
     out
 }
+
+static CHANGED_SPAN: AtomicUsize = AtomicUsize::new(0);
+static CHANGED_BYTES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// The queued places patched where they can be.
 fn patch_queued() {

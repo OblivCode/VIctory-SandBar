@@ -49,7 +49,7 @@
 //! unwound as from code with no function there.
 #![cfg(windows)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
@@ -289,6 +289,12 @@ pub(crate) struct Function {
 
 /// What a function's code names, decoded linearly over its fragments.
 pub(crate) fn scan(frags: &[(usize, usize)], read: impl Fn(usize, &mut [u8]) -> usize) -> Result<Vec<usize>, Why> {
+    scan_with(frags, read, false)
+}
+
+/// [`scan`]; `tables`: an indirect jump that is not a tail call is passed
+/// over (its targets are looked for in the image instead, [`referenced`]).
+fn scan_with(frags: &[(usize, usize)], read: impl Fn(usize, &mut [u8]) -> usize, tables: bool) -> Result<Vec<usize>, Why> {
     let mut targets = Vec::new();
     for &(begin, end) in frags {
         let mut code = vec![0u8; end - begin];
@@ -308,7 +314,7 @@ pub(crate) fn scan(frags: &[(usize, usize)], read: impl Fn(usize, &mut [u8]) -> 
             } else if ins.mnemonic() == Mnemonic::Jmp {
                 // An indirect jump: a tail call (REX.W, or through an import's
                 // cell) leaves the function; any other may be a table's.
-                if !ins.is_ip_rel_memory_operand() && !rex_w(&code[off..off + ins.len()]) {
+                if !ins.is_ip_rel_memory_operand() && !rex_w(&code[off..off + ins.len()]) && !tables {
                     return Err(Why::Indirect);
                 }
             }
@@ -467,10 +473,111 @@ pub(crate) fn function(at: usize) -> Result<Arc<Function>, Why> {
     let got = if frags.iter().any(|&(b, e)| e <= b || e - b > 4 << 20) {
         Err(Why::Decode)
     } else {
-        scan(&frags, read_ours).map(|targets| Arc::new(Function { frags, targets }))
+        match scan(&frags, read_ours) {
+            Err(Why::Indirect) if tables_on() => scan_with(&frags, read_ours, true).map(|targets| {
+                TABLED.lock().unwrap_or_else(|e| e.into_inner()).insert(frags[0].0, base);
+                Arc::new(Function { frags, targets })
+            }),
+            other => other.map(|targets| Arc::new(Function { frags, targets })),
+        }
     };
     functions.lock().unwrap_or_else(|e| e.into_inner()).insert(key, got.clone());
     got
+}
+
+/// `VICTORY_ARENA_HOOK_SPAN_TABLES=1` (off by default): a span in a function
+/// with an indirect jump that may be a table's is taken when nothing in its
+/// image holds an address inside the span ([`referenced`]): a table of
+/// targets (image-relative, as MSVC lays them out, or whole addresses)
+/// would have to hold one to land there.
+fn tables_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ARENA_HOOK_SPAN_TABLES"))
+}
+
+/// Functions scanned past an indirect jump ([`tables_on`]): their first
+/// fragment's start, and their image's base.
+static TABLED: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+/// Whether any 4 bytes of the image at `base` (at any offset) are the
+/// image-relative address of a byte strictly inside `[at, at + len)`, or any
+/// 8 its whole address. Unreadable pages are passed over (nothing of ours
+/// can be read from them either). `None`: the image's size not read.
+///
+/// The image is looked through once ([`named`]): a bit for each offset in it
+/// that some 4 bytes name as an image-relative address, or some 8 as a whole
+/// one; about 1 s and a bit per byte of the image.
+fn referenced(base: usize, at: usize, len: usize) -> Option<bool> {
+    static IMAGES: Mutex<Vec<(usize, Option<Arc<Vec<u64>>>)>> = Mutex::new(Vec::new());
+    let bits = {
+        let mut images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+        match images.iter().find(|i| i.0 == base) {
+            Some(i) => i.1.clone(),
+            None => {
+                let took = std::time::Instant::now();
+                let b = named(base).map(Arc::new);
+                tracing::info!(
+                    ms = took.elapsed().as_millis() as u64,
+                    read = b.is_some(),
+                    "arena hooks: an image looked through for the addresses it holds (VICTORY_ARENA_HOOK_SPAN_TABLES)"
+                );
+                images.push((base, b.clone()));
+                b
+            }
+        }
+    }?;
+    Some((at + 1..at + len).any(|a| {
+        let off = a - base;
+        bits.get(off / 64).is_some_and(|w| w & (1 << (off % 64)) != 0)
+    }))
+}
+
+/// [`referenced`]'s bits for the image at `base`.
+fn named(base: usize) -> Option<Vec<u64>> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut head = [0u8; 4];
+    if read_ours(base + 0x3c, &mut head) != 4 {
+        return None;
+    }
+    let pe = base + u32::from_le_bytes(head) as usize;
+    if read_ours(pe + 24 + 56, &mut head) != 4 {
+        return None;
+    }
+    let size = u32::from_le_bytes(head) as usize;
+    let mut bits = vec![0u64; size.div_ceil(64)];
+    let mut set = |off: usize| {
+        if off < size {
+            bits[off / 64] |= 1 << (off % 64);
+        }
+    };
+    const PAGE: usize = 4096;
+    // A page and the 7 bytes after it, so a value across two pages is seen.
+    let mut buf = vec![0u8; PAGE + 7];
+    let mut page = base;
+    while page < base + size {
+        let want = (base + size - page).min(PAGE + 7);
+        let mut n = 0;
+        // SAFETY: reads our own memory into `buf`.
+        unsafe { ReadProcessMemory(GetCurrentProcess(), page as *const _, buf.as_mut_ptr().cast(), want, &mut n) };
+        if n == 0 && want > PAGE {
+            // (The next page unreadable: this one alone.)
+            // SAFETY: as above.
+            unsafe { ReadProcessMemory(GetCurrentProcess(), page as *const _, buf.as_mut_ptr().cast(), PAGE, &mut n) };
+        }
+        let b = &buf[..n];
+        for i in 0..b.len().saturating_sub(3).min(PAGE) {
+            set(u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) as usize);
+            if i + 8 <= b.len() {
+                let q = u64::from_le_bytes(b[i..i + 8].try_into().unwrap()) as usize;
+                if q >= base {
+                    set(q - base);
+                }
+            }
+        }
+        page += PAGE;
+    }
+    Some(bits)
 }
 
 /// Whether `at` is in no function the unwind tables know.
@@ -491,6 +598,19 @@ pub(crate) fn find(at: usize, code: &[u8]) -> Result<Span, Why> {
     let f = function(at)?;
     let mut moved = MOVED.lock().unwrap_or_else(|e| e.into_inner());
     check(&span, &f, &moved, no_function)?;
+    let tabled = TABLED.lock().unwrap_or_else(|e| e.into_inner()).get(&f.frags[0].0).copied();
+    if let Some(base) = tabled {
+        let took = std::time::Instant::now();
+        let held = referenced(base, span.at, span.len);
+        tracing::info!(
+            ms = took.elapsed().as_millis() as u64,
+            taken = held == Some(false),
+            "arena hooks: a span in a function with a table's jump, its image looked through (VICTORY_ARENA_HOOK_SPAN_TABLES)"
+        );
+        if held != Some(false) {
+            return Err(Why::Indirect);
+        }
+    }
     let mut off = 0;
     for &p in &span.pieces {
         match p {
