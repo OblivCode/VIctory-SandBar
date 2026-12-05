@@ -1,5 +1,12 @@
 # VIctory-SandBar
 
+> [!NOTE]
+> **The aim of this project is a functioning Xbox Series S/X emulator**, following
+> the precedent of other, legal emulators.
+>
+> This repository does not contain any unlicensed assets, code or other files that
+> belong to third parties. **Contributions must strictly adhere to this.**
+
 VIctory-SandBar runs an Xbox Series title's own executable natively on Windows,
 with its graphics translated to Direct3D 12. It continues the
 [VIctory](https://github.com/Marvisak/VIctory) line of work (DLSS, frame
