@@ -583,12 +583,28 @@ fn full_overwrite(layout: &victory_formats::texture::Layout, subresources: usize
 fn read_previous(at: usize, tiled: &mut [u8], overwrite: bool) -> Option<usize> {
     let size = tiled.len();
     if !overwrite || size == 0 || !crate::safecopy::on() || !crate::watch::soft_runs(at, size).is_empty() {
-        return crate::host::read_into(at as *const u8, tiled).then_some(0);
+        let _span = crate::timeline::span("texback: read whole through the kernel");
+        let started = std::time::Instant::now();
+        let read = crate::host::read_into(at as *const u8, tiled);
+        WHOLE[0].fetch_add(1, Ordering::Relaxed);
+        WHOLE[1].fetch_add(size as u64, Ordering::Relaxed);
+        WHOLE[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        #[cfg(windows)]
+        if crate::cardpool::holds(at as u64, size as u64) {
+            WHOLE[3].fetch_add(1, Ordering::Relaxed);
+            WHOLE[4].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        if !overwrite && skip_old_pixels() {
+            WHOLE[5].fetch_add(1, Ordering::Relaxed);
+        }
+        return read.then_some(0);
     }
     let end = at.checked_add(size)?;
     if crate::watch::soft().is_none() {
+        let _span = crate::timeline::span("texback: materialized");
         crate::watch::materialize(at, size);
     }
+    let _span = crate::timeline::span("texback: a byte a page probed");
     let pages = at / PAGE_BYTES..=(end - 1) / PAGE_BYTES;
     let probes = pages.end() - pages.start() + 1;
     let mut byte = 0u8;
@@ -602,12 +618,18 @@ fn read_previous(at: usize, tiled: &mut [u8], overwrite: bool) -> Option<usize> 
 
 static OLD_BYTES_SAVED: AtomicU64 = AtomicU64::new(0);
 
+/// Whole reads of title bytes before a landing: count, bytes, µs; of them
+/// into the card's memory: count, µs; and not wholly overwritten.
+static WHOLE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
+    let waiting = crate::timeline::span("texback: waiting for the mappings to hold");
     let _mapping = crate::watch::title_memory_reading();
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    drop(waiting);
     if !back.ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
         if skipped.is_power_of_two() {
@@ -621,9 +643,32 @@ pub(crate) fn land(back: &Back) {
     let capacity = back.buffer.capacity() as usize;
     let compare = same();
     let overwrite = !compare && skip_old_pixels() && full_overwrite(&back.layout, back.footprints.subresources.len(), size);
-    let landed = with_tiled_scratch(size, |tiled| {
+    #[cfg(windows)]
+    let direct = !compare && card_direct() && crate::cardpool::holds(at as u64, size as u64);
+    #[cfg(not(windows))]
+    let direct = false;
+    let landed = if direct {
+        // The title's texture in the card's memory, mapped whole for the
+        // process: the texels tiled straight into it (`tile` only writes
+        // what the copy covers), with no read of what is there (reads of
+        // the card's memory by the CPU are slow) and no copy after.
+        let _span = crate::timeline::span("texback: tiled straight into the card's memory");
+        // SAFETY: `[at, at + size)` lies whole in the card's memory (`holds`),
+        // mapped for the CPU while the process runs; under the mapping and
+        // ticket guards, as below.
+        let tiled = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, size) };
+        let done = tile_into(back, tiled, data, capacity);
+        if done {
+            PUT.fetch_add(size as u64, Ordering::Relaxed);
+            DIRECT.fetch_add(1, Ordering::Relaxed);
+        }
+        done
+    } else { with_tiled_scratch(size, |tiled| {
         // Keep bytes outside the copied subresource or needed for comparison.
+        let reading = crate::timeline::span("texback: title bytes read first");
         let Some(saved) = read_previous(at, tiled, overwrite) else { return false };
+        drop(reading);
+        let tiling = crate::timeline::span("texback: tiling");
         let title = compare.then(|| tiled.to_vec());
         for (i, (footprint, rows)) in back.footprints.subresources.iter().enumerate() {
             let mips = back.footprints.mips;
@@ -653,6 +698,8 @@ pub(crate) fn land(back: &Back) {
             },
             None => (0, size),
         };
+        drop(tiling);
+        let _putting = crate::timeline::span("texback: put in title memory");
         if to > from {
             crate::host::copy_mapped((at + from) as *mut u8, tiled[from..].as_ptr(), to - from, true);
         }
@@ -664,11 +711,23 @@ pub(crate) fn land(back: &Back) {
             SAME.fetch_add(1, Ordering::Relaxed);
         }
         true
-    });
+    }) };
     if !landed {
         return;
     }
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(windows)]
+    {
+        static IN_CARD: AtomicU64 = AtomicU64::new(0);
+        static FULL: AtomicU64 = AtomicU64::new(0);
+        let in_card = IN_CARD.fetch_add(u64::from(crate::cardpool::holds(at as u64, size as u64)), Ordering::Relaxed)
+            + u64::from(crate::cardpool::holds(at as u64, size as u64));
+        let full = FULL.fetch_add(u64::from(overwrite), Ordering::Relaxed) + u64::from(overwrite);
+        if copied == 1 || copied.is_multiple_of(128) {
+            let w: Vec<u64> = WHOLE.iter().map(|w| w.load(Ordering::Relaxed)).collect();
+            tracing::info!(copied, in_card, full, whole_reads = w[0], whole_mb = w[1] / 1_000_000, whole_ms = w[2] / 1000, whole_in_card = w[3], whole_in_card_ms = w[4] / 1000, not_full = w[5], direct = DIRECT.load(Ordering::Relaxed), "texture readbacks: into the card's memory, and wholly overwritten");
+        }
+    }
     if copied == 1 || copied.is_multiple_of(128) {
         if compare {
             let (put, unchanged) = (PUT.load(Ordering::Relaxed), SAME.load(Ordering::Relaxed));
@@ -680,6 +739,42 @@ pub(crate) fn land(back: &Back) {
             tracing::info!(copied, bytes = size, "texture readback landed");
         }
     }
+}
+
+/// [`land`]'s tiling of every subresource copied back from the read-back
+/// buffer (`data`, `capacity` bytes) into `tiled`, the allocation's bytes.
+fn tile_into(back: &Back, tiled: &mut [u8], data: *const u8, capacity: usize) -> bool {
+    for (i, (footprint, rows)) in back.footprints.subresources.iter().enumerate() {
+        let mips = back.footprints.mips;
+        let (mip, slice) = (i as u32 % mips, i as u32 / mips);
+        let f = footprint.Footprint;
+        let pitch = f.RowPitch as usize;
+        let len = pitch * (*rows as usize) * (f.Depth as usize);
+        let offset = footprint.Offset as usize;
+        if offset.saturating_add(len) > capacity {
+            return false;
+        }
+        // SAFETY: persistently mapped `D3D12_HEAP_TYPE_READBACK` buffer of
+        // `capacity` bytes, written by the GPU list whose fence has completed.
+        let linear = unsafe { std::slice::from_raw_parts(data.add(offset), len) };
+        if let Err(e) = back.layout.tile(tiled, mip, slice, linear, pitch, pitch * (*rows as usize)) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+            return false;
+        }
+    }
+    true
+}
+
+/// Landings tiled straight into the card's memory ([`card_direct`]).
+static DIRECT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a landing into title memory held in the card's memory
+/// (`crate::cardpool`) is tiled straight into it, with no read of the old
+/// bytes first (`VICTORY_TEXBACK_CARD_DIRECT=1`; off by default).
+fn card_direct() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TEXBACK_CARD_DIRECT"))
 }
 
 /// Bytes put into title memory, and landings that put none.
