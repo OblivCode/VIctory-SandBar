@@ -3445,6 +3445,7 @@ fn placeholders_freed(at: usize, len: usize) {
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
     crate::arena::mirror::pool_allocated(at, len);
+    crate::shadow::refresh_why::title_allocated(at, len);
     crate::rtcard::stale::allocated(at, len);
     refusals_given(at, len);
     if len == 0 || !known_holes() {

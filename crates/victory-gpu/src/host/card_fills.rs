@@ -101,7 +101,7 @@ impl HostList {
     /// (`crate::cardpool`) in place and the switch is on. `None`: filled as
     /// before.
     pub(crate) fn card_fill(&self, address: u64, size: u64) -> Option<(ID3D12Resource, u64)> {
-        if !on() || size == 0 || !crate::cardpool::in_front(address, size) {
+        if !on() || size == 0 || !(crate::cardpool::in_front(address, size) || crate::cardpool::in_lead_in_place(address, size)) {
             return None;
         }
         let key = (address as usize, size);

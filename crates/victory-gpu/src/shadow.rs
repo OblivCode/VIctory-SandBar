@@ -4413,6 +4413,9 @@ pub fn title_memory_write_combined(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    // VICTORY_POOL_PROBE=1: the title's loads and stores there, sampled.
+    #[cfg(windows)]
+    crate::poolprobe::gpu_pool(at as u64, len as u64, 0x2404);
     let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
     all.push((at as u64, (at + len) as u64));
 }
@@ -8139,6 +8142,39 @@ impl Shadow {
         same
     }
 
+    /// `VICTORY_REFRESH_WHY=1`: why [`Shadow::nothing_new`] (or the light way being off) left a
+    /// refresh of `[address, address + len)` to run, as a [`refresh_why`] reason, with whether
+    /// the copy is a window outside buffers. Asked before the refresh.
+    pub(crate) fn refresh_why(&self, address: usize, len: usize) -> (usize, bool) {
+        use refresh_why::*;
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        let reason = if self.place.is_some() || self.unwatch_holds(address, len) || from >= to {
+            ANSWERED
+        } else if !crate::watch::light() {
+            LIGHT_OFF
+        } else {
+            match self.watched.load(Ordering::Relaxed) {
+                NOT_WATCHED => NOT_WATCHED_REASON,
+                1 | GUARDED => {
+                    let pending = self.has_pending.load(Ordering::Acquire)
+                        && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from);
+                    if pending {
+                        PENDING
+                    } else if self.nothing_new(address, len) {
+                        ANSWERED
+                    } else if self.watched.load(Ordering::Relaxed) == GUARDED {
+                        GUARDS_SAY_WRITTEN
+                    } else {
+                        KERNEL_SAYS_WRITTEN
+                    }
+                }
+                _ => UNKNOWN,
+            }
+        };
+        (reason, self.window)
+    }
+
     /// What [`Shadow::nothing_new`] of `[from, to)` reads under this copy's
     /// locks: the answer, or the range cut to the buffer with its pages'
     /// notes from `copied`, for [`nothing_new_all`] to answer
@@ -10672,7 +10708,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
                     // its tiles are the title's own memory, no copy.)
                     Some(None)
                 }
-                && let Some(lead) = if key.0 < card_start {
+                && let Some(lead) = if key.0 < card_start && !crate::cardpool::lead_is_in_place() {
                     crate::cardpool::lead_buffer(card_start - key.0).and_then(|side| pool_copy(key.0, card_start - key.0, side)).map(Some)
                 } else {
                     Some(None)
@@ -10693,7 +10729,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         // (`crate::cardpool::back_in_place_asked`): over the back's heap, the
         // title's own memory.
         #[cfg(windows)]
-        if crate::cardpool::in_back_in_place(key.0, len)
+        if (crate::cardpool::in_back_in_place(key.0, len) || crate::cardpool::in_lead_in_place(key.0, len))
             && let Some(placed) = crate::cardpool::placed_in_front(key.0, len)
         {
             let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
@@ -13416,5 +13452,157 @@ mod stream_tests {
         // (64 KiB at least, but not past the end.)
         let near = 6 * WINDOW - 0x1000;
         assert_eq!(stream_len(near, 0, |_, l| Some(l - 0x800)), Some(0x1000));
+    }
+}
+
+/// `VICTORY_REFRESH_WHY=1` (diagnostic, off by default): the refreshes the write journal did not
+/// answer before they ran, by why, and of them those that then copied nothing: where the journal
+/// could have said "nothing written" and did not. A line a second.
+pub(crate) mod refresh_why {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// The journal said nothing was written (asked again here): another way of asking ran it.
+    pub(crate) const ANSWERED: usize = 0;
+    /// `VICTORY_LIGHT_REFRESH=0`: the journal is not asked first.
+    pub(crate) const LIGHT_OFF: usize = 1;
+    /// Not under the journal: its memory is not write-watched.
+    pub(crate) const NOT_WATCHED_REASON: usize = 2;
+    /// Whether it is watched is not known yet.
+    pub(crate) const UNKNOWN: usize = 3;
+    /// Shader writes of it still to come back overlap the range.
+    pub(crate) const PENDING: usize = 4;
+    /// The kernel's write watch says a page of it was written.
+    pub(crate) const KERNEL_SAYS_WRITTEN: usize = 5;
+    /// The guards say a page of it was written.
+    pub(crate) const GUARDS_SAY_WRITTEN: usize = 6;
+    const REASONS: usize = 7;
+    const NAMES: [&str; REASONS] = [
+        "journal said nothing",
+        "light refresh off",
+        "not write-watched",
+        "watch not known yet",
+        "shader writes pending",
+        "kernel watch: written",
+        "guards: written",
+    ];
+    /// Per reason and window or buffer: refreshes, of them copying nothing, bytes asked, bytes
+    /// copied, microseconds.
+    static AT: [[AtomicU64; 5]; REASONS * 2] = [const { [const { AtomicU64::new(0) }; 5] }; REASONS * 2];
+
+    pub(crate) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_WHY").is_some_and(|v| v == "1"))
+    }
+
+    /// Where a refresh lies, asked in this order: the arena, the card pools' reservation, the
+    /// title's big pool (1277 MB on Series S), elsewhere.
+    const REGIONS: usize = 4;
+    const REGION_NAMES: [&str; REGIONS] = ["the arena", "card pools' reservation", "the big pool", "elsewhere"];
+    /// Per region and window or buffer: as [`AT`].
+    static BY_REGION: [[AtomicU64; 5]; REGIONS * 2] = [const { [const { AtomicU64::new(0) }; 5] }; REGIONS * 2];
+    /// The title's big pool, `[start, end)` (0, 0 before it is allocated).
+    static BIG_POOL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// The big pool's sizes: Series S, Series X (its profile table, NOTES-2026-12-02-pool-1277).
+    const BIG_POOL_SIZES: [usize; 2] = [0x4fd0_0000, 0x8970_0000];
+    /// Per 64 MiB block of address, window or buffer, and region: refreshes, copying nothing,
+    /// bytes asked, bytes copied, microseconds.
+    static BLOCKS: std::sync::Mutex<Option<std::collections::HashMap<(usize, bool), [u64; 6]>>> = std::sync::Mutex::new(None);
+
+    /// The runtime gave the title `[at, at + len)`: the big pool noted if it is that.
+    pub(crate) fn title_allocated(at: usize, len: usize) {
+        if on() && BIG_POOL_SIZES.contains(&len) && BIG_POOL[0].load(Relaxed) == 0 {
+            BIG_POOL[1].store((at + len) as u64, Relaxed);
+            BIG_POOL[0].store(at as u64, Relaxed);
+            tracing::info!(at = format_args!("{at:#x}"), bytes = format_args!("{len:#x}"), "refresh why: the title's big pool");
+        }
+    }
+
+    fn region_of(at: usize) -> usize {
+        if crate::arena::range().is_some_and(|(a, b)| (a..b).contains(&at)) {
+            return 0;
+        }
+        #[cfg(windows)]
+        if crate::cardpool::in_reservation(at as u64, 1) {
+            return 1;
+        }
+        let (lo, hi) = (BIG_POOL[0].load(Relaxed) as usize, BIG_POOL[1].load(Relaxed) as usize);
+        if lo != 0 && (lo..hi).contains(&at) {
+            return 2;
+        }
+        3
+    }
+
+    pub(crate) fn note((reason, window): (usize, bool), from: usize, asked: u64, copied: u64, us: u64) {
+        let region = region_of(from);
+        for at in [&AT[reason * 2 + usize::from(window)], &BY_REGION[region * 2 + usize::from(window)]] {
+            at[0].fetch_add(1, Relaxed);
+            at[1].fetch_add(u64::from(copied == 0), Relaxed);
+            at[2].fetch_add(asked, Relaxed);
+            at[3].fetch_add(copied, Relaxed);
+            at[4].fetch_add(us, Relaxed);
+        }
+        let mut blocks = BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let b = blocks.get_or_insert_with(Default::default).entry((from >> 26, window)).or_insert([0, 0, 0, 0, 0, region as u64]);
+        b[0] += 1;
+        b[1] += u64::from(copied == 0);
+        b[2] += asked;
+        b[3] += copied;
+        b[4] += us;
+    }
+
+    fn part(name: &str, window: bool, [n, zero, asked, copied, us]: [f64; 5]) -> String {
+        format!(
+            "{name} ({}): {n:.0}, {zero:.0} copying nothing, {:.1} MB asked, {:.2} MB copied, {:.2} ms",
+            if window { "windows" } else { "buffers" },
+            asked / 1e6,
+            copied / 1e6,
+            us / 1e3
+        )
+    }
+
+    pub(crate) fn line(frames: f64) {
+        if !on() {
+            return;
+        }
+        let take = |at: &[AtomicU64; 5]| [0, 1, 2, 3, 4].map(|k| at[k].swap(0, Relaxed) as f64 / frames);
+        let parts: Vec<String> = AT.iter().enumerate().map(|(i, at)| (i, take(at))).filter(|(_, v)| v[0] > 0.0).map(|(i, v)| part(NAMES[i / 2], i % 2 == 1, v)).collect();
+        if !parts.is_empty() {
+            tracing::info!("refreshes that ran, per frame, by why the journal did not answer them (VICTORY_REFRESH_WHY=1): {}", parts.join("; "));
+        }
+        let parts: Vec<String> =
+            BY_REGION.iter().enumerate().map(|(i, at)| (i, take(at))).filter(|(_, v)| v[0] > 0.0).map(|(i, v)| part(REGION_NAMES[i / 2], i % 2 == 1, v)).collect();
+        if !parts.is_empty() {
+            let (lo, hi) = (BIG_POOL[0].load(Relaxed), BIG_POOL[1].load(Relaxed));
+            tracing::info!("refreshes that ran, per frame, by where they lie (the big pool {lo:#x}..{hi:#x}): {}", parts.join("; "));
+        }
+        let mut blocks: Vec<((usize, bool), [u64; 6])> =
+            BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).take().map(|m| m.into_iter().collect()).unwrap_or_default();
+        blocks.sort_by_key(|(_, b)| std::cmp::Reverse(b[4]));
+        let top: Vec<String> = blocks
+            .iter()
+            .take(10)
+            .map(|&((block, window), b)| {
+                let v = [0, 1, 2, 3, 4].map(|k| b[k] as f64 / frames);
+                part(&format!("{:#x} ({})", block << 26, REGION_NAMES[b[5] as usize]), window, v)
+            })
+            .collect();
+        if !top.is_empty() {
+            tracing::info!("refreshes that ran, per frame, the 64 MiB blocks of address that took longest: {}", top.join("; "));
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn every_reason_has_a_name_and_a_slot() {
+            assert_eq!(NAMES.len(), REASONS);
+            assert_eq!(AT.len(), REASONS * 2);
+            assert_eq!(REGION_NAMES.len(), REGIONS);
+            assert_eq!(BY_REGION.len(), REGIONS * 2);
+            for r in [ANSWERED, LIGHT_OFF, NOT_WATCHED_REASON, UNKNOWN, PENDING, KERNEL_SAYS_WRITTEN, GUARDS_SAY_WRITTEN] {
+                assert!(r < REASONS);
+            }
+        }
     }
 }
