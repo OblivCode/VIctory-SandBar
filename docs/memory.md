@@ -89,6 +89,13 @@ into parts with different memory kinds. Card pools split it the same way:
   to back: RT off 20.8 -> 21.8 fps and 161 MB less VRAM; hardware RT on
   19.0 -> 20.8 fps, preparing 6 ms shorter, 264 MB less VRAM.
 
+A buffer of the title's that lies in the card's memory (the front, or a whole
+allocation with `VICTORY_CARD_WC_POOL`) is no copy, so it has nothing to
+refresh. With `VICTORY_PLACED_NO_REFRESH=1` (on in `victory play`), a list
+that uses one only holds it until it is reset, instead of recording a refresh
+step that the submission then finds has nothing to copy: about 2,000 such
+steps a frame fewer (prison save, RTX 3080, Series S).
+
 The driver gives each heap its address range when it is made, from the bottom
 up; the layer makes the heap and reserves the PC parts right before and behind
 it. This only works with high-entropy address randomisation off: `victory.exe`
