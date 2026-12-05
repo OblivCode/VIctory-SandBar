@@ -344,6 +344,46 @@ pub(crate) fn owner_wrote(at: usize, len: usize) {
     }
 }
 
+/// [`owner_wrote`] of many ranges, under one hold of the journal: the hooks'
+/// sweep on several threads (`VICTORY_ARENA_HOOK_WIDE`), whose notices
+/// otherwise wait for each other at the journal's lock.
+pub(crate) fn owner_wrote_many(ranges: &[(usize, usize)]) {
+    let mut mine: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for &(at, len) in ranges {
+        if len == 0 {
+            continue;
+        }
+        if owned(at / PAGE, (at + len).div_ceil(PAGE)) {
+            mine.push((at, len));
+        } else {
+            wrote(at, len);
+        }
+    }
+    if mine.is_empty() {
+        return;
+    }
+    let mut j = journal_mut();
+    let now = next_asking();
+    if j.kept {
+        j.ahead_asked = now;
+    }
+    noting(source::OWNER);
+    for &(at, len) in &mine {
+        crate::cpudirect::note(at, len, crate::cpudirect::source::OWNER);
+        let (first, last) = (at / PAGE, (at + len).div_ceil(PAGE));
+        for page in first..last {
+            let (from, to) = (at.max(page * PAGE) - page * PAGE, (at + len).min((page + 1) * PAGE) - page * PAGE);
+            let (a, b) = (from / KERNEL_PAGE, to.div_ceil(KERNEL_PAGE));
+            let parts = if b - a >= PARTS { WHOLE } else { (((1u32 << (b - a)) - 1) << a) as u16 };
+            j.note_only(page, parts, now);
+        }
+        #[cfg(windows)]
+        if crate::arena::lines::on() {
+            crate::arena::lines::noted(at, len);
+        }
+    }
+}
+
 /// A title-memory range whose changed pages another subsystem needs to read.
 pub(crate) struct Tracked {
     start: usize,

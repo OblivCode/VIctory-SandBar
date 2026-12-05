@@ -1064,6 +1064,11 @@ pub(crate) fn copy_runs_in(page: usize, runs: &[(usize, usize)]) {
         return;
     };
     let base = homes.cpu(&home);
+    // Homes are given back on the submitting thread only (`super::evict`'s
+    // tick), and freed there after the card is done with them: this is
+    // called on it, or on helpers it waits for (`VICTORY_ARENA_HOOK_WIDE`),
+    // so the home stays while its bytes are copied without the lock.
+    drop(homes);
     let mut copied = 0u64;
     for &(a, b) in runs {
         if b <= a || b > PAGE {
@@ -1075,10 +1080,7 @@ pub(crate) fn copy_runs_in(page: usize, runs: &[(usize, usize)]) {
             copied += (b - a) as u64;
         }
     }
-    drop(homes);
     COUNTS[COPIED_BYTES].fetch_add(copied, Relaxed);
-    let by = std::panic::Location::caller();
-    *BY.lock().unwrap_or_else(|e| e.into_inner()).entry((by.file(), by.line())).or_default() += copied;
 }
 
 /// A writer wrote `[at, at + len)` of title memory (`super::wrote`, every

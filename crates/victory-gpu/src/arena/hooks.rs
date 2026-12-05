@@ -1484,7 +1484,7 @@ pub(crate) fn sweep() {
         let sums: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
         crate::shadow::wide_each_scoped(work.len(), 8, &|lo, hi| {
             let (mut n, mut b, mut tn, mut vn) = (0u64, 0u64, 0u64, 0u64);
-            for (views, block, taken) in &work[lo..hi] {
+            crate::arena::owner_later(|| for (views, block, taken) in &work[lo..hi] {
                 let at = std::time::Instant::now();
                 let found;
                 let views = match views {
@@ -1502,7 +1502,7 @@ pub(crate) fn sweep() {
                 n += taken.iter().map(|w| u64::from(w.count_ones())).sum::<u64>();
                 b += crate::watch::hooked_lines(views, taken);
                 tn += at.elapsed().as_nanos() as u64;
-            }
+            });
             for (sum, v) in sums.iter().zip([n, b, tn, vn]) {
                 sum.fetch_add(v, Relaxed);
             }

@@ -248,8 +248,26 @@ pub(crate) fn wrote_runs(page: usize, runs: &[(usize, usize)]) {
     if check_on() {
         last_noted(at, len, std::panic::Location::caller());
     }
-    crate::watch::owner_wrote(at, len);
+    let deferred = OWNER_LATER.with_borrow_mut(|later| later.as_mut().map(|l| l.push((at, len))).is_some());
+    if !deferred {
+        crate::watch::owner_wrote(at, len);
+    }
     lap(4);
+}
+
+thread_local! {
+    /// [`owner_later`]: the journal's notices of [`wrote_runs`] kept, to be
+    /// made under one hold of it.
+    static OWNER_LATER: std::cell::RefCell<Option<Vec<(usize, usize)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f`, with the journal's notices of [`wrote_runs`] on this thread
+/// made after it at once (`crate::watch::owner_wrote_many`).
+pub(crate) fn owner_later(f: impl FnOnce()) {
+    OWNER_LATER.with_borrow_mut(|later| *later = Some(Vec::new()));
+    f();
+    let ranges = OWNER_LATER.with_borrow_mut(Option::take).unwrap_or_default();
+    crate::watch::owner_wrote_many(&ranges);
 }
 
 /// [`wrote_runs`]' time by part (ns): the homes' copies, the mirror's marks,
@@ -260,7 +278,7 @@ pub(crate) static RUNS_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// `VICTORY_ARENA_HOOK_BATCH=1`, off by default).
 pub(crate) fn hook_batch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_ARENA_HOOK_BATCH"))
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ARENA_HOOK_BATCH") || crate::switch::on("VICTORY_ARENA_HOOK_WIDE"))
 }
 
 /// [`wrote`] for a remap: the title shows other pages at `[at, at + len)`.
