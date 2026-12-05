@@ -67,6 +67,16 @@ struct State {
     hot6: u64,
     hot8: u64,
     hot6_blocks: u64,
+    /// Since the start, by physical 64 KiB page (its section and offset, so
+    /// a remap does not hide it): the frames it was written in, the last of
+    /// them, and the frame it was first written in.
+    life: HashMap<(usize, u64), (u32, u64, u64)>,
+    /// Physical pages written for the first time since the last line, and
+    /// written again after more than 60 frames without.
+    life_new: u64,
+    life_back: u64,
+    /// Faults whose page showed no section (not counted in `life`).
+    life_none: u64,
 }
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
@@ -89,6 +99,7 @@ pub(crate) fn tick() {
             s.now.insert(page - 1);
         }
     }
+    s.life_frame_pages();
     s.faults_now += n as u64;
     let frame = crate::host::moment() >> 32;
     if frame == s.frame {
@@ -130,6 +141,35 @@ fn learn_hot(s: &mut State, frame: u64) {
         s.hot.insert(p, frame);
         crate::watch::hot_page(p, true);
         s.hot_made += 1;
+    }
+}
+
+impl State {
+    /// The physical pages of the pages noted this frame, into `life` (once a
+    /// frame each).
+    fn life_frame_pages(&mut self) {
+        let frame = crate::host::moment() >> 32;
+        let pages: Vec<usize> = self.now.iter().copied().collect();
+        for page in pages {
+            let Some((section, offset)) = crate::inplace::page_at(page * PAGE) else {
+                self.life_none += 1;
+                continue;
+            };
+            match self.life.get_mut(&(section, offset)) {
+                Some(e) if e.1 == frame => {}
+                Some(e) => {
+                    if frame.saturating_sub(e.1) > 60 {
+                        self.life_back += 1;
+                    }
+                    e.0 += 1;
+                    e.1 = frame;
+                }
+                None => {
+                    self.life.insert((section, offset), (1, frame, frame));
+                    self.life_new += 1;
+                }
+            }
+        }
     }
 }
 
@@ -202,11 +242,53 @@ pub(crate) fn line() {
         s.hot_ended,
         crate::watch::hot_left() as f64 / f,
     );
+    // Since the start: how many physical pages, how often each came back, and
+    // how many were written in the last 60 frames (the live set).
+    let mut by_frames = [0u64; 5];
+    let mut live = 0u64;
+    let mut span = [0u64; 3];
+    for &(n, last, first) in s.life.values() {
+        by_frames[match n {
+            1 => 0,
+            2..=7 => 1,
+            8..=63 => 2,
+            64..=511 => 3,
+            _ => 4,
+        }] += 1;
+        if s.frame.saturating_sub(last) <= 60 {
+            live += 1;
+        }
+        span[match last - first {
+            0..=60 => 0,
+            61..=900 => 1,
+            _ => 2,
+        }] += 1;
+    }
+    let all = s.life.len() as u64;
+    tracing::info!(
+        "arena page census, since the start, by physical 64 KiB page: {} pages ({:.1} MB) ever written through a view outside the arena;          written in 1 frame {}, 2-7 {}, 8-63 {}, 64-511 {}, 512+ {}; first to last write within 60 frames {}, 61-900 {}, more {};          written in the last 60 frames {} ({:.1} MB); since the last line {} new and {} back after 60+ frames without; {} faults with no section",
+        all,
+        all as f64 * BLOCK as f64 / (1 << 20) as f64,
+        by_frames[0],
+        by_frames[1],
+        by_frames[2],
+        by_frames[3],
+        by_frames[4],
+        span[0],
+        span[1],
+        span[2],
+        live,
+        live as f64 * BLOCK as f64 / (1 << 20) as f64,
+        s.life_new,
+        s.life_back,
+        s.life_none,
+    );
     let keep = std::mem::take(&mut s.history);
     let block_history = std::mem::take(&mut s.block_history);
     let hot = std::mem::take(&mut s.hot);
+    let life = std::mem::take(&mut s.life);
     let frame = s.frame;
-    *s = State { frame, history: keep, block_history, hot, ..Default::default() };
+    *s = State { frame, history: keep, block_history, hot, life, ..Default::default() };
 }
 
 #[cfg(test)]
