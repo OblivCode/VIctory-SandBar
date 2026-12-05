@@ -9762,7 +9762,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         if crate::cardpool::in_back_in_place(key.0, len)
             && let Some(placed) = crate::cardpool::placed_in_front(key.0, len)
         {
-            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
+            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false, false));
             remember_placed(&shadow);
             entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
