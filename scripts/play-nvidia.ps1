@@ -76,6 +76,9 @@ param(
     # http(s) URL fetched once into %LOCALAPPDATA%\victory\splash. -NoPreloadWindow: in this window only.
     [string]$Splash = '',
     [switch]$NoPreloadWindow,
+    # The start screen (console, resolution, Preload shaders or Play) is left out; the F1 menu's restarts leave it
+    # out too.
+    [switch]$NoStartScreen,
     [switch]$WarmUsed,
     # (No longer used: what the F1 menu saved always applies; change it in F1. Still taken, so older shortcuts
     # start.)
@@ -203,6 +206,34 @@ if ($RT) { Set-SettingsLine 'VICTORY_MENU_RT' $(if ($RT -eq 'on') { 'software' }
 # auto: a console F1 saved stands; else victory.exe play picks it by the card's memory (12 GB, see -Console) and
 # says which.
 $chosen = Get-SettingsLine 'VICTORY_MENU_CONSOLE'
+
+# The start screen (scripts\preload-window.ps1, Show-StartScreen): the console, its resolution, and Preload shaders
+# or Play, saved as F1's rows. Not on the F1 menu's restarts (they say what to do), nor with -Preload, -WarmUsed or
+# -NoStartScreen. The card's memory here only names what auto picks; victory.exe play picks it itself.
+if (-not $NoStartScreen -and -not $preload -and -not $WarmUsed -and -not $clearShaders) {
+    $cardGb = 0
+    try {
+        $m = [uint64]0
+        foreach ($k in (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -ErrorAction SilentlyContinue)) {
+            $v = $k.'HardwareInformation.qwMemorySize'
+            if ($v -is [byte[]]) { $v = [BitConverter]::ToUInt64($v, 0) }
+            if ($v -and [uint64]$v -gt $m) { $m = [uint64]$v }
+        }
+        $cardGb = [int][math]::Floor(($m + 512MB) / 1GB)
+    } catch { }
+    $xRes = Get-SettingsLine 'VICTORY_MENU_RES'; if (-not $xRes) { $xRes = $Res }
+    $sRes = Get-SettingsLine 'VICTORY_MENU_S_RES'; if (-not $sRes) { $sRes = '720' }
+    $picked = Show-StartScreen (Get-SplashImage $Exe $Splash) $cardGb $(if ($chosen) { $chosen } else { 'auto' }) $xRes $sRes
+    if ($picked) {
+        if ($picked.Action -eq 'quit') { Write-Host 'Quit from the start screen.'; exit 0 }
+        if ($picked.Console -eq 'auto') { if ($chosen) { Set-SettingsLine 'VICTORY_MENU_CONSOLE' -Remove } }
+        else { Set-SettingsLine 'VICTORY_MENU_CONSOLE' $picked.Console }
+        $runsS = $picked.Console -eq 'series-s' -or ($picked.Console -eq 'auto' -and $cardGb -lt 12)
+        Set-SettingsLine $(if ($runsS) { 'VICTORY_MENU_S_RES' } else { 'VICTORY_MENU_RES' }) $picked.Res
+        $chosen = Get-SettingsLine 'VICTORY_MENU_CONSOLE'
+        if ($picked.Action -eq 'preload') { $preload = $true }
+    }
+}
 if ($chosen) { Write-Host "Console: $chosen (saved; -Console or F1 changes it)" }
 
 # -ForceMfg: MFG Unlocker (github.com/dashdogy/MFG-Unlocker, someone else's MIT mod) fetched by `victory get-mfg`
@@ -240,10 +271,10 @@ foreach ($k in $set.Keys) { $playArgs += @('--set', "$k=$($set[$k])") }
 # preload shows its window: this script and its own options, the title as $env:VICTORY_MENU_EXE (play.rs
 # set_restart, menu.rs restart_as).
 $q = { param($v) "'" + ("$v" -replace "'", "''") + "'" }
-$again = @('-Exe', '$env:VICTORY_MENU_EXE')
+$again = @('-Exe', '$env:VICTORY_MENU_EXE', '-NoStartScreen')
 foreach ($name in $PSBoundParameters.Keys) {
     # -Console and -RT are saved already; given again they would undo what F1 changed before its restart.
-    if ($name -in 'Exe', 'Preload', 'WarmUsed', 'More', 'NoMenu', 'FixedStep', 'Console', 'SeriesS', 'RT') { continue }
+    if ($name -in 'Exe', 'Preload', 'WarmUsed', 'More', 'NoMenu', 'FixedStep', 'Console', 'SeriesS', 'RT', 'NoStartScreen') { continue }
     $v = $PSBoundParameters[$name]
     if ($v -is [System.Management.Automation.SwitchParameter]) { if ($v.IsPresent) { $again += "-$name" } }
     else { $again += @("-$name", (& $q $v)) }

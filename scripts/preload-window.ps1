@@ -475,3 +475,136 @@ function Select-GameExe([string]$Note) {
         return ''
     }
 }
+
+# The start screen, in the preload window's look over the title's splash ($Splash, '' for none): the console
+# (auto: by the card's memory, $CardGb, from 12 GB Series X), the resolution of that console (F1's sizes), and
+# Preload shaders or Play; Esc or closing it: quit. $Console ('auto', 'series-x', 'series-s'), $XRes and $SRes:
+# what is chosen at first. Returns @{ Action = 'preload' | 'play' | 'quit'; Console; Res }, or $null when the
+# window cannot open (the start goes on without it).
+function Show-StartScreen([string]$Splash, [int]$CardGb, [string]$Console, [string]$XRes, [string]$SRes) {
+    $ui = {
+        param($splash, $cardGb, $console, $xRes, $sRes)
+        Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+        [Windows.Forms.Application]::EnableVisualStyles()
+        $ink = [Drawing.Color]::FromArgb(255, 18, 7, 30)
+        $pink = [Drawing.Color]::FromArgb(255, 255, 77, 148)
+        $white = [Drawing.Color]::White
+        $soft = [Drawing.Color]::FromArgb(255, 205, 200, 212)
+        $field = [Drawing.Color]::FromArgb(255, 40, 24, 58)
+        $autoS = $cardGb -lt 12
+        $gbText = if ($cardGb -gt 0) { "$cardGb GB card" } else { 'card memory unknown' }
+        $consoles = @(
+            @('auto', ('Auto: {0} ({1})' -f $(if ($autoS) { 'Series S' } else { 'Series X' }), $gbText)),
+            @('series-x', 'Series X (needs 12 GB of card memory)'),
+            @('series-s', 'Series S (faster)'))
+        $xSizes = @(@('1440', '2560 x 1440'), @('1080to1440', '1920 x 1080 to 2560 x 1440'), @('4k', '3840 x 2160'))
+        $sSizes = @(@('720', '1280 x 720 (the game''s own)'), @('626', '1113 x 626'), @('540', '960 x 540'), @('360', '640 x 360 (arms flicker)'))
+
+        $form = New-Object Windows.Forms.Form
+        $form.Text = 'VIctory-SandBar'; $form.BackColor = $ink; $form.ForeColor = $white
+        $form.FormBorderStyle = 'FixedSingle'; $form.MaximizeBox = $false; $form.StartPosition = 'CenterScreen'
+        $form.AutoScaleDimensions = New-Object Drawing.SizeF(96, 96); $form.AutoScaleMode = 'Dpi'
+        $form.ClientSize = New-Object Drawing.Size(960, 540); $form.Font = New-Object Drawing.Font('Segoe UI', 10)
+        $form.KeyPreview = $true
+        # The splash, cover-fitted, with the dark band the controls sit on.
+        $img = $null
+        if ($splash) { try { $img = [Drawing.Image]::FromFile($splash) } catch { } }
+        $form.Add_Paint({
+                param($s, $e)
+                $g = $e.Graphics; $W = $form.ClientSize.Width; $H = $form.ClientSize.Height
+                $g.Clear($ink); $g.InterpolationMode = 'HighQualityBicubic'
+                if ($img) {
+                    $k = [Math]::Max($W / $img.Width, $H / $img.Height); $dw = $img.Width * $k; $dh = $img.Height * $k
+                    $g.DrawImage($img, [single](($W - $dw) / 2), [single](($H - $dh) / 2), [single]$dw, [single]$dh)
+                }
+                $top = [int]($H * 0.5)
+                $rect = New-Object Drawing.Rectangle(0, ($top - 1), $W, ($H - $top + 2))
+                $shade = New-Object Drawing.Drawing2D.LinearGradientBrush($rect, $ink, $ink, [single]90)
+                $blend = New-Object Drawing.Drawing2D.ColorBlend(3)
+                $blend.Colors = [Drawing.Color[]]@([Drawing.Color]::FromArgb(0, $ink), [Drawing.Color]::FromArgb(225, $ink), [Drawing.Color]::FromArgb(250, $ink))
+                $blend.Positions = [single[]]@(0, 0.35, 1)
+                $shade.InterpolationColors = $blend
+                $g.FillRectangle($shade, $rect); $shade.Dispose()
+            })
+        function New-Text([string]$text, $font, $color, [int]$x, [int]$y, [int]$w = 0) {
+            $l = New-Object Windows.Forms.Label
+            $l.Text = $text; $l.Font = $font; $l.ForeColor = $color; $l.BackColor = [Drawing.Color]::Transparent
+            $l.Location = New-Object Drawing.Point($x, $y)
+            if ($w) { $l.Size = New-Object Drawing.Size($w, 40) } else { $l.AutoSize = $true }
+            $l
+        }
+        $semi = 'Segoe UI Semibold'
+        $controls = @(
+            (New-Text 'VICTORY-SANDBAR' (New-Object Drawing.Font($semi, 9)) $pink 40 298),
+            (New-Text 'Ready to play' (New-Object Drawing.Font($semi, 22)) $white 37 316),
+            (New-Text 'Console' (New-Object Drawing.Font($semi, 9)) $soft 40 372),
+            (New-Text 'Resolution' (New-Object Drawing.Font($semi, 9)) $soft 360 372),
+            (New-Text ('Preload shaders makes every shader before the game starts (once per build or graphics driver; ' +
+                'what is done is kept), so the game does not stutter making them as you play.') $form.Font $soft 40 432 880))
+        function New-Pick([int]$x, [int]$w) {
+            $c = New-Object Windows.Forms.ComboBox
+            $c.DropDownStyle = 'DropDownList'; $c.FlatStyle = 'Flat'; $c.BackColor = $field; $c.ForeColor = $white
+            $c.Location = New-Object Drawing.Point($x, 392); $c.Width = $w
+            $c
+        }
+        $consolePick = New-Pick 40 300
+        $resPick = New-Pick 360 300
+        foreach ($c in $consoles) { [void]$consolePick.Items.Add($c[1]) }
+        $isS = { $i = $consolePick.SelectedIndex; ($i -eq 2) -or ($i -eq 0 -and $autoS) }
+        $fill = {
+            $list = if (& $isS) { $sSizes } else { $xSizes }
+            $want = if (& $isS) { $sRes } else { $xRes }
+            $resPick.Items.Clear()
+            foreach ($r in $list) { [void]$resPick.Items.Add($r[1]) }
+            $at = 0; for ($i = 0; $i -lt $list.Count; $i++) { if ($list[$i][0] -eq $want) { $at = $i } }
+            $resPick.SelectedIndex = $at
+        }
+        $consolePick.Add_SelectedIndexChanged($fill)
+        $at = 0; for ($i = 0; $i -lt $consoles.Count; $i++) { if ($consoles[$i][0] -eq $console) { $at = $i } }
+        $consolePick.SelectedIndex = $at
+        function New-Button([string]$text, [int]$x, [int]$w, [bool]$main) {
+            $b = New-Object Windows.Forms.Button
+            $b.Text = $text; $b.FlatStyle = 'Flat'; $b.Font = New-Object Drawing.Font($semi, 10)
+            $b.Location = New-Object Drawing.Point($x, 482); $b.Size = New-Object Drawing.Size($w, 38)
+            if ($main) { $b.BackColor = $pink; $b.ForeColor = $ink; $b.FlatAppearance.BorderSize = 0 }
+            else { $b.BackColor = $ink; $b.ForeColor = $white; $b.FlatAppearance.BorderColor = $soft }
+            $b
+        }
+        $preloadButton = New-Button 'Preload shaders' 40 200 $true
+        $playButton = New-Button 'Play' 256 140 $false
+        $quitButton = New-Button 'Quit' 800 120 $false
+        $result = @{ Action = 'quit'; Console = ''; Res = '' }
+        $finish = {
+            param($action)
+            $result.Action = $action
+            $result.Console = $consoles[$consolePick.SelectedIndex][0]
+            $list = if (& $isS) { $sSizes } else { $xSizes }
+            $result.Res = $list[[Math]::Max(0, $resPick.SelectedIndex)][0]
+            $form.Close()
+        }
+        $preloadButton.Add_Click({ & $finish 'preload' })
+        $playButton.Add_Click({ & $finish 'play' })
+        $quitButton.Add_Click({ $form.Close() })
+        $form.Add_KeyDown({ param($s, $e) if ($e.KeyCode -eq 'Escape') { $form.Close() } })
+        $form.Controls.AddRange([Windows.Forms.Control[]]($controls + @($consolePick, $resPick, $preloadButton, $playButton, $quitButton)))
+        $form.AcceptButton = $playButton
+        $form.Add_Shown({ $form.Activate(); $playButton.Focus() })
+        [void]$form.ShowDialog()
+        $form.Dispose(); if ($img) { $img.Dispose() }
+        $result
+    }
+    try {
+        $rs = [runspacefactory]::CreateRunspace(); $rs.ApartmentState = 'STA'; $rs.Open()
+        $ps = [powershell]::Create(); $ps.Runspace = $rs
+        [void]$ps.AddScript($ui.ToString()).AddArgument($Splash).AddArgument($CardGb).AddArgument($Console).AddArgument($XRes).AddArgument($SRes)
+        $out = $ps.Invoke()
+        $err = if ($ps.Streams.Error.Count) { "$($ps.Streams.Error[0])" } else { '' }
+        $ps.Dispose(); $rs.Dispose()
+        $r = $out | Where-Object { $_ -is [hashtable] } | Select-Object -Last 1
+        if (-not $r) { Write-Host "No start screen ($err); starting without it."; return $null }
+        return $r
+    } catch {
+        Write-Host "No start screen ($($_.Exception.Message)); starting without it."
+        return $null
+    }
+}

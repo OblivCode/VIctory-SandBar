@@ -57,8 +57,9 @@ a zip with `victory.exe` and the launcher `Play-VIctory.cmd` (with its
    with every default setting, as Series X on a card with 12 GB of memory or
    more and as Series S below (Series X's 2560x1440 profile needs that much;
    a console chosen in F1 wins). If the game is not beside it, a window asks
-   for `game_scarlett_master.exe` once and remembers it; a shader preload
-   (F1's PRELOAD SHADERS) shows its progress in a window. Options such as
+   for `game_scarlett_master.exe` once and remembers it. A start screen then
+   picks the console and resolution, and **Preload shaders** (every shader
+   made first, with its progress in a window) or **Play**. Options such as
    `-Console series-s` or `-RT on`:
    [docs/launcher.md](docs/launcher.md#requirements-and-the-script-launcher).
    Windows may say the publisher is unknown: "More info", then "Run anyway".
