@@ -302,6 +302,9 @@ pub struct Pool {
     /// buffer over all of it ([`back_in_place`]). The card reads and writes
     /// the title's bytes there; no copy.
     back_in_place: Option<(ID3D12Heap, ID3D12Resource)>,
+    /// With [`lead_in_place_asked`]: the lead itself, as the back in place
+    /// ([`lead_in_place`]).
+    lead_in_place: Option<(ID3D12Heap, ID3D12Resource)>,
     /// The card's side of the copy of the part of the title's buffer before
     /// the card part (in the PC's memory there), made with the buffer.
     lead_heap: Option<ID3D12Heap>,
@@ -320,7 +323,15 @@ static WHOLE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// `xmem` tells each call of the title's there (its setup, while this is
 /// new).
 pub fn in_reservation(at: u64, len: u64) -> bool {
-    touches(WHOLE[0].load(Relaxed), WHOLE[1].load(Relaxed), at, len)
+    touches(WHOLE[0].load(Relaxed), WHOLE[1].load(Relaxed), at, len) || in_whole(at, len)
+}
+
+/// Whether `[at, at + len)` touches a title allocation made whole in the
+/// card's memory ([`allocate`]): the title's later calls there (commits,
+/// splits, frees, protections, page mappings) leave the heap's mapping as
+/// it is; nothing there is guarded, watched or copied.
+pub fn whole_holds(at: u64, len: u64) -> bool {
+    in_whole(at, len)
 }
 
 /// Whether `[at, at + len)` (an empty range as its first byte) touches
@@ -467,15 +478,16 @@ fn asked_wholes() -> &'static [u64] {
     })
 }
 
-/// The title asks for a committed allocation of `size` bytes, protection
-/// `protect`, with no address: if it is one asked for
-/// (`VICTORY_CARD_WC_POOL`) and write-combined, it is made in the card's
-/// memory mapped for the CPU and its address is returned (`None`: made as
-/// always). Zeroed, as committed memory is.
+/// The title asks for a committed allocation, or a placeholder reservation
+/// it fills later, of `size` bytes, protection `protect`, with no address:
+/// if it is one asked for (`VICTORY_CARD_WC_POOL`, its MiB rounded down or
+/// up: the title's 1795 MiB reservation is 0x703b0000) and write-combined,
+/// it is made whole in the card's memory mapped for the CPU and its address
+/// is returned (`None`: made as always). Zeroed, as committed memory is.
 pub fn allocate(size: u64, protect: u32) -> Option<u64> {
     dummy();
-    let mib = size.div_ceil(1 << 20) << 20;
-    if !asked_wholes().contains(&mib) || protect & 0x400 == 0 {
+    let (down, up) = (size >> 20 << 20, size.div_ceil(1 << 20) << 20);
+    if !(asked_wholes().contains(&down) || asked_wholes().contains(&up)) || protect & 0x400 == 0 {
         return None;
     }
     let host = crate::host::host()?;
@@ -705,7 +717,7 @@ pub fn reserve(size: u64) -> Option<(u64, u64, u64)> {
                 at - lead
             );
             *POOL.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(Pool { base: at, front, back, front_heap: heap, front_buffer: buffer, back_heap: None, back_in_place: None, lead_heap: None });
+                Some(Pool { base: at, front, back, front_heap: heap, front_buffer: buffer, back_heap: None, back_in_place: None, lead_in_place: None, lead_heap: None });
             FRONT[1].store(at + front, Relaxed);
             FRONT[0].store(at, Relaxed);
             WHOLE[1].store(at + front + back, Relaxed);
@@ -844,6 +856,23 @@ fn free_ranges(top: u64, need: u64, floor: u64) -> Vec<(u64, u64)> {
 
 /// A reservation of ours of exactly `[at, at + len)`: its address, or 0 if
 /// that range is no longer free.
+/// Where the free range that ends at `target` begins (on the granularity),
+/// if the address right below `target` is free.
+fn free_right_below(target: u64) -> Option<u64> {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    if target < GRANULE {
+        return None;
+    }
+    // SAFETY: plain data the query fills in.
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a query of our own process's address space.
+    if unsafe { VirtualQuery((target - 1) as *const _, &mut m, std::mem::size_of_val(&m)) } == 0 || m.State != MEM_FREE {
+        return None;
+    }
+    let start = (m.BaseAddress as u64).next_multiple_of(GRANULE);
+    (start < target).then_some(start)
+}
+
 fn hold_at(at: u64, len: u64) -> u64 {
     use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
     // SAFETY: a reservation of address space only, at a free range's address.
@@ -1183,6 +1212,99 @@ pub fn in_back_in_place(at: u64, len: u64) -> bool {
     back_is_in_place() && touches(FRONT[1].load(Relaxed), WHOLE[1].load(Relaxed), at, len)
 }
 
+/// `VICTORY_POOL_LEAD_IN_PLACE=1` (off by default): the lead (the 38 MiB
+/// before the card part: the title's descriptor heap and the 27 MiB of its
+/// 174 MiB buffer the constant views are filled from) a heap of the PC's
+/// memory cached for the CPU at the lead's address, as the back in place
+/// ([`back_in_place`]): our reads of its records stay as fast as from the
+/// title's own memory, and the card reads it there. No copy of the lead on
+/// the card, no refresh, and constant views over it filled by the card
+/// (`crate::host::card_fills`), not copied by the CPU at submission (~10,000
+/// fills a frame, 2.25 ms, city save, RTX 3080, 2026-12-05).
+pub fn lead_in_place_asked() -> bool {
+    crate::asked_for!("VICTORY_POOL_LEAD_IN_PLACE")
+}
+
+static LEAD_IN_PLACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the lead is in place ([`lead_in_place`]).
+pub fn lead_is_in_place() -> bool {
+    LEAD_IN_PLACE.load(Relaxed)
+}
+
+/// Whether `[at, at + len)` touches the lead while it is in place.
+pub fn in_lead_in_place(at: u64, len: u64) -> bool {
+    lead_is_in_place() && touches(WHOLE[0].load(Relaxed), FRONT[0].load(Relaxed), at, len)
+}
+
+/// Called by `xmem` in place of reserving the lead for the title, with
+/// [`lead_in_place_asked`], before the room before is let go: the lead made
+/// a heap of ours whose mapping lies at the lead's address (the free ranges
+/// below it the heap would fit in held while it is made, the room before let
+/// go right before). True: made, committed and zeroed. False: not made
+/// (said); the room before is let go, free for the lead's reservation as
+/// always.
+pub fn lead_in_place() -> bool {
+    if !lead_in_place_asked() {
+        return false;
+    }
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(pool) = pool.as_mut() else { return false };
+    let Some(host) = crate::host::host() else { return false };
+    let target = WHOLE[0].load(Relaxed);
+    let lead = pool.base.saturating_sub(target);
+    if target == 0 || lead == 0 {
+        return false;
+    }
+    let mut fillers = hold_below(target, lead);
+    // (A free range right below the lead too small for it alone joins the
+    // room before once that is let go, and the heap would land there over
+    // the lead's start: held as well, 2026-12-05.)
+    if let Some(below) = free_right_below(target) {
+        let hold = hold_at(below, target - below);
+        if hold != 0 {
+            fillers.push(hold);
+        }
+    }
+    let_go_of_the_room_before();
+    let made = cached_heap(&host.device, lead);
+    let held = fillers.len();
+    for hold in fillers {
+        // SAFETY: our own reservation.
+        unsafe { windows_sys::Win32::System::Memory::VirtualFree(hold as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+    }
+    match made {
+        Ok((heap, buffer, at)) if at == target => {
+            crate::host::name(&buffer, || format!("title memory {at:#x}+{lead:#x} before the card's memory, in place"));
+            pool.lead_in_place = Some((heap, buffer));
+            LEAD_IN_PLACE.store(true, Relaxed);
+            tracing::info!(
+                at = format_args!("{at:#x}"),
+                lead = format_args!("{lead:#x}"),
+                held,
+                "card pools: the lead in place: a heap of the PC's memory cached for the CPU at the lead's address; the card reads it there, no copy (VICTORY_POOL_LEAD_IN_PLACE)"
+            );
+            true
+        }
+        Ok((_, buffer, at)) => {
+            // SAFETY: mapped when made; the heap goes with the buffer.
+            unsafe { buffer.Unmap(0, None) };
+            tracing::warn!(
+                at = format_args!("{at:#x}"),
+                wanted = format_args!("{target:#x}"),
+                held,
+                there = %occupants(target, lead),
+                "card pools: the lead's heap was not mapped at the lead's address; the lead is copied as always (VICTORY_POOL_LEAD_IN_PLACE)"
+            );
+            false
+        }
+        Err(e) => {
+            tracing::warn!(%e, "card pools: no heap of the PC's memory for the lead; the lead is copied as always (VICTORY_POOL_LEAD_IN_PLACE)");
+            false
+        }
+    }
+}
+
 /// A heap of the PC's memory cached for the CPU, `size` bytes, a buffer over
 /// it mapped for the CPU, and where it is mapped.
 fn cached_heap(device: &ID3D12Device, size: u64) -> windows::core::Result<(ID3D12Heap, ID3D12Resource, u64)> {
@@ -1340,6 +1462,14 @@ pub(crate) fn placed_in_front(start: u64, len: u64) -> Option<crate::inplace::Pl
     }
     let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let pool = pool.as_ref()?;
+    let lead_at = WHOLE[0].load(Relaxed);
+    if let Some((heap, buffer)) = &pool.lead_in_place
+        && let Some(bias) = front_bias(lead_at, pool.base - lead_at, start, len)
+    {
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + bias;
+        return Some(crate::inplace::Placed { buffer: buffer.clone(), heap: heap.clone(), gpu, bias, keep: None });
+    }
     if let Some((heap, buffer)) = &pool.back_in_place
         && let Some(bias) = front_bias(pool.base + pool.front, pool.back, start, len)
     {
@@ -1407,7 +1537,7 @@ pub(crate) fn reserved_for(start: u64, size: u64) -> Option<(ID3D12Resource, u64
     let front_end = pool.base + pool.front;
     let Across { lead, lead_tiles, front_tiles, back_tiles, front_offset } = across(pool.base, pool.front, pool.back, start, size)?;
     let host = crate::host::host()?;
-    if lead > 0 && pool.lead_heap.is_none() {
+    if lead > 0 && pool.lead_heap.is_none() && pool.lead_in_place.is_none() {
         match make_heap(&host.device, D3D12_HEAP_TYPE_DEFAULT, lead) {
             Ok(h) => pool.lead_heap = Some(h),
             Err(e) => {
@@ -1439,7 +1569,11 @@ pub(crate) fn reserved_for(start: u64, size: u64) -> Option<(ID3D12Resource, u64
     if back_tiles > 0 && back_heap.is_none() {
         return None;
     }
-    if let Some(lead_heap) = pool.lead_heap.as_ref().filter(|_| lead_tiles > 0) {
+    // (The lead in place: its tiles are the title's own memory, from the
+    // buffer's start's place in it.)
+    if let Some((lead_heap, _)) = pool.lead_in_place.as_ref().filter(|_| lead_tiles > 0) {
+        map(0, lead_tiles, lead_heap, ((start - WHOLE[0].load(Relaxed)) / GRANULE) as u32);
+    } else if let Some(lead_heap) = pool.lead_heap.as_ref().filter(|_| lead_tiles > 0) {
         map(0, lead_tiles, lead_heap, 0);
     }
     map(lead_tiles, front_tiles, &pool.front_heap, front_offset);

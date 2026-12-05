@@ -10801,22 +10801,29 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         next("submit: the lists' steps");
-        batch.forwards = place::forwards(&air, runs);
+        batch.forwards = {
+            let _s = crate::timeline::span("steps: forwards");
+            place::forwards(&air, runs)
+        };
         let mut pending_preludes: Vec<(usize, PreludeJob)> = Vec::new();
         for (run_idx, list) in runs.iter().enumerate() {
             let prelude_uploads = list.has_prelude_uploads.load(Ordering::Relaxed);
             if prelude_uploads {
                 batch.flush_copy();
             }
-            list.run_deferred(&mut batch, &air, run_idx, |i| {
-                own.as_ref().is_some_and(|own| own.takes(list, i)) || beside::has(&put_beside, list, i)
-            });
+            {
+                let _s = crate::timeline::span("steps: a list's deferred steps");
+                list.run_deferred(&mut batch, &air, run_idx, |i| {
+                    own.as_ref().is_some_and(|own| own.takes(list, i)) || beside::has(&put_beside, list, i)
+                });
+            }
             if prelude_uploads {
                 batch.flush_copy();
             }
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
             let card_copies = if run_idx == 0 { std::mem::take(&mut card_copies) } else { Vec::new() };
+            let _s = crate::timeline::span("steps: a prelude planned");
             if let Some(plan) = list.prepare_prelude(uploads, this_submission, card_copies) {
                 pending_preludes.push((run_idx, PreludeJob { list: *list, plan }));
             }
@@ -10828,15 +10835,24 @@ impl Host {
         // tell it).
         let timed = std::time::Instant::now();
         let signalled = *submitted;
-        let mut mirror_list = runs.first().and_then(|&first| arena_uploads::send(self, first, signalled));
+        let mut mirror_list = {
+            let _s = crate::timeline::span("steps: the arena mirror's uploads");
+            runs.first().and_then(|&first| arena_uploads::send(self, first, signalled))
+        };
         crate::arena::mirror::timed(0, timed);
         let timed = std::time::Instant::now();
         // The pool's mirror (`VICTORY_POOL_MIRROR`): what shaders may write in
         // it is read out of it before the lists and after them, to be landed
         // (`crate::arena::mirror`'s `land_backs`).
-        let (mut pool_before, pool_after) = arena_uploads::pool_back(self, runs, this_submission);
+        let (mut pool_before, pool_after) = {
+            let _s = crate::timeline::span("steps: the pool mirror's read-backs");
+            arena_uploads::pool_back(self, runs, this_submission)
+        };
         crate::arena::mirror::timed(1, timed);
-        let recorded = record_preludes(&pending_preludes);
+        let recorded = {
+            let _s = crate::timeline::span("steps: preludes recorded");
+            record_preludes(&pending_preludes)
+        };
         let mut recorded_iter = pending_preludes.into_iter().zip(recorded).peekable();
         for (run_idx, list) in runs.iter().enumerate() {
             firsts.push(lists.len());
@@ -10858,7 +10874,10 @@ impl Host {
         if let Some(after) = pool_after {
             lists.push(Some(after));
         }
-        batch.fill();
+        {
+            let _s = crate::timeline::span("steps: the batch filled");
+            batch.fill();
+        }
         next("submit: the last refreshes");
         batch.flush();
         crate::watch::ask_once_end();
@@ -14728,10 +14747,16 @@ impl Batch {
 
     /// Brings `[from, to)` of a copy up to date, timed.
     fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
+        // VICTORY_REFRESH_WHY=1: why the journal did not answer this one (asked before the update
+        // changes the copy's notes).
+        let why = crate::shadow::refresh_why::on().then(|| shadow.refresh_why(from, to - from));
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
         let us = started.elapsed().as_micros() as u64;
+        if let Some(why) = why {
+            crate::shadow::refresh_why::note(why, from, (to - from) as u64, copied as u64, us);
+        }
         #[cfg(windows)]
         if copied != 0 && crate::cardpool::in_front(from as u64, (to - from) as u64) {
             crate::cardpool::front_refreshed(shadow, from, to, copied as u64);
@@ -17029,6 +17054,7 @@ impl Meter {
         fresh_open_line(frames);
         card_fills::line(frames);
         crate::arena::mirror::line(frames);
+        crate::shadow::refresh_why::line(frames);
         land_diff::line(frames);
         crate::mesh_rest::line(frames);
         crate::heap_marks::line(frames);

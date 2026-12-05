@@ -1333,7 +1333,13 @@ pub extern "system" fn ReadFile(
     let bounce =
         *BOUNCE.get_or_init(|| std::env::var_os("VICTORY_READ_BOUNCE").is_some_and(|v| v == "1"));
     let began = std::time::Instant::now();
-    let done = if bounce && len >= 0x10000 {
+    // A destination in the card's memory (`victory_gpu::cardpool`) is always bounced: the kernel
+    // doing I/O into the driver's mapping is a suspect of whole-process stalls (2026-12-01).
+    #[cfg(windows)]
+    let in_card = victory_gpu::cardpool::in_front(buffer as u64, len as u64);
+    #[cfg(not(windows))]
+    let in_card = false;
+    let done = if bounce && len >= 0x10000 || in_card {
         bounced_read(file, buffer, len, read, overlapped)
     } else {
         host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(

@@ -60,6 +60,8 @@ mod copystat;
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod memprobe;
+#[cfg(windows)]
+mod poolprobe;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]

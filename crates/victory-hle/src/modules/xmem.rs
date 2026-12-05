@@ -411,8 +411,12 @@ fn virtual_alloc_traced(
             break;
         };
         // The PC part before the card's (if any) and the part behind it.
+        // (With VICTORY_POOL_LEAD_IN_PLACE=1 the lead is a heap of the GPU
+        // side's whose mapping lies at its address: nothing to reserve. It
+        // lets go of the room before itself.)
+        let lead_placed = lead != 0 && victory_gpu::cardpool::lead_in_place();
         victory_gpu::cardpool::let_go_of_the_room_before();
-        let before = lead == 0 || XMemVirtualAlloc(at as *mut c_void, lead as usize, kind, flags, protect) as u64 == at;
+        let before = lead == 0 || lead_placed || XMemVirtualAlloc(at as *mut c_void, lead as usize, kind, flags, protect) as u64 == at;
         let back_at = at + lead + front;
         // (Nothing behind when the card part runs to the end. The room behind
         // held, if it was, let go just before.)
@@ -441,12 +445,24 @@ fn virtual_alloc_traced(
     // A committed write-combined allocation asked for whole in the card's
     // memory mapped for the CPU (`victory_gpu::cardpool::allocate`,
     // `VICTORY_CARD_WC_POOL`).
+    // (A reservation of 64 KiB pages the title fills later, too: its 1795
+    // MiB one, asked with the console's page bits and no commit. Its later calls there leave the heap as it is, below.)
     #[cfg(windows)]
     if base.is_null()
-        && kind & MEM_COMMIT != 0
+        && (kind & (MEM_COMMIT | MEM_RESERVE_PLACEHOLDER) != 0 || kind & PAGES_64K == PAGES_64K)
         && let Some(at) = victory_gpu::cardpool::allocate(size as u64, protect)
     {
         return at as *mut c_void;
+    }
+    // Into a title allocation made whole in the card's memory: committed
+    // already, the driver's mapping; the GPU protection noted, done.
+    #[cfg(windows)]
+    if !base.is_null()
+        && (victory_gpu::cardpool::whole_holds(base as u64, size.max(1) as u64)
+            || victory_gpu::cardpool::in_lead_in_place(base as u64, size.max(1) as u64))
+    {
+        note_gpu_protection(base as usize, size, protect);
+        return base;
     }
     // Asked of addresses a lazy view shows: as if the view were mapped.
     if !base.is_null() {
@@ -1940,7 +1956,7 @@ fn back_pages_said(address: usize, n: usize, pages: *const usize) {
 /// Of `pages`, those mapped into a front: told as `what` (at most 64 lines).
 #[cfg(windows)]
 fn front_pages_touched(what: &str, pages: &[usize], bytes: usize, at: usize) {
-    if victory_gpu::cardpool::front().is_none() {
+    if !victory_gpu::cardpool::any() {
         return;
     }
     let front = FRONT_PAGES.lock().unwrap_or_else(|e| e.into_inner());
@@ -2447,7 +2463,11 @@ pub extern "system" fn XMemMapPhysicalPages(
     // (`victory_gpu::cardpool`): that is its memory already.
     #[cfg(windows)]
     if victory_gpu::cardpool::in_front(address as u64, (n * PAGE) as u64) {
-        tracing::info!(address = format_args!("{address:p}"), size = format_args!("{:#x}", n * PAGE), "card pools: the title's XMemMapPhysicalPages into the front, left out");
+        // (Said for the first 16: the title maps thousands into a whole pool.)
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            tracing::info!(address = format_args!("{address:p}"), size = format_args!("{:#x}", n * PAGE), "card pools: the title's XMemMapPhysicalPages into the front, left out");
+        }
         front_pages_noted(address as usize, n, pages);
         return address;
     }
@@ -2455,6 +2475,11 @@ pub extern "system" fn XMemMapPhysicalPages(
     // memory is a heap of the GPU side's. What the pages held is said
     // (the heap's memory starts zeroed), and where else they are shown.
     #[cfg(windows)]
+    if victory_gpu::cardpool::in_lead_in_place(address as u64, (n * PAGE) as u64) {
+        back_pages_said(address as usize, n, pages);
+        front_pages_noted(address as usize, n, pages);
+        return address;
+    }
     if victory_gpu::cardpool::in_back_in_place(address as u64, (n * PAGE) as u64) {
         back_pages_said(address as usize, n, pages);
         front_pages_noted(address as usize, n, pages);
@@ -2462,7 +2487,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     }
     // The same pages mapped elsewhere too: told.
     #[cfg(windows)]
-    if !pages.is_null() && victory_gpu::cardpool::front().is_some() {
+    if !pages.is_null() && victory_gpu::cardpool::any() {
         // SAFETY: the title passes `n` pages.
         let all = unsafe { std::slice::from_raw_parts(pages, n) };
         front_pages_touched("XMemMapPhysicalPages (another mapping of them)", all, n * PAGE, address as usize);
@@ -2585,11 +2610,12 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     // Pages into the front of a reservation in the card's memory
     // (`victory_gpu::cardpool`) are left out: it has its memory already.
     #[cfg(windows)]
-    if victory_gpu::cardpool::front().is_some() {
+    if victory_gpu::cardpool::any() {
         // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
         let all: Vec<(*mut c_void, usize)> =
             (0..n).map(|i| unsafe { (*addresses.add(i), if pages.is_null() { 0 } else { *pages.add(i) }) }).collect();
-        let left_out = |a: *mut c_void| victory_gpu::cardpool::in_front(a as u64, PAGE as u64) || victory_gpu::cardpool::in_back_in_place(a as u64, PAGE as u64);
+        let left_out = |a: *mut c_void| victory_gpu::cardpool::in_front(a as u64, PAGE as u64) || victory_gpu::cardpool::in_back_in_place(a as u64, PAGE as u64)
+            || victory_gpu::cardpool::in_lead_in_place(a as u64, PAGE as u64);
         for &(a, p) in all.iter().filter(|&&(a, _)| left_out(a)) {
             FRONT_PAGES.lock().unwrap_or_else(|e| e.into_inner()).insert(p, a as usize);
         }
@@ -4475,6 +4501,14 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
     }
+    // A title allocation made whole in the card's memory: splits, joins,
+    // decommits and releases leave the heap's mapping as it is.
+    #[cfg(windows)]
+    if victory_gpu::cardpool::whole_holds(address as u64, size.max(1) as u64)
+        || victory_gpu::cardpool::in_lead_in_place(address as u64, size.max(1) as u64)
+    {
+        return 1;
+    }
     // A reservation whose front is the card's memory (`victory_gpu::cardpool`):
     // the title splits its placeholder into its parts (and might join them).
     // The front is no placeholder (the driver's mapping): nothing to split,
@@ -4531,6 +4565,19 @@ extern "system" fn title_virtual_protect(address: *const c_void, size: usize, pr
     // only (Windows refuses a value with them, and then the GPU change was
     // never noted). A change with GPU bits alone leaves the CPU's as it is.
     let cpu = protect & HOST_PROTECTION;
+    // A title allocation made whole in the card's memory: the driver's
+    // mapping keeps its protection (none is guarded there); the GPU part noted.
+    #[cfg(windows)]
+    if victory_gpu::cardpool::whole_holds(address as u64, size.max(1) as u64)
+        || victory_gpu::cardpool::in_lead_in_place(address as u64, size.max(1) as u64)
+    {
+        if !old.is_null() {
+            // SAFETY: checked non-null.
+            unsafe { *old = 0x04 };
+        }
+        note_gpu_protection(address as usize, size, protect);
+        return 1;
+    }
     #[cfg(windows)]
     let traced = victory_gpu::cardpool::in_reservation(address as u64, size as u64);
     #[cfg(windows)]
