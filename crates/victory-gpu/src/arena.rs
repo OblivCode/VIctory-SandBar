@@ -224,13 +224,23 @@ pub(crate) fn wrote_runs(page: usize, runs: &[(usize, usize)]) {
     let (Some(&(first, _)), Some(&(_, end))) = (runs.first(), runs.last()) else {
         return;
     };
+    let mut t = std::time::Instant::now();
+    let mut lap = |i: usize| {
+        let now = std::time::Instant::now();
+        RUNS_NS[i].fetch_add((now - t).as_nanos() as u64, Ordering::Relaxed);
+        t = now;
+    };
     if mirror::pages() && !REMAP.get() && !homes::homes_have_it() {
         homes::copy_runs_in(page, runs);
     }
+    lap(0);
     let (at, len) = (page + first, end - first);
     mirror::wrote(at, len);
+    lap(1);
     crate::cardpool::card_written(at as u64, len as u64);
+    lap(2);
     crate::heapclass::written(at as u64, len as u64);
+    lap(3);
     let Some((at, len)) = part(at, len) else {
         return;
     };
@@ -239,7 +249,12 @@ pub(crate) fn wrote_runs(page: usize, runs: &[(usize, usize)]) {
         last_noted(at, len, std::panic::Location::caller());
     }
     crate::watch::owner_wrote(at, len);
+    lap(4);
 }
+
+/// [`wrote_runs`]' time by part (ns): the homes' copies, the mirror's marks,
+/// the card pools', the heap classes', the journal's.
+pub(crate) static RUNS_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Whether the hooks' runs are told a page at a time ([`wrote_runs`];
 /// `VICTORY_ARENA_HOOK_BATCH=1`, off by default).

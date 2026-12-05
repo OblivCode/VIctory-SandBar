@@ -15424,6 +15424,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
 }
 
 /// [`copy_mapped`] itself.
+#[track_caller]
 fn copy_mapped_now(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
@@ -15447,9 +15448,13 @@ fn copy_mapped_now(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     #[cfg(windows)]
     if crate::cardpool::any() {
         if crate::cardpool::holds(src as u64, len as u64) && !title_dst {
+            let started = std::time::Instant::now();
             // SAFETY: the source lies whole in the card's memory (mapped);
             // the destination is ours, as the caller says.
             unsafe { std::ptr::copy(src, dst, len) };
+            if card_reads_on() {
+                card_read(len, started, std::panic::Location::caller());
+            }
             return;
         }
         if title_dst && crate::cardpool::holds(dst as u64, len as u64) {
@@ -15606,8 +15611,53 @@ fn zero(to: *mut u8, n: usize) {
 
 /// Reads title memory at `src` into `dst`; false if a page of it is not
 /// readable.
+#[track_caller]
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
+    #[cfg(windows)]
+    if card_reads_on() && crate::cardpool::holds(src as u64, dst.len() as u64) {
+        let started = std::time::Instant::now();
+        let read = read(src, dst.as_mut_ptr(), dst.len());
+        card_read(dst.len(), started, std::panic::Location::caller());
+        return read;
+    }
     read(src, dst.as_mut_ptr(), dst.len())
+}
+
+/// `VICTORY_CARD_READS=1` (off by default): reads by the CPU out of title
+/// memory held in the card's memory (`crate::cardpool`), which are slow over
+/// the bus, counted by who asked; the busiest logged now and then.
+fn card_reads_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_READS"))
+}
+
+/// [`card_reads_on`]: one read of `len` bytes begun at `started` by `by`.
+fn card_read(len: usize, started: std::time::Instant, by: &'static std::panic::Location<'static>) {
+    type By = std::collections::HashMap<(&'static str, u32), (u64, u64, u64)>;
+    static BY: Mutex<Option<(By, std::time::Instant)>> = Mutex::new(None);
+    let us = started.elapsed().as_micros() as u64;
+    let mut g = BY.lock().unwrap_or_else(|e| e.into_inner());
+    let (by_place, since) = g.get_or_insert_with(|| (By::new(), std::time::Instant::now()));
+    let e = by_place.entry((by.file(), by.line())).or_default();
+    e.0 += 1;
+    e.1 += len as u64;
+    e.2 += us;
+    if since.elapsed().as_secs() >= 5 {
+        let secs = since.elapsed().as_secs_f64();
+        let mut all: Vec<_> = by_place.iter().map(|(k, v)| (*k, *v)).collect();
+        all.sort_by_key(|(_, v)| std::cmp::Reverse(v.2));
+        for ((file, line), (n, bytes, us)) in all.into_iter().take(8) {
+            tracing::info!(
+                place = format_args!("{file}:{line}"),
+                reads_s = format_args!("{:.1}", n as f64 / secs),
+                mb_s = format_args!("{:.2}", bytes as f64 / secs / 1e6),
+                ms_s = format_args!("{:.2}", us as f64 / secs / 1e3),
+                "reads out of the card's memory by the CPU (VICTORY_CARD_READS)"
+            );
+        }
+        by_place.clear();
+        *since = std::time::Instant::now();
+    }
 }
 
 /// Reads what is there of the `dst.len()` bytes of title memory at `src`,

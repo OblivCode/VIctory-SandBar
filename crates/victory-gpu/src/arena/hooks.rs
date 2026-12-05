@@ -364,6 +364,13 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     refused_census(frames);
+    {
+        let ns: Vec<f64> = crate::arena::RUNS_NS.iter().map(|n| n.swap(0, Relaxed) as f64 / frames / 1e6).collect();
+        tracing::info!(
+            "arena hooks: telling a page at a time (VICTORY_ARENA_HOOK_BATCH), ms a frame: homes' copies {:.3}, mirror's marks {:.3}, card pools {:.3}, heap classes {:.3}, the journal {:.3}",
+            ns[0], ns[1], ns[2], ns[3], ns[4]
+        );
+    }
     let c: [u64; N_COUNTS] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     let per = |n: u64| n as f64 / frames;
     tracing::info!(
@@ -430,13 +437,15 @@ struct Place {
     tries: AtomicU8,
     /// Why it was refused (`Refusal as u8 + 1`; 0: not refused).
     why: AtomicU8,
+    /// Why a span was refused there (`spans::Why as u8 + 1`; 0: none tried).
+    span_why: AtomicU8,
     /// Guard faults since the last line, once refused (the census of what is left).
     faults: AtomicU64,
 }
 
 const PLACES: usize = 4096;
 static PLACE: [Place; PLACES] = [const {
-    Place { at: AtomicUsize::new(0), count: AtomicU32::new(0), since: AtomicU32::new(0), state: AtomicU8::new(SEEN), tries: AtomicU8::new(0), why: AtomicU8::new(0), faults: AtomicU64::new(0) }
+    Place { at: AtomicUsize::new(0), count: AtomicU32::new(0), since: AtomicU32::new(0), state: AtomicU8::new(SEEN), tries: AtomicU8::new(0), why: AtomicU8::new(0), span_why: AtomicU8::new(0), faults: AtomicU64::new(0) }
 }; PLACES];
 /// Places queued and not yet tried.
 static QUEUED_NOW: AtomicU32 = AtomicU32::new(0);
@@ -445,18 +454,18 @@ static QUEUED_NOW: AtomicU32 = AtomicU32::new(0);
 /// faults a frame and instruction bytes (what the stubs would have to take).
 fn refused_census(frames: f64) {
     const NAMES: [&str; 9] = ["form", "rip-relative", "evex", "wide", "string", "stack register", "room", "changed", "busy"];
-    let mut top: Vec<(u64, usize, u8)> = PLACE
+    let mut top: Vec<(u64, usize, u8, u8)> = PLACE
         .iter()
         .filter(|p| p.state.load(Relaxed) == REFUSED)
-        .map(|p| (p.faults.swap(0, Relaxed), p.at.load(Relaxed), p.why.load(Relaxed)))
-        .filter(|&(n, _, _)| n > 0)
+        .map(|p| (p.faults.swap(0, Relaxed), p.at.load(Relaxed), p.why.load(Relaxed), p.span_why.load(Relaxed)))
+        .filter(|&(n, _, _, _)| n > 0)
         .collect();
     if top.is_empty() {
         return;
     }
     let all: u64 = top.iter().map(|t| t.0).sum();
     let mut by_why = [0u64; 10];
-    for &(n, _, why) in &top {
+    for &(n, _, why, _) in &top {
         by_why[usize::from(why).min(9)] += n;
     }
     let reasons: Vec<String> = (1..=NAMES.len())
@@ -470,15 +479,17 @@ fn refused_census(frames: f64) {
         reasons.join(", ")
     );
     top.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-    for (rank, &(n, at, why)) in top.iter().take(12).enumerate() {
+    const SPAN_NAMES: [&str; 6] = ["not decoded", "a target inside", "no function", "an indirect jump", "too long", "a form not taken"];
+    for (rank, &(n, at, why, span_why)) in top.iter().take(12).enumerate() {
         let mut code = [0u8; 15];
         let len = read(at, &mut code);
         let hex: String = code[..len].iter().map(|b| format!("{b:02x}")).collect();
         tracing::info!(
-            "arena hooks refused place rank={} faults_frame={:.1} why={} bytes={}",
+            "arena hooks refused place rank={} faults_frame={:.1} why={} span={} bytes={}",
             rank + 1,
             n as f64 / frames,
             NAMES.get(usize::from(why).wrapping_sub(1)).copied().unwrap_or("?"),
+            SPAN_NAMES.get(usize::from(span_why).wrapping_sub(1)).copied().unwrap_or("-"),
             hex
         );
     }
@@ -1147,11 +1158,17 @@ fn prepare(at: usize, taken: &[usize]) -> Result<Ready, Refusal> {
     Ok(Ready { place: None, at, len, old, stub: place, cave, span: false })
 }
 
+thread_local! {
+    /// Why [`prepare_span`] last refused a span on this thread (for the place's record).
+    static SPAN_WHY: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
 /// A store too short for a jump, with no padding in reach: the span of it
 /// and the instructions after it (`super::spans`), its stub written.
 fn prepare_span(at: usize, code: &[u8]) -> Result<Ready, Refusal> {
     use super::spans::Why;
     let span = super::spans::find(at, code).map_err(|why| {
+        SPAN_WHY.set(why as u8 + 1);
         count(
             match why {
                 Why::Decode => SPAN_DECODE,
@@ -1341,6 +1358,7 @@ fn patch_queued() {
             }
             Err(why) => {
                 p.why.store(why as u8 + 1, Relaxed);
+                p.span_why.store(SPAN_WHY.take(), Relaxed);
                 p.state.store(REFUSED, Release);
                 count(if why == Refusal::Room { REFUSED_ROOM } else { REFUSED_FORM }, 1);
             }
@@ -1403,6 +1421,14 @@ pub(crate) fn runs(lines: &[u64; WORDS]) -> Vec<(usize, usize)> {
     out
 }
 
+/// Whether the hooks' lines are told on the `victory-wide` helpers too
+/// (`VICTORY_ARENA_HOOK_WIDE=1`, off by default): the sweep is on the
+/// submitting thread, which the frame waits for.
+fn wide_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ARENA_HOOK_WIDE"))
+}
+
 /// At a submission, before the arena's sweep (`crate::arena::mirror`'s
 /// `sweep`): queued places patched, and the lines the stubs noted told.
 pub(crate) fn sweep() {
@@ -1426,6 +1452,52 @@ pub(crate) fn sweep() {
         tell_ns += at.elapsed().as_nanos() as u64;
     };
     let pending = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+    if wide_on() {
+        // The slots' lines taken here, then told on the helpers too: each
+        // block's telling is apart from the others' (the arena's notices are
+        // made from any thread, the title's writers' included).
+        let mut work: Vec<(Option<&[usize]>, usize, [u64; WORDS])> =
+            pending.iter().map(|(views, taken)| (Some(&views[..]), 0, *taken)).collect();
+        for slot in &t.slots[1..USED.load(Acquire) as usize] {
+            if slot.lines.iter().all(|w| w.load(Relaxed) == 0) {
+                continue;
+            }
+            work.push((None, slot.block.load(Relaxed), take_lines(slot)));
+        }
+        let sums: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+        crate::shadow::wide_each_scoped(work.len(), 8, &|lo, hi| {
+            let (mut n, mut b, mut tn, mut vn) = (0u64, 0u64, 0u64, 0u64);
+            for (views, block, taken) in &work[lo..hi] {
+                let at = std::time::Instant::now();
+                let found;
+                let views = match views {
+                    Some(v) => *v,
+                    None => {
+                        found = crate::inplace::pages_of(block * BLOCK);
+                        vn += at.elapsed().as_nanos() as u64;
+                        &found[..]
+                    }
+                };
+                if views.is_empty() {
+                    continue;
+                }
+                let at = std::time::Instant::now();
+                n += taken.iter().map(|w| u64::from(w.count_ones())).sum::<u64>();
+                b += crate::watch::hooked_lines(views, taken);
+                tn += at.elapsed().as_nanos() as u64;
+            }
+            for (sum, v) in sums.iter().zip([n, b, tn, vn]) {
+                sum.fetch_add(v, Relaxed);
+            }
+        });
+        count(LINES, sums[0].load(Relaxed));
+        count(BYTES, sums[1].load(Relaxed));
+        count(SWEEP_US, began.elapsed().as_micros() as u64);
+        count(SWEEP_TELL_US, sums[2].load(Relaxed) / 1000);
+        count(SWEEP_VIEWS_US, sums[3].load(Relaxed) / 1000);
+        count(SWEEPS, 1);
+        return;
+    }
     for (views, taken) in &pending {
         tell(views, taken);
     }
