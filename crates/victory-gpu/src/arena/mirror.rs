@@ -1091,7 +1091,7 @@ fn map_region(device: &ID3D12Device, queue: &ID3D12CommandQueue, made: &Made, mu
             .filter_map(|(p, n)| match n {
                 Some(n) => {
                     let old = made.home[p.0 as usize].swap(n + 1, Relaxed);
-                    showing_moved(old, n + 1);
+                    showing_moved(p.0, old, n + 1);
                     Some(p)
                 }
                 None => {
@@ -1190,7 +1190,7 @@ fn unmap_tiles(queue: &ID3D12CommandQueue, made: &Made, mut tiles: Vec<u32>) {
     let mut runs: Vec<(u32, u32)> = Vec::new();
     for &tile in &tiles {
         if let Some(h) = made.home.get(tile as usize) {
-            showing_moved(h.swap(0, Relaxed), 0);
+            showing_moved(tile, h.swap(0, Relaxed), 0);
         }
         match runs.last_mut() {
             Some(last) if last.0 + last.1 == tile && !(tile as usize).is_multiple_of(WINDOW_TILES) => last.1 += 1,
@@ -1358,35 +1358,41 @@ pub(crate) fn placed_gone(start: u64, len: u64) {
     }
 }
 
-/// The homes journal (`super::evict`'s [`super::evict::unshown_on`]): for
-/// each home (its number), how many of the mirror's tiles show it, which is
-/// how many arena addresses the title shows its page at; and the homes whose
-/// count went to 0, with the frame it did. Kept where a tile's home is
-/// noted or forgotten ([`map_region`], [`unmap_tiles`]), both on the
-/// submitting thread, so it is exactly the tiles' `home` books counted.
+/// The homes journal (with homes given back, `super::evict::on`): for each
+/// home (its number), the mirror's tiles that show it, which are the arena
+/// addresses the title shows its page at; and, with
+/// [`super::evict::unshown_on`], the homes whose last tile went, with the
+/// frame it did. Kept where a tile's home is noted or forgotten
+/// ([`map_region`], [`unmap_tiles`]), both on the submitting thread, so it is
+/// exactly the tiles' `home` books by home: the eviction's looks read it
+/// ([`tiles_by_home`]) instead of going over every tile of the arena.
 struct Showing {
-    tiles: std::collections::HashMap<u32, u32>,
+    tiles: std::collections::HashMap<u32, Vec<u32>>,
     unshown: Vec<(u32, u32)>,
 }
 static SHOWING: Mutex<Option<Showing>> = Mutex::new(None);
 
-/// A tile's home went from `old` to `new` (home numbers plus one, 0: none).
-fn showing_moved(old: u32, new: u32) {
-    if old == new || !super::evict::unshown_on() {
+/// Tile `tile`'s home went from `old` to `new` (home numbers plus one, 0: none).
+fn showing_moved(tile: u32, old: u32, new: u32) {
+    if old == new || !super::evict::on() {
         return;
     }
     let mut guard = SHOWING.lock().unwrap_or_else(|e| e.into_inner());
     let s = guard.get_or_insert_with(|| Showing { tiles: std::collections::HashMap::new(), unshown: Vec::new() });
     if new != 0 {
-        *s.tiles.entry(new - 1).or_default() += 1;
+        s.tiles.entry(new - 1).or_default().push(tile);
     }
     if old != 0
-        && let Some(n) = s.tiles.get_mut(&(old - 1))
+        && let Some(list) = s.tiles.get_mut(&(old - 1))
     {
-        *n -= 1;
-        if *n == 0 {
+        if let Some(i) = list.iter().position(|&t| t == tile) {
+            list.swap_remove(i);
+        }
+        if list.is_empty() {
             s.tiles.remove(&(old - 1));
-            s.unshown.push((old - 1, super::evict::now()));
+            if super::evict::unshown_on() {
+                s.unshown.push((old - 1, super::evict::now()));
+            }
         }
     }
 }
@@ -1440,23 +1446,26 @@ pub(super) fn showing_state() -> (usize, usize) {
     SHOWING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or((0, 0), |s| (s.tiles.len(), s.unshown.len()))
 }
 
-/// Every tile of the arena mapped to a home, by home number: the last frame
-/// any of them was used, and the tiles (`super::homes`' `give_back`).
-pub(super) fn tiles_by_home() -> std::collections::HashMap<u32, (u32, Vec<u32>)> {
-    let mut by = std::collections::HashMap::<u32, (u32, Vec<u32>)>::new();
-    let Some(made) = MADE.get().and_then(Option::as_ref) else {
-        return by;
-    };
-    for (tile, (home, used)) in made.home.iter().zip(made.used.iter()).enumerate() {
-        let home = home.load(Relaxed);
-        if home == 0 {
-            continue;
-        }
-        let entry = by.entry(home - 1).or_default();
-        entry.0 = entry.0.max(used.load(Relaxed));
-        entry.1.push(tile as u32);
+/// Every tile of the arena mapped to a home, by home number, read in place
+/// from the homes journal ([`Showing`]) while this is held: for a home, the
+/// last frame any of its tiles was used, and the tiles (`super::homes`'
+/// `give_back`). Held on the submitting thread, where the journal changes.
+pub(super) struct HomesTiles {
+    guard: std::sync::MutexGuard<'static, Option<Showing>>,
+    made: Option<&'static Made>,
+}
+
+impl HomesTiles {
+    pub(super) fn get(&self, home: &u32) -> Option<(u32, &[u32])> {
+        let made = self.made?;
+        let tiles = self.guard.as_ref()?.tiles.get(home)?;
+        let last = tiles.iter().map(|&t| made.used.get(t as usize).map_or(0, |u| u.load(Relaxed))).max().unwrap_or(0);
+        Some((last, &tiles[..]))
     }
-    by
+}
+
+pub(super) fn tiles_by_home() -> HomesTiles {
+    HomesTiles { guard: SHOWING.lock().unwrap_or_else(|e| e.into_inner()), made: MADE.get().and_then(Option::as_ref) }
 }
 
 /// `tiles` are taken out of the mirror's (homes given back): no longer

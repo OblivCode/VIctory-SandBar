@@ -1480,6 +1480,7 @@ pub(super) fn give_back(want: usize, frames: u32, fence: u64, unbound: u32) -> V
     if want == 0 && unbound == 0 && homes.held.iter().all(|h| h.1 != 0) {
         return Vec::new();
     }
+    let started = std::time::Instant::now();
     let now = super::evict::now();
     let tiles = super::mirror::tiles_by_home();
     if want != 0 || unbound != 0 {
@@ -1499,6 +1500,7 @@ pub(super) fn give_back(want: usize, frames: u32, fence: u64, unbound: u32) -> V
         }
         idle.sort_by_key(|&(heap, last, _, _, _)| (busy[heap as usize], last));
         idle.truncate(want);
+        let picked = std::time::Instant::now();
         // [`super::evict::unbound_on`]: homes whose tiles no title buffer,
         // view or texture stands over, unused for `unbound` frames, whatever
         // the card's memory.
@@ -1520,6 +1522,8 @@ pub(super) fn give_back(want: usize, frames: u32, fence: u64, unbound: u32) -> V
             super::evict::counted(super::evict::UNBOUND_FOUND, free.len() as u64);
             idle.extend(free);
         }
+        super::evict::counted(super::evict::LOOK_UNBOUND_US, picked.elapsed().as_micros() as u64);
+        super::evict::counted(super::evict::LOOK_PICK_US, picked.duration_since(started).as_micros() as u64);
         // Out of the mirror's tiles first; then, after them, their uses
         // looked at again (a use in between finds them out and makes them
         // again, or is seen here).
@@ -1533,7 +1537,7 @@ pub(super) fn give_back(want: usize, frames: u32, fence: u64, unbound: u32) -> V
         for (_, _, key, cut, unbound_one) in idle {
             let home = homes.of[&key];
             let n = index(home.heap, home.page);
-            let t = tiles.get(&n).map_or(&[][..], |t| &t.1[..]);
+            let t = tiles.get(&n).map_or(&[][..], |t| t.1);
             if super::mirror::used_since(t, cut) || (unbound_one && t.iter().any(|&tile| super::mirror::bound(tile))) {
                 super::mirror::recommit(t);
                 super::evict::counted(super::evict::KEPT, 1);
