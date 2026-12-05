@@ -225,6 +225,12 @@ const SETTINGS: &[(&str, &str)] = &[
     // refresh never copies. ~2,000 steps a frame fewer through the flushes
     // (2026-12-05, RTX 3080, Series S, prison save); the picture as before.
     ("VICTORY_PLACED_NO_REFRESH", "1"),
+    // The lead of the 185 MiB reservation (before the front) read by the card
+    // in place, from a cached heap of ours at the title's address, as the back
+    // is: CPU copies out of it 10,996 to 32 a frame (2.25 to 0.22 ms; city
+    // save, RTX 3080, Series S, RT on, 2026-12-05); the picture as before.
+    // The reservation is the same size on both profiles.
+    ("VICTORY_POOL_LEAD_IN_PLACE", "1"),
     // The title's 1277 MiB pool mirrored on the card: one sweep and upload a
     // submission, shader writes landed by a compare on the card
     // (arena/mirror.rs). Some faces still load gray with it.
@@ -800,6 +806,15 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         // GPU pool is 2199 MiB, not the Series S's 1277; the 185 MiB split
         // reservation (VICTORY_CARD_POOLS) is the same size on both.
         set("VICTORY_POOL_MIRROR", "2199");
+    } else {
+        // The Series S profile's second write-combined pool (1795 MiB, asked
+        // for as 0x703b0000; Series X asks for 2414 MiB, 3679 at 4K) whole in
+        // the card's memory, its stores the upload: no watch, guards or
+        // refreshes (~420 refreshes, 14.5 ms a frame gone; +0.7 GB of the
+        // card's memory; city save, RTX 3080, RT on, 2026-12-05). Not on the
+        // Series X profile, whose pool would add 2.4-3.7 GB to a card that
+        // profile already fills.
+        set("VICTORY_CARD_WC_POOL", "1795");
     }
     let (mut dlss_on, mut framegen_x) = (false, None);
     if pc_fsr {
@@ -2628,6 +2643,7 @@ VICTORY_MENU_ULTRA=1
                 ("VICTORY_LAND_IN_PLACE", "2"),
                 ("VICTORY_POOL_BACK_IN_PLACE", "1"),
                 ("VICTORY_PLACED_NO_REFRESH", "1"),
+                ("VICTORY_POOL_LEAD_IN_PLACE", "1"),
                 ("VICTORY_POOL_MIRROR_TEXTURES", "1"),
                 ("VICTORY_POOL_BACK", "0"),
                 ("VICTORY_POOL_COHERENT", "1"),
@@ -2645,6 +2661,9 @@ VICTORY_MENU_ULTRA=1
                 assert_eq!(s.get(k).map(String::as_str), Some(v), "{profile}: {k}");
             }
             assert!(s.contains_key("VICTORY_POOL_MIRROR"), "{profile}");
+            // (The second write-combined pool whole on the card: Series S's size only.)
+            let wc_pool = s.get("VICTORY_CARD_WC_POOL").map(String::as_str);
+            assert_eq!(wc_pool, (profile == "Series S").then_some("1795"), "{profile}");
         }
     }
 
