@@ -515,11 +515,13 @@ struct Place {
     span_why: AtomicU8,
     /// Guard faults since the last line, once refused (the census of what is left).
     faults: AtomicU64,
+    /// Guard faults once refused, since the start (`super::int3probe`).
+    all_faults: AtomicU64,
 }
 
 const PLACES: usize = 4096;
 static PLACE: [Place; PLACES] = [const {
-    Place { at: AtomicUsize::new(0), count: AtomicU32::new(0), since: AtomicU32::new(0), state: AtomicU8::new(SEEN), tries: AtomicU8::new(0), why: AtomicU8::new(0), span_why: AtomicU8::new(0), faults: AtomicU64::new(0) }
+    Place { at: AtomicUsize::new(0), count: AtomicU32::new(0), since: AtomicU32::new(0), state: AtomicU8::new(SEEN), tries: AtomicU8::new(0), why: AtomicU8::new(0), span_why: AtomicU8::new(0), faults: AtomicU64::new(0), all_faults: AtomicU64::new(0) }
 }; PLACES];
 /// Places queued and not yet tried.
 static QUEUED_NOW: AtomicU32 = AtomicU32::new(0);
@@ -567,6 +569,16 @@ fn refused_census(frames: f64) {
             hex
         );
     }
+}
+
+/// The refused places and their guard faults since the start: the
+/// instruction's address and its count of them (`super::int3probe`).
+pub(super) fn refused_all() -> Vec<(usize, &'static AtomicU64)> {
+    PLACE
+        .iter()
+        .filter(|p| p.state.load(Relaxed) == REFUSED && p.at.load(Relaxed) != 0)
+        .map(|p| (p.at.load(Relaxed), &p.all_faults))
+        .collect()
 }
 
 /// A guard fault on an aliased arena page not given to [`fault`]: by a
@@ -631,6 +643,7 @@ pub(crate) fn fault(rip: usize, at: usize) {
         _ => {
             count(F_REFUSED, 1);
             p.faults.fetch_add(1, Relaxed);
+            p.all_faults.fetch_add(1, Relaxed);
             return;
         }
     }
@@ -1549,6 +1562,7 @@ pub(crate) fn sweep() {
     if on() {
         patch_queued();
     }
+    super::int3probe::tick();
     super::pagecensus::note_hot();
     let Some(t) = tables() else {
         return;

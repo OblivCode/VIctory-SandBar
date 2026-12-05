@@ -33,6 +33,7 @@
 pub(crate) mod evict;
 pub(crate) mod homes;
 pub(crate) mod hooks;
+pub(crate) mod int3probe;
 pub(crate) mod lines;
 pub(crate) mod mirror;
 pub(crate) mod pagecensus;
