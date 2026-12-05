@@ -136,16 +136,32 @@ if (-not $env:VICTORY_FIDELITYFX_DIR -and (Test-Path -LiteralPath $fx)) { $env:V
 $victory = Join-Path $repo "target\$Build\victory.exe"
 # The release zip's victory.exe, beside this folder, where nothing is built.
 if (-not (Test-Path $victory) -and (Test-Path (Join-Path $repo 'victory.exe'))) { $victory = Join-Path $repo 'victory.exe' }
-if (-not (Test-Path $victory)) {
-    # Not built yet: built here, once.
-    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Write-Host "No $victory, and no cargo to build it with: install Rust (README), then start this again."; exit 1 }
-    Write-Host 'Building the layer (a few minutes the first time) ...'
-    Push-Location $repo
-    try {
-        if ($Build -eq 'diag') { cargo build --locked --profile diag -p victory --features diagnostics }
-        else { cargo build --release --locked -p victory }
-    } finally { Pop-Location }
-    if (-not (Test-Path $victory)) { Write-Host "The build did not make $victory."; exit 1 }
+# Built here when it is not, and again when the checkout's commit is not the one it was built from (a git pull):
+# the commit of the last build is kept beside it (victory.commit). Edits not committed do not count.
+$stamp = Join-Path (Split-Path $victory -Parent) 'victory.commit'
+$head = ''
+if ((Test-Path (Join-Path $repo '.git')) -and (Get-Command git -ErrorAction SilentlyContinue)) {
+    $head = "$(git -C $repo rev-parse HEAD 2>$null)".Trim()
+}
+$builtFrom = if (Test-Path -LiteralPath $stamp) { (Get-Content -LiteralPath $stamp -Raw).Trim() } else { '' }
+$stale = $head -and (Test-Path $victory) -and $builtFrom -ne $head -and $victory -like (Join-Path $repo 'target\*')
+if (-not (Test-Path $victory) -or $stale) {
+    $have = Test-Path $victory
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        if (-not $have) { Write-Host "No $victory, and no cargo to build it with: install Rust (README), then start this again."; exit 1 }
+        Write-Host "victory.exe was built from another commit, and there is no cargo to build it again: starting it as it is."
+    } else {
+        Write-Host $(if ($have) { "Building the layer again: the checkout is at $($head.Substring(0, 8)), victory.exe was built from $(if ($builtFrom) { $builtFrom.Substring(0, [Math]::Min(8, $builtFrom.Length)) } else { 'an unknown commit' }) ..." } else { 'Building the layer (a few minutes the first time) ...' })
+        Push-Location $repo
+        try {
+            if ($Build -eq 'diag') { cargo build --locked --profile diag -p victory --features diagnostics }
+            else { cargo build --release --locked -p victory }
+            $built = $LASTEXITCODE -eq 0
+        } finally { Pop-Location }
+        if (-not (Test-Path $victory)) { Write-Host "The build did not make $victory."; exit 1 }
+        if ($built -and $head) { Set-Content -LiteralPath $stamp -Value $head -Encoding ASCII }
+        elseif (-not $built) { Write-Host 'The build failed (see above): starting the victory.exe built before.' }
+    }
 }
 # sandbar-settings.txt: F1's file. A line of it, or '' (the last one wins, as victory.exe play reads it).
 function Get-SettingsLine([string]$Name) {
