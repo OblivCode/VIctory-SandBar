@@ -245,6 +245,19 @@ fn locked(lock: &str, root: &str) -> String {
         .collect()
 }
 
+/// A repository's name from its URL (`https://host/owner/Name.git`, `git@host:owner/Name`, a
+/// folder): the last part, without `.git`. `None` for no name (an unknown remote answers its own
+/// name, as `origin`, which is no URL and is left out too).
+fn repo_name(url: &str) -> Option<String> {
+    let url = url.trim().trim_end_matches('/');
+    if !url.contains(['/', '\\', ':']) {
+        return None;
+    }
+    let last = url.rsplit(['/', '\\', ':']).next()?;
+    let name = last.strip_suffix(".git").unwrap_or(last);
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
 fn main() {
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let crates = here.join("..");
@@ -314,5 +327,17 @@ fn main() {
         }
     });
     println!("cargo:rustc-env=VICTORY_BUILD={build}");
+    // The repository the F3 panel names: `VICTORY_REPO_NAME` when set, else the last part of the
+    // URL of the remote this checkout follows (origin where it follows none), else this fork's.
+    println!("cargo:rerun-if-env-changed=VICTORY_REPO_NAME");
+    if let Some(p) = git(&["rev-parse", "--path-format=absolute", "--git-path", "config"]) {
+        println!("cargo:rerun-if-changed={p}");
+    }
+    let repo = std::env::var("VICTORY_REPO_NAME").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| {
+        git(&["ls-remote", "--get-url"])
+            .and_then(|url| repo_name(&url))
+            .unwrap_or_else(|| "VIctory-SandBar".to_owned())
+    });
+    println!("cargo:rustc-env=VICTORY_REPO={repo}");
     println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.finalize().to_hex());
 }

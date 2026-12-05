@@ -136,7 +136,7 @@ enum Kind {
 /// The stats panel's width at 100%, and the most rows it shows (every part on): rows of a
 /// name and a number, rows of smaller text, and lines between parts.
 const STATS_WIDTH: u32 = 264;
-const STATS_MOST: (u32, u32, u32) = (22, 6, 7);
+const STATS_MOST: (u32, u32, u32) = (23, 6, 7);
 
 /// The biggest picture of a box of `kind` at `pct` percent, in pixels: its buffers are that
 /// big, and what is drawn of it may be less high.
@@ -390,7 +390,12 @@ fn rows(n: &Numbers, parts: Parts) -> Vec<StatRow> {
         ]);
     }
     if parts.game {
-        groups.push(vec![metric("CONSOLE", n.console.to_owned(), theme::TEXT), metric("BUILD", n.build.to_uppercase().chars().take(28).collect(), theme::MUTED)]);
+        groups.push(vec![
+            metric("CONSOLE", n.console.to_owned(), theme::TEXT),
+            metric("BUILD", n.build.to_uppercase().chars().take(28).collect(), theme::MUTED),
+            // The repository it was built from (build.rs: VICTORY_REPO_NAME, else the followed remote's).
+            metric("REPO", env!("VICTORY_REPO").to_uppercase().chars().take(28).collect(), theme::MUTED),
+        ]);
     }
     if parts.picture {
         let mut group = Vec::new();
@@ -1590,7 +1595,7 @@ mod tests {
         };
         assert!(labels(NONE).is_empty());
         assert_eq!(labels(Parts { fps: true, ..NONE }), ["FPS", "FRAME", "1% LOW", "LONGEST", "HITCHES"]);
-        assert_eq!(labels(Parts { game: true, ..NONE }), ["CONSOLE", "BUILD"]);
+        assert_eq!(labels(Parts { game: true, ..NONE }), ["CONSOLE", "BUILD", "REPO"]);
         assert_eq!(labels(Parts { picture: true, ..NONE }), ["SCENE", "OUTPUT", "DLSS", "FRAME GEN 6X", "RAY TRACING"]);
         assert_eq!(labels(Parts { gpu: true, ..NONE }), ["GPU BUSY", "WAITS FOR GPU", "DRAWS", "DROPPED"]);
         assert_eq!(labels(Parts { memory: true, ..NONE }), ["GAME RAM", "VRAM", "SHARED"]);
