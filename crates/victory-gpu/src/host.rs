@@ -4823,6 +4823,10 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// With [`placed_no_refresh`]: the copies placed in the card's memory
+    /// the list uses, by address, held until it is reset instead of by a
+    /// refresh step each (a refresh of one never copies).
+    placed_held: std::collections::HashMap<usize, std::sync::Arc<crate::shadow::Shadow>, std::hash::BuildHasherDefault<AddressHash>>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -4942,6 +4946,7 @@ impl Deferred {
         self.kept.trim();
         self.bound.trim();
         self.refreshed.trim();
+        self.placed_held.trim();
         self.gpu_written.trim();
         self.filled.trim();
         self.constants.trim();
@@ -12922,6 +12927,15 @@ impl HostList {
     ) {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        #[cfg(windows)]
+        if placed_no_refresh() && shadow.in_place() && {
+            let (start, len) = shadow.span();
+            crate::cardpool::in_front(start, len)
+        } {
+            PLACED_HELD.fetch_add(1, Ordering::Relaxed);
+            deferred.placed_held.entry(key.0).or_insert_with(|| shadow.clone());
+            return;
+        }
         if deferred.refreshed.insert(key) {
             deferred
                 .copies
@@ -13867,6 +13881,20 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
 /// heaps' records with the slots after it (15), the lists sent (5).
 static SEND_SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
+/// Whether a list holds the copies placed in the card's memory it uses
+/// (`crate::cardpool`'s front and whole allocations) without a refresh step
+/// for each (`VICTORY_PLACED_NO_REFRESH=1`; a `victory play` default). Such a copy is
+/// the title's memory itself: its refresh never copies, but each still went
+/// through the flushes (16,209 refreshes a frame, 15,996 copying nothing,
+/// 6.9 ms on the submitting thread; prison save, RTX 3080, Series S).
+fn placed_no_refresh() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_NO_REFRESH"))
+}
+
+/// Since the last frame-rate line: uses held by [`placed_no_refresh`].
+static PLACED_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Since the last frame-rate line: flushes of refreshes, their refreshes,
 /// those known to copy nothing, and those done on several threads.
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -14024,6 +14052,12 @@ fn submit_split_line(frames: f64) {
         ms[14],
         ms[15],
     );
+    let held = PLACED_HELD.swap(0, Ordering::Relaxed) as f64 / frames;
+    if held > 0.0 {
+        tracing::info!(
+            "uses of copies placed in the card's memory held by their lists without a refresh step, per frame              (VICTORY_PLACED_NO_REFRESH=1): {held:.0}"
+        );
+    }
     let [begun, made_again, more] = [0, 1, 2].map(|i| ASKED_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if begun > 0.0 {
         tracing::info!(

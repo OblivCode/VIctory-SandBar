@@ -220,6 +220,11 @@ const SETTINGS: &[(&str, &str)] = &[
     // back -2.5 ms, VRAM -161 MB; hardware RT on 19.0 -> 20.8 fps,
     // preparing -6 ms, VRAM -264 MB; the picture as before.
     ("VICTORY_POOL_BACK_IN_PLACE", "1"),
+    // Copies placed in the card's memory (the card pools' front and whole
+    // allocations) are held by their lists without a refresh step each: their
+    // refresh never copies. ~2,000 steps a frame fewer through the flushes
+    // (2026-12-05, RTX 3080, Series S, prison save); the picture as before.
+    ("VICTORY_PLACED_NO_REFRESH", "1"),
     // The title's 1277 MiB pool mirrored on the card: one sweep and upload a
     // submission, shader writes landed by a compare on the card
     // (arena/mirror.rs). Some faces still load gray with it.
@@ -2622,6 +2627,7 @@ VICTORY_MENU_ULTRA=1
                 ("VICTORY_ARENA_UPLOAD", "1"),
                 ("VICTORY_LAND_IN_PLACE", "2"),
                 ("VICTORY_POOL_BACK_IN_PLACE", "1"),
+                ("VICTORY_PLACED_NO_REFRESH", "1"),
                 ("VICTORY_POOL_MIRROR_TEXTURES", "1"),
                 ("VICTORY_POOL_BACK", "0"),
                 ("VICTORY_POOL_COHERENT", "1"),
