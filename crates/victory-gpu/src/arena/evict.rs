@@ -87,7 +87,7 @@ pub(super) const EARLY: u32 = 300;
 /// the start or not at all.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| budget_on() || unshown_on())
+    *ON.get_or_init(|| budget_on() || unshown_on() || unbound_on())
 }
 
 /// Whether homes are given back when the card's memory runs short
@@ -146,6 +146,36 @@ pub(crate) fn unshown_on() -> bool {
     })
 }
 
+/// Whether a home whose tiles no title buffer, view or texture stands over
+/// is given back once unused for `VICTORY_HOMES_UNBOUND_FRAMES` (8, at least
+/// 4) frames, at each look (every [`EVERY`] frames), whatever the card's
+/// memory (`VICTORY_HOMES_UNBOUND=1`, with `VICTORY_PAGES_ON_CARD=1`; off by
+/// default). A page the title still shows but reads through nothing of ours
+/// (`super::mirror`'s `Over`: placed buffers and views, textures detiled from
+/// the mirror, counted while they stand). Only what reads the arena by
+/// address alone (ray tracing's records, indirect arguments) can still read
+/// it: the blind spot the frames above cover in part, as with
+/// `VICTORY_HOMES_EVICT`.
+pub(crate) fn unbound_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = super::homes::asked() && crate::asked_for!("VICTORY_HOMES_UNBOUND");
+        if on {
+            tracing::info!(
+                frames = unbound_frames(),
+                "pages on the card: a home no title buffer, view or texture stands over is given back once unused for a few frames (VICTORY_HOMES_UNBOUND=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Frames an unbound home must go unused (`VICTORY_HOMES_UNBOUND_FRAMES`, 8).
+fn unbound_frames() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| (number("VICTORY_HOMES_UNBOUND_FRAMES", 8).min(u32::MAX as u64 / 2) as u32).max(4))
+}
+
 /// Frames a home must go unshown and untouched (`VICTORY_HOMES_UNSHOWN_FRAMES`, 4).
 pub(super) fn unshown_frames() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
@@ -199,8 +229,9 @@ pub(super) fn now() -> u32 {
 /// within [`EARLY`] frames, given back and found used again in the last
 /// look (left), heaps released, pages pinned, tiles mapped to nothing,
 /// microseconds of the passes, passes; given back unshown
-/// ([`unshown_on`]), unshown but touched lately and kept.
-pub(super) static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// ([`unshown_on`]), unshown but touched lately and kept; given back
+/// unbound ([`unbound_on`]), found unbound in the looks.
+pub(super) static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 pub(super) const EVICTED: usize = 0;
 pub(super) const GONE: usize = 1;
 pub(super) const MISSES: usize = 2;
@@ -213,6 +244,10 @@ pub(super) const PASS_US: usize = 8;
 pub(super) const PASSES: usize = 9;
 pub(super) const UNSHOWN: usize = 10;
 pub(super) const UNSHOWN_KEPT: usize = 11;
+pub(super) const UNBOUND: usize = 12;
+pub(super) const UNBOUND_FOUND: usize = 13;
+/// Homes a look gives back unbound at most.
+pub(super) const UNBOUND_MOST: usize = 4096;
 
 pub(super) fn counted(what: usize, n: u64) {
     COUNTS[what].fetch_add(n, Relaxed);
@@ -247,16 +282,22 @@ pub(super) fn tick(fence: u64) -> Vec<u32> {
         let kept = super::homes::give_back_unshown(&super::mirror::take_unshown(unshown_frames()), unshown_frames(), fence);
         super::mirror::unshown_again(&kept);
     }
-    if budget_on() && frame >= NEXT.load(Relaxed) {
+    let mut unbound = 0;
+    if (budget_on() || unbound_on()) && frame >= NEXT.load(Relaxed) {
         NEXT.store(frame + EVERY, Relaxed);
-        memory = card_memory();
-        if let Some((budget, in_use)) = memory {
-            want = wanted(budget, in_use, super::homes::spare_bytes(), margin(), most());
+        if budget_on() {
+            memory = card_memory();
+            if let Some((budget, in_use)) = memory {
+                want = wanted(budget, in_use, super::homes::spare_bytes(), margin(), most());
+            }
+        }
+        if unbound_on() {
+            unbound = unbound_frames();
         }
     }
     let started = std::time::Instant::now();
-    let nulls = super::homes::give_back(want, frames(), fence);
-    if want != 0 {
+    let nulls = super::homes::give_back(want, frames(), fence, unbound);
+    if want != 0 || unbound != 0 {
         counted(PASS_US, started.elapsed().as_micros() as u64);
         counted(PASSES, 1);
     }
@@ -279,7 +320,7 @@ fn line(memory: Option<(u64, u64)>) {
     LAST.store(now, Relaxed);
     let frame = crate::frame::current();
     let frames = frame.saturating_sub(FRAME.swap(frame, Relaxed)).max(1) as f64;
-    let c: [u64; 12] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+    let c: [u64; 14] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     let per = |n: u64| n as f64 / frames;
     let memory = memory.or_else(card_memory).map_or_else(
         || "unknown".to_owned(),
@@ -296,7 +337,7 @@ fn line(memory: Option<(u64, u64)>) {
     tracing::info!(
         "homes given back (VICTORY_HOMES_EVICT_STATS) over {frames:.0} frames: {}; a frame: {:.1} given back unused, {:.1} with their section, {:.1} made again \
          ({:.1} within {EARLY} frames of going: too early), {:.2} found used at the last check and kept, {:.2} heaps released, {:.1} pages pinned (the card writes them), \
-         {:.1} tiles mapped to nothing; looks {} taking {:.2} ms each; unshown (VICTORY_HOMES_UNSHOWN): {:.1} given back, {:.1} touched lately and kept,          journal {:?} (homes shown, waiting); the card's own memory: {memory}",
+         {:.1} tiles mapped to nothing; looks {} taking {:.2} ms each; unshown (VICTORY_HOMES_UNSHOWN): {:.1} given back, {:.1} touched lately and kept,          journal {:?} (homes shown, waiting); unbound (VICTORY_HOMES_UNBOUND): {:.1} given back, {:.1} found; the card's own memory: {memory}",
         super::homes::evict_state(),
         per(c[EVICTED]),
         per(c[GONE]),
@@ -311,6 +352,8 @@ fn line(memory: Option<(u64, u64)>) {
         per(c[UNSHOWN]),
         per(c[UNSHOWN_KEPT]),
         super::mirror::showing_state(),
+        per(c[UNBOUND]),
+        per(c[UNBOUND_FOUND]),
     );
 }
 

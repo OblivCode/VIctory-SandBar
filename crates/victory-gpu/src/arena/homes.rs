@@ -1475,40 +1475,66 @@ pub(super) fn free_held() {
 /// (these, and those whose section went) has its tiles named, to be mapped
 /// to nothing in front of this submission, and is held until the host
 /// fence passes `fence`, its value signalled last (and one more).
-pub(super) fn give_back(want: usize, frames: u32, fence: u64) -> Vec<u32> {
+pub(super) fn give_back(want: usize, frames: u32, fence: u64, unbound: u32) -> Vec<u32> {
     let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
-    if want == 0 && homes.held.iter().all(|h| h.1 != 0) {
+    if want == 0 && unbound == 0 && homes.held.iter().all(|h| h.1 != 0) {
         return Vec::new();
     }
     let now = super::evict::now();
     let tiles = super::mirror::tiles_by_home();
-    if want != 0 {
+    if want != 0 || unbound != 0 {
         let cutoff = now.saturating_sub(frames);
         let last = |home: &Home| tiles.get(&index(home.heap, home.page)).map_or(home.touched, |t| t.0.max(home.touched));
-        let mut idle: Vec<(u32, u32, (usize, u64))> =
-            homes.of.iter().filter(|(_, h)| !h.pinned && last(h) <= cutoff).map(|(k, h)| (h.heap, last(h), *k)).collect();
-        // Homes in use by heap, less the idle ones: the heaps that would empty.
+        // `(heap, last use, page, the cutoff it is judged by, whether unbound)`.
+        let mut idle: Vec<(u32, u32, (usize, u64), u32, bool)> = if want != 0 {
+            homes.of.iter().filter(|(_, h)| !h.pinned && last(h) <= cutoff).map(|(k, h)| (h.heap, last(h), *k, cutoff, false)).collect()
+        } else {
+            Vec::new()
+        };
+        // Homes given out first from the heaps with the fewest homes in use,
+        // less the idle ones: the heaps that would empty.
         let mut busy: Vec<i64> = homes.heaps.iter().map(|h| h.as_ref().map_or(0, |h| h.live as i64)).collect();
         for &(heap, ..) in &idle {
             busy[heap as usize] -= 1;
         }
-        idle.sort_by_key(|&(heap, last, _)| (busy[heap as usize], last));
+        idle.sort_by_key(|&(heap, last, _, _, _)| (busy[heap as usize], last));
         idle.truncate(want);
+        // [`super::evict::unbound_on`]: homes whose tiles no title buffer,
+        // view or texture stands over, unused for `unbound` frames, whatever
+        // the card's memory.
+        if unbound != 0 {
+            let ucut = now.saturating_sub(unbound);
+            let taken: std::collections::HashSet<(usize, u64)> = idle.iter().map(|i| i.2).collect();
+            let free = homes
+                .of
+                .iter()
+                .filter(|(k, h)| {
+                    !h.pinned
+                        && !taken.contains(*k)
+                        && last(h) <= ucut
+                        && tiles.get(&index(h.heap, h.page)).is_some_and(|t| t.1.iter().all(|&tile| !super::mirror::bound(tile)))
+                })
+                .map(|(k, h)| (h.heap, last(h), *k, ucut, true))
+                .take(super::evict::UNBOUND_MOST)
+                .collect::<Vec<_>>();
+            super::evict::counted(super::evict::UNBOUND_FOUND, free.len() as u64);
+            idle.extend(free);
+        }
         // Out of the mirror's tiles first; then, after them, their uses
         // looked at again (a use in between finds them out and makes them
         // again, or is seen here).
-        for (_, _, key) in &idle {
+        for (_, _, key, _, _) in &idle {
             let home = homes.of[key];
             if let Some((_, t)) = tiles.get(&index(home.heap, home.page)) {
                 super::mirror::uncommit(t);
             }
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        for (_, _, key) in idle {
+        for (_, _, key, cut, unbound_one) in idle {
             let home = homes.of[&key];
             let n = index(home.heap, home.page);
             let t = tiles.get(&n).map_or(&[][..], |t| &t.1[..]);
-            if super::mirror::used_since(t, cutoff) {
+            if super::mirror::used_since(t, cut) || (unbound_one && t.iter().any(|&tile| super::mirror::bound(tile))) {
                 super::mirror::recommit(t);
                 super::evict::counted(super::evict::KEPT, 1);
                 continue;
@@ -1518,7 +1544,7 @@ pub(super) fn give_back(want: usize, frames: u32, fence: u64) -> Vec<u32> {
             homes.held.push((n, 0, now));
             homes.evicted.insert(key, now);
             COUNTS[GIVEN_BACK].fetch_add(1, Relaxed);
-            super::evict::counted(super::evict::EVICTED, 1);
+            super::evict::counted(if unbound_one { super::evict::UNBOUND } else { super::evict::EVICTED }, 1);
         }
         // Pages given back long ago: their misses are no longer counted.
         let old = super::evict::EARLY.saturating_mul(10);

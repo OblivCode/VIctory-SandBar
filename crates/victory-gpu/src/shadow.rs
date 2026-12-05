@@ -5459,6 +5459,9 @@ impl Drop for Shadow {
             }
             // Never counted with the copies (`Shadow::placed`); counted as directly backed.
             crate::inplace::gone(self.window, self.len);
+            // Over the arena's mirror: its tiles bound once less.
+            #[cfg(windows)]
+            crate::arena::mirror::placed_gone(self.start, self.len);
             crate::residency::direct_freed(self.window, self.len);
             return;
         }

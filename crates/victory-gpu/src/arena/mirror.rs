@@ -200,6 +200,9 @@ struct Made {
     used: Box<[AtomicU32]>,
     home: Box<[AtomicU32]>,
     evicted: Box<[AtomicU64]>,
+    /// With [`super::evict::unbound_on`], per tile: the title's buffers,
+    /// views and textures over it that stand now ([`Over`]).
+    bound: Box<[AtomicU32]>,
 }
 
 /// A window's reserved buffer and its card address.
@@ -366,6 +369,7 @@ fn region(idx: u8, at: usize, len: usize) -> Made {
         used: if idx == 0 && super::evict::on() { (0..tiles).map(|_| AtomicU32::new(0)).collect() } else { Box::new([]) },
         home: if idx == 0 && super::evict::on() { (0..tiles).map(|_| AtomicU32::new(0)).collect() } else { Box::new([]) },
         evicted: if idx == 0 && super::evict::on() { words() } else { Box::new([]) },
+        bound: if idx == 0 && super::evict::unbound_on() { (0..tiles).map(|_| AtomicU32::new(0)).collect() } else { Box::new([]) },
     }
 }
 
@@ -1285,6 +1289,75 @@ pub(crate) fn card_writes(at: usize, len: usize) {
     super::homes::pin(at, len);
 }
 
+/// A title buffer, view or texture over `[at, at + len)` of the arena's
+/// mirror that stands ([`super::evict::unbound_on`]): its tiles are counted
+/// bound while it lives. A tile no one binds can lose its home as soon as it
+/// goes unused for a few frames (`super::homes`' `give_back`), since only
+/// what reads the arena by address alone could still read it.
+pub(crate) struct Over {
+    from: usize,
+    to: usize,
+}
+
+impl Over {
+    /// `None` when not asked for or outside the arena's mirror.
+    pub(crate) fn new(at: u64, len: u64) -> Option<Over> {
+        let made = MADE.get().and_then(Option::as_ref).filter(|m| !m.bound.is_empty())?;
+        let (at, len) = (at as usize, len as usize);
+        if len == 0 || at < made.at || at + len > made.at + made.len {
+            return None;
+        }
+        let (from, to) = ((at - made.at) / TILE, (at + len - made.at).div_ceil(TILE));
+        for tile in from..to {
+            made.bound[tile].fetch_add(1, SeqCst);
+        }
+        Some(Over { from, to })
+    }
+}
+
+impl Drop for Over {
+    fn drop(&mut self) {
+        if let Some(made) = MADE.get().and_then(Option::as_ref) {
+            for tile in self.from..self.to {
+                made.bound[tile].fetch_sub(1, SeqCst);
+            }
+        }
+    }
+}
+
+/// Whether a title buffer, view or texture over tile `tile` stands ([`Over`]).
+pub(super) fn bound(tile: u32) -> bool {
+    MADE.get().and_then(Option::as_ref).and_then(|m| m.bound.get(tile as usize)).is_some_and(|b| b.load(SeqCst) != 0)
+}
+
+/// Buffers and views placed over the mirror ([`placed`]) that stand, by
+/// range: `crate::shadow` drops a placed copy without knowing whose it is,
+/// so [`placed_gone`] finds the [`Over`]s here.
+static PLACED_OVER: Mutex<Option<std::collections::HashMap<(u64, u64), Vec<Over>>>> = Mutex::new(None);
+
+fn placed_made(start: u64, len: u64) {
+    if let Some(over) = Over::new(start, len) {
+        PLACED_OVER.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry((start, len)).or_default().push(over);
+    }
+}
+
+/// A copy placed over `[start, start + len)` was dropped: if it was one of
+/// the mirror's, its tiles are bound once less.
+pub(crate) fn placed_gone(start: u64, len: u64) {
+    if !super::evict::unbound_on() {
+        return;
+    }
+    let mut guard = PLACED_OVER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut()
+        && let Some(list) = map.get_mut(&(start, len))
+    {
+        list.pop();
+        if list.is_empty() {
+            map.remove(&(start, len));
+        }
+    }
+}
+
 /// The homes journal (`super::evict`'s [`super::evict::unshown_on`]): for
 /// each home (its number), how many of the mirror's tiles show it, which is
 /// how many arena addresses the title shows its page at; and the homes whose
@@ -1501,6 +1574,7 @@ fn take(start: u64, len: u64) -> Option<(&'static Window, u64, ID3D12Heap)> {
 /// placed over the mirror (`crate::shadow`'s `Shadow::placed`).
 pub(crate) fn placed(start: u64, len: u64) -> Option<crate::inplace::Placed> {
     let (window, bias, heap) = take(start, len)?;
+    placed_made(start, len);
     COUNTS[BUFFERS].fetch_add(1, Relaxed);
     note_kind(&BUFFER_TILES, start, len);
     note_use(start, len, 0);

@@ -42,6 +42,10 @@ pub(crate) struct Staging {
     base: u64,
     /// Back in the pool with the last list that names it.
     _piece: Option<crate::pool::StagingPiece>,
+    /// Detiled from the arena's mirror: its tiles held bound while it lives
+    /// (`crate::arena::mirror::Over`).
+    #[cfg(windows)]
+    _over: Option<crate::arena::mirror::Over>,
     /// Its bytes.
     #[cfg(feature = "diagnostics")]
     size: u64,
@@ -3798,6 +3802,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         buffer,
         base,
         _piece: piece,
+        #[cfg(windows)]
+        _over: if mirrored { crate::arena::mirror::Over::new(memory as u64, read as u64) } else { None },
         #[cfg(feature = "diagnostics")]
         size: upload_bytes,
         data,
