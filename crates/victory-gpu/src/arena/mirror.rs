@@ -1389,10 +1389,166 @@ impl Showing {
 }
 static SHOWING: Mutex<Option<Showing>> = Mutex::new(None);
 
+/// `VICTORY_HOMES_LIFE=1` (off by default, with homes given back): each
+/// home's life traced: when it was made, the spans the title showed it, the
+/// last frame the card was seen to use one of its tiles (`touch`, what the
+/// submissions name), and at its giving back its age and idle time; logged
+/// with the homes' line (`super::evict`).
+pub(super) fn life_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_HOMES_LIFE"))
+}
+
+/// A home's life so far ([`life_on`]), frames as `super::evict::now`.
+#[derive(Default, Clone, Copy)]
+struct Life {
+    made: u32,
+    /// Shown since (while `tiles` > 0), and the frame it was last unshown (0: never).
+    shown: u32,
+    unshown: u32,
+    tiles: u32,
+    /// The last use of a tile it was shown at, seen when the tile moved on (0: none).
+    used: u32,
+}
+
+/// Buckets of frames: up to 1, 4, 15, 60, 240, 900, 3600, more.
+const LIFE_EDGES: [u32; 7] = [1, 4, 15, 60, 240, 900, 3600];
+const LIFE_BUCKETS: usize = LIFE_EDGES.len() + 1;
+
+#[derive(Default)]
+struct LifeBook {
+    homes: std::collections::HashMap<u32, Life>,
+    /// Since the last line: spans shown (unshown - shown); gaps from unshown
+    /// to shown again; at giving back, age, and frames since the last use
+    /// (the last bucket past the end: never used), by why (0 unshown, 1
+    /// budget, 2 section gone).
+    shown_spans: [u64; LIFE_BUCKETS],
+    reshown: [u64; LIFE_BUCKETS],
+    gone_age: [[u64; LIFE_BUCKETS]; 3],
+    gone_idle: [[u64; LIFE_BUCKETS + 1]; 3],
+}
+
+static LIFE: Mutex<Option<LifeBook>> = Mutex::new(None);
+
+fn life_bucket(frames: u32) -> usize {
+    LIFE_EDGES.iter().position(|&e| frames <= e).unwrap_or(LIFE_EDGES.len())
+}
+
+fn tile_used(tile: u32) -> u32 {
+    MADE.get().and_then(Option::as_ref).and_then(|m| m.used.get(tile as usize)).map_or(0, |u| u.load(Relaxed))
+}
+
+/// [`life_on`]: tile `tile` went from home `old` to `new` (plus one, 0: none).
+fn life_moved(tile: u32, old: u32, new: u32) {
+    let now = super::evict::now();
+    let used = tile_used(tile);
+    let mut g = LIFE.lock().unwrap_or_else(|e| e.into_inner());
+    let book = g.get_or_insert_with(LifeBook::default);
+    if old != 0 {
+        let mut span = None;
+        if let Some(e) = book.homes.get_mut(&(old - 1)) {
+            if used >= e.shown {
+                e.used = e.used.max(used);
+            }
+            e.tiles = e.tiles.saturating_sub(1);
+            if e.tiles == 0 {
+                span = Some(now.wrapping_sub(e.shown));
+                e.unshown = now;
+            }
+        }
+        if let Some(span) = span {
+            book.shown_spans[life_bucket(span)] += 1;
+        }
+    }
+    if new != 0 {
+        let e = book.homes.entry(new - 1).or_insert(Life { made: now, ..Life::default() });
+        let mut gap = None;
+        if e.tiles == 0 {
+            e.shown = now;
+            if e.unshown != 0 {
+                gap = Some(now.wrapping_sub(e.unshown));
+            }
+        }
+        e.tiles += 1;
+        if let Some(gap) = gap {
+            book.reshown[life_bucket(gap)] += 1;
+        }
+    }
+}
+
+/// [`life_on`]: home `n` given back (`why`: 0 unshown, 1 budget, 2 its
+/// section gone), shown at `tiles` now.
+pub(super) fn life_gone(n: u32, why: usize, tiles: &[u32]) {
+    if !life_on() {
+        return;
+    }
+    let now = super::evict::now();
+    let mut g = LIFE.lock().unwrap_or_else(|e| e.into_inner());
+    let book = g.get_or_insert_with(LifeBook::default);
+    let Some(e) = book.homes.remove(&n) else {
+        return;
+    };
+    let used = tiles.iter().map(|&t| tile_used(t)).filter(|&u| u >= e.shown).fold(e.used, u32::max);
+    let why = why.min(2);
+    book.gone_age[why][life_bucket(now.wrapping_sub(e.made))] += 1;
+    book.gone_idle[why][if used == 0 { LIFE_BUCKETS } else { life_bucket(now.wrapping_sub(used)) }] += 1;
+}
+
+/// [`life_on`]: the line, with the homes' line (`super::evict`).
+pub(super) fn life_line() {
+    if !life_on() {
+        return;
+    }
+    let tiles: Vec<(u32, Vec<u32>)> = SHOWING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|s| s.tiles.iter().map(|(&n, t)| (n, t.clone())).collect())
+        .unwrap_or_default();
+    let now = super::evict::now();
+    let mut g = LIFE.lock().unwrap_or_else(|e| e.into_inner());
+    let book = g.get_or_insert_with(LifeBook::default);
+    // The homes shown now: frames since the card last used one of their tiles, and their age.
+    let mut idle = [0u64; LIFE_BUCKETS + 1];
+    let mut age = [0u64; LIFE_BUCKETS];
+    for (n, t) in &tiles {
+        let Some(e) = book.homes.get(n) else {
+            continue;
+        };
+        let used = t.iter().map(|&t| tile_used(t)).filter(|&u| u >= e.shown).fold(e.used, u32::max);
+        idle[if used == 0 { LIFE_BUCKETS } else { life_bucket(now.wrapping_sub(used)) }] += 1;
+        age[life_bucket(now.wrapping_sub(e.made))] += 1;
+    }
+    let fmt = |v: &[u64]| v.iter().map(u64::to_string).collect::<Vec<_>>().join("/");
+    tracing::info!(
+        "homes' lives (VICTORY_HOMES_LIFE), frames bucketed <=1/4/15/60/240/900/3600/more[/never used]: shown now {} homes, \
+         idle since the card's last use {} , age {}; since the last line: spans shown {}, unshown to shown again {}; \
+         given back unshown: age {} idle {}; by the budget: age {} idle {}; with their section: age {} idle {}",
+        tiles.len(),
+        fmt(&idle),
+        fmt(&age),
+        fmt(&book.shown_spans),
+        fmt(&book.reshown),
+        fmt(&book.gone_age[0]),
+        fmt(&book.gone_idle[0]),
+        fmt(&book.gone_age[1]),
+        fmt(&book.gone_idle[1]),
+        fmt(&book.gone_age[2]),
+        fmt(&book.gone_idle[2]),
+    );
+    book.shown_spans = Default::default();
+    book.reshown = Default::default();
+    book.gone_age = Default::default();
+    book.gone_idle = Default::default();
+}
+
 /// Tile `tile`'s home went from `old` to `new` (home numbers plus one, 0: none).
 fn showing_moved(tile: u32, old: u32, new: u32) {
     if old == new || !super::evict::on() {
         return;
+    }
+    if life_on() {
+        life_moved(tile, old, new);
     }
     let mut guard = SHOWING.lock().unwrap_or_else(|e| e.into_inner());
     let s = guard.get_or_insert_with(|| Showing { tiles: std::collections::HashMap::new(), unshown: Vec::new(), order: std::collections::VecDeque::new(), queued: std::collections::HashSet::new() });

@@ -1402,6 +1402,7 @@ pub(crate) fn section_gone(section: usize) {
     for key in gone {
         if let Some(home) = homes.of.remove(&key) {
             homes.back.remove(&index(home.heap, home.page));
+            super::mirror::life_gone(index(home.heap, home.page), 2, &[]);
             if super::evict::on() {
                 homes.held.push((index(home.heap, home.page), 0, now));
                 super::evict::counted(super::evict::GONE, 1);
@@ -1585,6 +1586,7 @@ pub(super) fn give_back(want: usize, frames: u32, fence: u64, unbound: u32) -> V
             }
             homes.of.remove(&key);
             homes.back.remove(&n);
+            super::mirror::life_gone(n, 1, t);
             homes.held.push((n, 0, now));
             homes.evicted.insert(key, now);
             COUNTS[GIVEN_BACK].fetch_add(1, Relaxed);
@@ -1633,6 +1635,7 @@ pub(super) fn give_back_unshown(numbers: &[u32], frames: u32, fence: u64) -> Vec
         }
         homes.of.remove(&key);
         homes.back.remove(&n);
+        super::mirror::life_gone(n, 0, &[]);
         homes.held.push((n, fence.max(1), now));
         homes.evicted.insert(key, now);
         COUNTS[GIVEN_BACK].fetch_add(1, Relaxed);

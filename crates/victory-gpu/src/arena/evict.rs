@@ -323,6 +323,7 @@ fn line(memory: Option<(u64, u64)>) {
         return;
     }
     LAST.store(now, Relaxed);
+    super::mirror::life_line();
     let frame = crate::frame::current();
     let frames = frame.saturating_sub(FRAME.swap(frame, Relaxed)).max(1) as f64;
     let c: [u64; 17] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
