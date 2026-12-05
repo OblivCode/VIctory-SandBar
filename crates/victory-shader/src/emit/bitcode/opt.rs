@@ -3313,9 +3313,9 @@ impl Module {
             } else {
                 continue;
             };
-            let entry = match preds[b].as_slice() {
-                &[p0, p1] if p0 == b && p1 != b => p1,
-                &[p0, p1] if p1 == b && p0 != b => p0,
+            let entry = match *preds[b].as_slice() {
+                [p0, p1] if p0 == b && p1 != b => p1,
+                [p0, p1] if p1 == b && p0 != b => p0,
                 _ => continue,
             };
 
