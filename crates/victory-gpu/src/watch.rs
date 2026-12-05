@@ -2373,8 +2373,43 @@ fn arena_due(block: usize) {
     // (Not a block over a page read in place, `crate::arena::homes`'s
     // `alias_in_place`: the card reads title memory there.)
     if crate::arena::holds_block(block) && !crate::arena::homes::block_in_place(block) {
-        ARENA_DUE.set(block);
+        due_because(block, DUE_OPENED);
     }
+}
+
+/// Why an arena block was made due ([`due_because`]): a guard of a view of
+/// its page opened by a write; a write fault at its own address; its views
+/// changed (a remap), at the cover; a view that could not be made read-only;
+/// a remap told by the title's mapping calls; pages guarded again; and still
+/// due at a sweep because a view of it stayed open.
+const DUE_OPENED: usize = 0;
+const DUE_OWN_FAULT: usize = 1;
+const DUE_VIEWS_CHANGED: usize = 2;
+const DUE_UNCOVERABLE: usize = 3;
+const DUE_REMAPPED: usize = 4;
+const DUE_REGUARDED: usize = 5;
+const DUE_STILL_OPEN: usize = 6;
+/// Since the last line, with `VICTORY_ARENA_COVER_STATS=1` (diagnostics
+/// builds): arena blocks made due that were not, by [`DUE_OPENED`]'s
+/// reasons (the last: blocks noted again, due before).
+#[cfg(feature = "diagnostics")]
+static DUE_WHY: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// `block` due for reason `why` (counted when it was not due before).
+#[inline]
+fn due_because(block: usize, why: usize) {
+    #[cfg(feature = "diagnostics")]
+    if (why == DUE_STILL_OPEN || !ARENA_DUE.any(block, block + 1)) && crate::arena::mirror::stats_on() {
+        DUE_WHY[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let _ = why;
+    ARENA_DUE.set(block);
+}
+
+/// [`DUE_WHY`] since the last call, for the arena cover line.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn due_why() -> [u64; 7] {
+    std::array::from_fn(|i| DUE_WHY[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
 /// The arena's blocks of `[first, last)` in [`ARENA_DUE`] are noted written
@@ -2415,7 +2450,7 @@ fn arena_due_noted(first: usize, last: usize) {
             if closed {
                 ARENA_FAULTED.clear(block);
             } else {
-                ARENA_DUE.set(block);
+                due_because(block, DUE_STILL_OPEN);
             }
             noted.push(block);
         }
@@ -2521,7 +2556,7 @@ fn arena_cover(first: usize, last: usize) {
         // Covered the first time since its views changed: what was written
         // through them before is noted (`views_mapped` set it too).
         if changed {
-            ARENA_DUE.set(block);
+            due_because(block, DUE_VIEWS_CHANGED);
         }
         // (`VICTORY_VIEW_GUARD=0` guards no other view: such a block is
         // due at every asking.)
@@ -2548,7 +2583,7 @@ fn arena_cover(first: usize, last: usize) {
             {
                 counts[2] += 1;
             }
-            ARENA_DUE.set(block);
+            due_because(block, DUE_UNCOVERABLE);
         }
     }
     drop(held);
@@ -2556,6 +2591,78 @@ fn arena_cover(first: usize, last: usize) {
     for (count, n) in ARENA_COVERS.iter().zip(counts) {
         count.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// `VICTORY_ARENA_HOT=1` (off unless asked for): 4 KiB pages of the title's
+/// other views of arena pages written in most frames (`crate::arena::pagecensus`
+/// learns them from the guard faults) are left writable inside their guarded
+/// block, and sent whole at every sweep (`crate::arena::hooks`'s line notes):
+/// no fault, no block made due. After [`HOT_FRAMES`] frames a page is guarded
+/// again and learnt anew.
+pub(crate) fn hot_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ARENA_HOT"))
+}
+
+/// View blocks (address / 64 KiB) with hot pages ([`hot_on`]), and their hot
+/// 4 KiB pages, a bit each. Changed under the guards' lock only.
+static ARENA_HOT: Bits = Bits::new();
+static HOT_PAGES: Mutex<BTreeMap<usize, u16>> = Mutex::new(BTreeMap::new());
+pub(crate) const HOT_FRAMES: u64 = 120;
+
+/// Diagnostics: hot pages made writable again after their block was guarded.
+static HOT_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The 4 KiB page `page` (an address / 4 KiB) of a view hot or cold: kept
+/// writable in its guarded block, or guarded with it again.
+pub(crate) fn hot_page(page: usize, hot: bool) {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    let (block, bit) = (page * KERNEL_PAGE / BLOCK, 1u16 << (page * KERNEL_PAGE % BLOCK / KERNEL_PAGE));
+    let g = guards();
+    {
+        let mut pages = HOT_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let bits = pages.entry(block).or_insert(0);
+        if hot {
+            *bits |= bit;
+        } else {
+            *bits &= !bit;
+        }
+        if *bits == 0 {
+            pages.remove(&block);
+            ARENA_HOT.clear(block);
+        } else {
+            ARENA_HOT.set(block);
+        }
+    }
+    // Only a block guarded whole now: anything else is writable already, or
+    // the watch's to change.
+    if g.protected.contains(block) && !OPENING.any(block, block + 1) && !PARTLY.any(block, block + 1) && !g.soft.contains(block) {
+        let mut old = 0;
+        // SAFETY: a page of a title view we guard; only its protection changes.
+        unsafe { VirtualProtect((page * KERNEL_PAGE) as *const _, KERNEL_PAGE, if hot { PAGE_READWRITE } else { PAGE_READONLY }, &mut old) };
+    }
+    drop(g);
+}
+
+/// After `block` was made read-only: its hot pages writable again.
+fn reopen_hot(block: usize) {
+    if !hot_on() || !ARENA_HOT.any(block, block + 1) {
+        return;
+    }
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    let bits = HOT_PAGES.lock().unwrap_or_else(|e| e.into_inner()).get(&block).copied().unwrap_or(0);
+    for i in 0..16 {
+        if bits & (1 << i) != 0 {
+            let mut old = 0;
+            // SAFETY: as in `hot_page`.
+            unsafe { VirtualProtect((block * BLOCK + i * KERNEL_PAGE) as *const _, KERNEL_PAGE, PAGE_READWRITE, &mut old) };
+            HOT_LEFT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) fn hot_left() -> u64 {
+    HOT_LEFT.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether a block of `[first, last)` is in [`ARENA_DUE`] (with no arena
@@ -2671,7 +2778,7 @@ pub(crate) fn watch_pages_again(pages: &[(usize, u64)]) {
             for block in at / BLOCK..(at + n).div_ceil(BLOCK) {
                 UNWATCHED_SEEN.clear(block);
                 if crate::arena::holds_block(block) {
-                    ARENA_DUE.set(block);
+                    due_because(block, DUE_REGUARDED);
                     ARENA_COVER.set(block);
                 }
             }
@@ -3158,7 +3265,7 @@ pub(crate) fn guards_any(at: usize, len: usize) -> bool {
 /// The title's bytes for a guarded block, put in by `put` at our own view of
 /// the same page: it is given what to add to an address of the block (as by
 /// `wrapping_add`). `weight`: how much of the block's share it is.
-pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> Beside {
+pub(crate) fn put_beside(block: usize, weight: u32, stored: Option<(usize, usize)>, put: impl FnOnce(usize)) -> Beside {
     use std::sync::atomic::Ordering::Relaxed;
     // (Being opened by a fault that took no lock: guarded no more.)
     if !light() || !view_guard() || !PROTECTED.any(block, block + 1) || OPENING.any(block, block + 1) {
@@ -3178,9 +3285,14 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
     };
     put(page.wrapping_sub(block * BLOCK));
     count.fetch_add(weight, Relaxed);
+    // `VICTORY_ARENA_LINE_NOTES=1`: the arena's views take the lines stored
+    // (`crate::arena::hooks`'s sweep), not the block.
+    let lines = stored.is_some_and(|(at, len)| crate::arena::hooks::line_notes() && crate::arena::hooks::note_store(at, len));
     for view in shown.iter().filter(|&&view| view != 0) {
         BESIDE.set(view / BLOCK);
-        arena_due(view / BLOCK);
+        if !lines {
+            arena_due(view / BLOCK);
+        }
     }
     for view in shown.iter().filter(|&&view| view != 0) {
         PUBLISHED.clear(view / BLOCK);
@@ -3243,6 +3355,43 @@ pub(crate) fn written_beside_parts(at: usize, parts: u16) {
     for &view in &views {
         arena_due(view / BLOCK);
     }
+}
+
+/// Arena hooks (`crate::arena::hooks`): the 64-byte `lines` (a bit each) of
+/// the page the title shows at `views` were written through our own view of
+/// it, with no fault. The arena's views take exactly those bytes
+/// ([`crate::arena::wrote`]); the copies over the others take the 4 KiB parts
+/// holding them, from the journal, as with [`written_beside_parts`]. No
+/// block is made due by them ([`ARENA_DUE`] is for writes nobody told).
+/// Returns the bytes told the arena.
+pub(crate) fn hooked_lines(views: &[usize], lines: &[u64; 16]) -> u64 {
+    let parts = lines.iter().enumerate().filter(|(_, w)| **w != 0).fold(0u16, |p, (i, _)| p | 1 << i);
+    if parts == 0 {
+        return 0;
+    }
+    let runs = crate::arena::hooks::runs(lines);
+    let mut told = 0;
+    let mut others = Vec::new();
+    for &view in views {
+        let block = view / BLOCK;
+        if crate::arena::holds_block(block) {
+            for &(a, b) in &runs {
+                crate::arena::wrote(block * BLOCK + a * 64, (b - a) * 64);
+                told += ((b - a) * 64) as u64;
+            }
+        } else {
+            others.push(block);
+        }
+    }
+    if !others.is_empty() {
+        let mut j = journal_mut();
+        let now = next_asking();
+        noting(source::HEAP_HOOKS);
+        for block in others {
+            j.note(block, parts, now);
+        }
+    }
+    told
 }
 
 /// Descriptor heap hooks: the blocks of `[first, last)` that are neither
@@ -4821,6 +4970,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
         g.protected.insert(block);
         #[cfg(feature = "diagnostics")]
         crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
+        reopen_hot(block);
         return true;
     }
     if done {
@@ -5364,7 +5514,7 @@ fn arena_views_mapped(ranges: &[(usize, usize)]) {
             if crate::arena::homes::block_in_place(block) {
                 continue;
             }
-            ARENA_DUE.set(block);
+            due_because(block, DUE_REMAPPED);
             ARENA_COVER.set(block);
         }
     }
@@ -6094,6 +6244,15 @@ pub(crate) fn install() {
         } else if PROTECTED.any(block, block + 1) {
             crate::arena::titleviews::other_write(r.ExceptionAddress as usize);
         }
+        // `VICTORY_ARENA_HOOKS=1`: a write through a view outside the arena of
+        // an arena page, by the title (`crate::arena::hooks`: its place
+        // counted, or, from a stub of ours, the block's way beside told).
+        if ours.is_none() && ALIASED.any(block, block + 1) && PROTECTED.any(block, block + 1) && !crate::arena::holds_block(block) {
+            crate::arena::pagecensus::note(at);
+            crate::arena::hooks::fault(r.ExceptionAddress as usize, at);
+        } else if ALIASED.any(block, block + 1) && PROTECTED.any(block, block + 1) {
+            crate::arena::hooks::not_given(ours.is_some());
+        }
         // A guard fault at a page nothing should guard ([`UNWATCHED`]):
         // counted, it should be none.
         if PROTECTED.any(block, block + 1) && UNWATCHED_SEEN.any(block, block + 1) {
@@ -6104,7 +6263,7 @@ pub(crate) fn install() {
         // whichever way this fault goes on. Before anything makes it writable.
         if crate::arena::holds_block(block) && PROTECTED.any(block, block + 1) {
             ARENA_FAULTED.set(block);
-            ARENA_DUE.set(block);
+            due_because(block, DUE_OWN_FAULT);
         }
         // Descriptor heap hooks: the hooked view heap is written through its hooks
         // only; a write that faults on its guard is one they miss, and is traced
@@ -7784,7 +7943,7 @@ mod tests {
         put_count(one / BLOCK).store(0, std::sync::atomic::Ordering::Relaxed);
         let put = |byte: u8| loop {
             // SAFETY: a byte of the section's only page.
-            let done = put_beside(one / BLOCK, 1, |delta| unsafe { ((one + 100).wrapping_add(delta) as *mut u8).write(byte) });
+            let done = put_beside(one / BLOCK, 1, None, |delta| unsafe { ((one + 100).wrapping_add(delta) as *mut u8).write(byte) });
             // (Other tests hold changes of mapping.)
             if done != Beside::Cannot {
                 return done;
@@ -7811,7 +7970,7 @@ mod tests {
         assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
         // SAFETY: a view, opened by the handler.
         unsafe { ((one + 8) as *mut u8).write(1) };
-        assert_eq!(put_beside(one / BLOCK, 1, |_| panic!("it is not guarded")), Beside::Cannot);
+        assert_eq!(put_beside(one / BLOCK, 1, None, |_| panic!("it is not guarded")), Beside::Cannot);
         assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
         drop_views(section, &[one, two], BLOCK);
@@ -8618,7 +8777,7 @@ mod many_askers_tests {
                             // (Waited for: other tests hold changes of mapping.)
                             // (Some as a copy of the title's, or a store of it, does.)
                             if next(3) == 0
-                                && super::put_beside(word / PAGE, 1, |delta| unsafe {
+                                && super::put_beside(word / PAGE, 1, None, |delta| unsafe {
                                     (word.wrapping_add(delta) as *mut u64).write_volatile(3);
                                 }) == super::Beside::Done
                             {

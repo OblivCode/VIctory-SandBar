@@ -150,7 +150,7 @@ pub(crate) fn textures() -> bool {
 }
 
 /// `VICTORY_ARENA_COVER_STATS=1`: the due blocks' line ([`due`]).
-fn stats_on() -> bool {
+pub(crate) fn stats_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_ARENA_COVER_STATS").is_some_and(|v| v == "1"))
 }
@@ -3609,6 +3609,8 @@ pub(crate) fn sent(ranges: u64, bytes: u64, us: u64) {
 /// The frame line.
 pub(crate) fn line(frames: f64) {
     crate::cardpool::census();
+    super::hooks::line(frames);
+    super::pagecensus::line();
     if !asked() && !pool_on() {
         return;
     }
@@ -3691,6 +3693,13 @@ pub(crate) fn line(frames: f64) {
             per(committed),
             per(rest),
         );
+        #[cfg(feature = "diagnostics")]
+        {
+            let [opened, own, changed, uncoverable, remapped, reguarded, still] = crate::watch::due_why().map(per);
+            tracing::info!(
+                "arena due blocks by why, a frame (VICTORY_ARENA_COVER_STATS=1): newly due {opened:.1} by a write opening a guarded                  view of their page, {own:.1} by a write fault at the arena's own address, {changed:.1} because their views changed                  (seen at the cover), {uncoverable:.1} with a view that could not be made read-only, {remapped:.1} remapped (the                  title's mapping calls), {reguarded:.1} guarded again; {still:.1} noted again, a view still open"
+            );
+        }
     }
 }
 

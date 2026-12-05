@@ -32,10 +32,13 @@
 
 pub(crate) mod evict;
 pub(crate) mod homes;
+pub(crate) mod hooks;
 pub(crate) mod mirror;
+pub(crate) mod pagecensus;
 pub(crate) mod probe;
 pub(crate) mod remapcost;
 pub(crate) mod remaps;
+pub(crate) mod sitecache;
 pub(crate) mod titleviews;
 
 use std::sync::Mutex;

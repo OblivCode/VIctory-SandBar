@@ -155,6 +155,35 @@ changed before that.
 The heap's own addresses stay guarded: a write no hook took is caught there
 and traced (`heap-writers.tsv`).
 
+### Arena hooks: writers of the arena's pages found while the title runs
+
+`VICTORY_ARENA_HOOKS=1` (off; `crates/victory-gpu/src/arena/hooks.rs`).
+
+The title shows some of the arena's pages at other addresses too. Those
+views are guarded, and a write through one makes the arena's whole 64 KiB
+block due. With the hooks on, an instruction that makes such a fault is
+patched while the title runs, from its first fault (those found since the
+last submission together: a few short stalls while loading, when most are
+first seen). Nothing about the title is known in advance, and nothing is
+written to disk.
+
+- **Forms taken:** `mov` from a register or a constant, `add`/`sub`/`and`/
+  `or`/`xor`/`inc`/`dec`/`xadd` (locked or not), and 16-byte vector stores.
+- **Left to the guards:** string stores, RIP-relative destinations, EVEX,
+  32-byte stores, and any other form.
+- **The stub:** it stores through our own view of the page, exactly as the
+  instruction would, and sets a bit per 64-byte line it wrote. At the next
+  submission, those lines go to the arena's addresses as written bytes. The
+  other views' copies get the 4 KiB parts that hold them. No block is made
+  due whole by them.
+- **Patch sizes:** an instruction of 5 bytes or more gets a `jmp`. One of
+  2–4 bytes gets a 2-byte `jmp` to `int3` padding nearby that is in no
+  function.
+
+`VICTORY_ARENA_HOOKS_STATS=1` (or `VICTORY_ARENA_COVER_STATS=1`) logs a line
+a frame: places queued, patched and refused, deltas set, and lines and bytes
+told.
+
 ### Pool mirror: the 1277 MiB pool in reserved card buffers
 
 `VICTORY_POOL_MIRROR=1277` (`crates/victory-gpu/src/arena/mirror.rs`,

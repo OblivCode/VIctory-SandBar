@@ -943,6 +943,9 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// In particular, disk-backed mappings under Wine are never eligible even
 /// when the host import API itself returns success.
 pub fn title_memory_section(section: usize, bytes: u64, native_importable: bool) {
+    // `VICTORY_ARENA_HOOKS=1`: no store beside into a section of this handle's
+    // before.
+    crate::arena::hooks::section_gone(section);
     let mut v = views_mut();
     v.sections.retain(|s| s.0 != section);
     // A handle's number given out again: keep old views tied to their old
@@ -962,6 +965,8 @@ pub fn title_memory_section_gone(section: usize) {
     // Nothing of ours may outlive the section: the port's regions over it are forgotten here
     // (their views stay mapped only while placed buffers hold them).
     crate::port::section_gone(section);
+    // `VICTORY_ARENA_HOOKS=1`: the stubs store beside into our view of it no more.
+    crate::arena::hooks::section_gone(section);
     let whole = {
         let mut v = views_mut();
         v.sections.retain(|s| s.0 != section);
@@ -989,6 +994,9 @@ pub(crate) fn page_at(at: usize) -> Option<(usize, u64)> {
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     let _span = crate::timeline::span("title memory: a view noted");
     let _timer = crate::arena::remapcost::timer(crate::arena::remapcost::RemapPart::View);
+    // `VICTORY_ARENA_HOOKS=1`: what the stubs knew of the blocks there is
+    // forgotten (told anew by their next fault).
+    crate::arena::hooks::views_gone(at, len);
     {
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
@@ -1058,6 +1066,9 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     crate::heap_hooks::views_gone(at, len);
     // The arena's blocks there no longer show pages read in place.
     crate::arena::homes::arena_views_gone(at, len);
+    // `VICTORY_ARENA_HOOKS=1`: the stubs' way beside there goes (their lines
+    // noted so far are told where the pages are shown now).
+    crate::arena::hooks::views_gone(at, len);
     let mut v = views_mut();
     if v.views.is_empty() {
         return;

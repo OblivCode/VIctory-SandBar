@@ -10597,6 +10597,11 @@ impl Host {
         let first_heaps = (late && heaps_mark == 0 && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
         let ahead = Split::begin();
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        // `VICTORY_ARENA_HOOKS=1`: places patched, and the lines their stubs
+        // noted told (in the journal, and to the arena's mirror), before this
+        // submission asks the write watch and sends the mirror.
+        crate::arena::hooks::sweep();
+        crate::arena::pagecensus::tick();
         let mut batch = Batch::reused();
         // `VICTORY_ASK_FIRST`: the submission's one asking begun now, on a
         // thread of its own, beside the planning and the look at flights
