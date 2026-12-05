@@ -65,7 +65,11 @@ cargo build --release --locked -p victory
 Put the path to **your** `game_scarlett_master.exe` in the last line. The
 build takes a few minutes. `victory.exe play` (or a double click) starts with
 this fork's memory model on, and asks on its first start whether to fetch
-NVIDIA's files. The diagnostics build, slower but with more in the log and the
+NVIDIA's files. It starts as Series X on a card with 12 GB of its own memory or
+more and as Series S below (Series X renders 2560x1440 with the title's
+full-size render targets and textures, more than a smaller card has to spare);
+`--series-x` or `--series-s` chooses, and a console chosen in F1 wins over all.
+This is also how other launchers that build from this repository start it. The diagnostics build, slower but with more in the log and the
 F3 panel, is `cargo build --locked --profile diag -p victory --features diagnostics`
 (`target\diag\victory.exe`).
 

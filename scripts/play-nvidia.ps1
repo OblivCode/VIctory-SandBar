@@ -200,24 +200,10 @@ switch ($Console) { 'x' { $Console = 'series-x' } 's' { $Console = 'series-s' } 
 if ($Console -ne 'auto') { Set-SettingsLine 'VICTORY_MENU_CONSOLE' $Console }
 elseif ($PSBoundParameters.ContainsKey('Console')) { Set-SettingsLine 'VICTORY_MENU_CONSOLE' -Remove }
 if ($RT) { Set-SettingsLine 'VICTORY_MENU_RT' $(if ($RT -eq 'on') { 'software' } else { $RT }) }
-# auto: a console F1 saved stands; else the card's memory decides (12 GB, see -Console).
-$seriesSOption = $false
+# auto: a console F1 saved stands; else victory.exe play picks it by the card's memory (12 GB, see -Console) and
+# says which.
 $chosen = Get-SettingsLine 'VICTORY_MENU_CONSOLE'
 if ($chosen) { Write-Host "Console: $chosen (saved; -Console or F1 changes it)" }
-else {
-    $cardGb = 0
-    try {
-        $m = [uint64]0
-        foreach ($k in (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -ErrorAction SilentlyContinue)) {
-            $v = $k.'HardwareInformation.qwMemorySize'
-            if ($v -is [byte[]]) { $v = [BitConverter]::ToUInt64($v, 0) }
-            if ($v -and [uint64]$v -gt $m) { $m = [uint64]$v }
-        }
-        $cardGb = [int][math]::Floor($m / 1GB)
-    } catch { }
-    $seriesSOption = $cardGb -lt 12
-    Write-Host ('Console: {0} ({1} GB of card memory; Series X needs 12 GB or more; -Console or F1 changes it)' -f $(if ($seriesSOption) { 'series-s' } else { 'series-x' }), $cardGb)
-}
 
 # -ForceMfg: MFG Unlocker (github.com/dashdogy/MFG-Unlocker, someone else's MIT mod) fetched by `victory get-mfg`
 # and loaded by victory.exe play, and 3x where frame generation would be 2x.
@@ -247,7 +233,6 @@ if ($env:NVIDIA_ADA_MFG -eq '1') {
 
 # victory.exe play's options; -More as --set.
 $playArgs = @('play', $Exe, '--res', $Res, '--dlss', $Dlss, '--fg-type', $FgType, '--fps', [string]$Fps)
-if ($seriesSOption) { $playArgs += '--series-s' }
 if ($FrameGen) { $playArgs += @('--framegen', [string]$FrameGenX) }
 elseif ($FrameGenReady -and -not $NoFrameGenReady) { $playArgs += '--framegen-ready' }
 foreach ($k in $set.Keys) { $playArgs += @('--set', "$k=$($set[$k])") }

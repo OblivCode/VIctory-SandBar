@@ -343,9 +343,16 @@ pub(crate) struct Play {
     /// The title's executable. Without it: `game_scarlett_master.exe` beside
     /// this program, else in the current folder.
     exe: Option<PathBuf>,
-    /// The Series S profile (1280x720 inside: faster, softer).
-    #[arg(long)]
+    /// The Series S profile (1280x720 inside: faster, softer). Without it or
+    /// --series-x: Series S on a card with less than 12 GB of its own memory,
+    /// Series X from 12 GB (a console chosen in F1 wins over all three).
+    #[arg(long, conflicts_with = "series_x")]
     series_s: bool,
+    /// The Series X profile whatever the card's memory. Series X renders
+    /// 2560x1440 with the title's full-size render targets and textures,
+    /// more than a card under 12 GB has to spare.
+    #[arg(long)]
+    series_x: bool,
     /// 1440: output and scene 2560x1440; 1080to1440: scene 1920x1080
     /// upscaled by the title; 4k: the stock 3840x2160 output.
     #[arg(long, default_value = "1440", value_parser = RESOLUTIONS)]
@@ -1632,6 +1639,34 @@ fn needs_pipelines(pipelines: &Path) -> bool {
     pipelines.join("known-pipelines.bin").is_file() && !made_in(pipelines)
 }
 
+/// The card memory, in whole GB, from which a start without a console asked for
+/// is Series X: its profile renders 2560x1440 with the title's full-size render
+/// targets and textures, more than a smaller card has to spare.
+const SERIES_X_CARD_GB: u64 = 12;
+
+/// Whether a card with `gb` of its own memory starts as Series S.
+fn series_s_for(gb: u64) -> bool {
+    gb < SERIES_X_CARD_GB
+}
+
+/// The own memory of the card the title will run on (`VICTORY_ADAPTER` names
+/// another), in GB rounded to the nearest: a 12 GB card reports a little less
+/// than 12 GiB. DXGI only, no device. `None` where it cannot be read.
+fn card_memory_gb() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        let (_, _, bytes) = victory_shader::emit::host::hardware_adapter()?;
+        Some(whole_gb(bytes))
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+/// Bytes in GB, rounded to the nearest.
+fn whole_gb(bytes: u64) -> u64 {
+    (bytes + (512 << 20)) >> 30
+}
+
 /// Finds the title, puts the settings into the environment and names the
 /// log file (`VICTORY_LOG_FILE`). Called first thing, before any thread of
 /// ours is started and before logging is set up.
@@ -1670,6 +1705,18 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         menu.retain(|(k, _)| !SAFE_START_LEAVES_OUT.contains(&k.as_str()));
         println!("Safe start (Shift held): resolution, ray tracing, preset, frame generation, texture quality and the video memory limit are the defaults for this start. Change them in F1.");
     }
+    // Neither console asked for and none chosen in F1: the card's own memory picks it.
+    let chosen = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_CONSOLE").is_some_and(|(_, v)| !v.is_empty());
+    let mut picked_console = o.clone();
+    if !o.series_s && !o.series_x && !chosen && let Some(gb) = card_memory_gb() {
+        picked_console.series_s = series_s_for(gb);
+        println!(
+            "{}: the card has {gb} GB of its own memory; Series X needs {SERIES_X_CARD_GB} GB or more \
+             (--series-s / --series-x, or F1's CONSOLE row, choose).",
+            if picked_console.series_s { "Series S" } else { "Series X" }
+        );
+    }
+    let o = &picked_console;
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
     let (planned, _) = settings(o, &menu, Some(Path::new(".")));
     let uses_pc_fsr = planned.get("VICTORY_PC_FSR").is_some_and(|v| v == "1");
@@ -1972,6 +2019,9 @@ fn restart_args(o: &Play) -> String {
     if o.series_s {
         args.push("--series-s".to_owned());
     }
+    if o.series_x {
+        args.push("--series-x".to_owned());
+    }
     args.extend(["--res".to_owned(), quoted(&o.res), "--dlss".to_owned(), quoted(&o.dlss)]);
     if let Some(x) = o.framegen {
         args.extend(["--framegen".to_owned(), x.to_string()]);
@@ -2171,10 +2221,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// Series X from 12 GB of card memory (a 12 GB card rounds to 12), Series S below; the two
+    /// options cannot be given together, and a restart keeps the one given.
+    #[test]
+    fn the_card_memory_picks_the_console_unless_one_is_asked_for() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            play: Play,
+        }
+        assert!(series_s_for(8) && series_s_for(10) && series_s_for(11));
+        assert!(!series_s_for(12) && !series_s_for(16) && !series_s_for(24));
+        // 11.6 GiB, as a 12 GB card can report its own memory: 12.
+        assert_eq!(whole_gb(11_878 << 20), 12);
+        assert_eq!(whole_gb(10_240 << 20), 10);
+        assert!(Line::try_parse_from(["play", "--series-s", "--series-x"]).is_err());
+        let x = Line::try_parse_from(["play", "--series-x"]).unwrap().play;
+        assert!(x.series_x && !x.series_s);
+        assert!(restart_args(&x).split_whitespace().any(|a| a == "--series-x"));
+    }
+
     fn options() -> Play {
         Play {
             exe: None,
             series_s: false,
+            series_x: false,
             res: "1440".to_owned(),
             dlss: "quality".to_owned(),
             framegen: None,
