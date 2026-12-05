@@ -200,7 +200,10 @@ back from the copy or compared. A list's use of such a copy is a mark, not
 a refresh step, so the flushes do not walk it. After a step that may write
 the arena in the same submission (a buffer copy into it, our own work), the
 marks behind it are refreshed as before. Copies shaders write, across the
-arena's edge or bigger stay on the old path. A line at each frame-rate line
+arena's edge or bigger stay on the old path. It goes with
+`VICTORY_HWRT_CARD_INPUTS`: the drains keep what shaders wrote lately for
+RT out of a copy as its refresh does, and the copies that holds for are
+counted apart among the fallbacks. A line at each frame-rate line
 counts the drains, lines and MB put, the marks, why uses fell back, and the
 old path's refreshes in the arena.
 

@@ -203,6 +203,11 @@ impl Sets {
 }
 
 impl Marks {
+    /// Whether either set may hold anything (no lock).
+    pub(crate) fn any(&self) -> bool {
+        self.any.load(Ordering::Acquire)
+    }
+
     /// Shaders of `list` write `[from, to)` (recorded now).
     pub(crate) fn shader_wrote(&self, list: usize, from: usize, to: usize) {
         if from >= to {

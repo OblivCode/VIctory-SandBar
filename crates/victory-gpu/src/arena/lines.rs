@@ -39,7 +39,10 @@
 //!   block takes those lines' runs (`Shadow::put_lines`), written into its
 //!   memory and never read back. Lines in ranges shaders of a submission not
 //!   yet copied back may write are left, as a refresh leaves them, and kept
-//!   for a later drain. At each submission the due blocks of registered
+//!   for a later drain. With `VICTORY_HWRT_CARD_INPUTS` what shaders wrote
+//!   lately for RT is kept out as a refresh keeps it (`Shadow::card_inputs`:
+//!   in a copy in the card's memory only the dwords the CPU rewrote are
+//!   taken, in one in the PC's memory none). At each submission the due blocks of registered
 //!   blocks are noted first, as an asking would note them
 //!   (`crate::watch::arena_sweep`; [`submission_began`]).
 //! - **Steps.** A use of a ready copy that no shader was declared to write is
@@ -57,8 +60,10 @@
 //! copies shaders were declared to write (registered still: the drains keep
 //! them current too, around their writes), the first uses of a copy until it
 //! is ready, and everything with a switch the lines do not go with
-//! (`VICTORY_HWRT_CARD_INPUTS`, `VICTORY_UNWATCH_SHADER_ONLY`,
-//! `VICTORY_HEAP_CLASSES`, the upload checks).
+//! (`VICTORY_UNWATCH_SHADER_ONLY`, `VICTORY_HEAP_CLASSES`, the upload
+//! checks). With `VICTORY_HWRT_CARD_INPUTS` the copies whose refreshes keep
+//! what shaders wrote lately (all of them copies shaders write, so on their
+//! refresh steps anyway) are counted apart.
 //!
 //! A line at each frame-rate line ([`line`]) counts the drains, the copies
 //! and lines and bytes they put, what was noted and how, the marks recorded,
@@ -94,9 +99,7 @@ pub(crate) fn on() -> bool {
 fn refused_by_switch() -> Option<&'static str> {
     static WHY: OnceLock<Option<&'static str>> = OnceLock::new();
     *WHY.get_or_init(|| {
-        let why = if crate::rtcard::tracking() {
-            Some("VICTORY_HWRT_CARD_INPUTS (RT inputs kept on the card)")
-        } else if crate::shaderonly::on() {
+        let why = if crate::shaderonly::on() {
             Some("VICTORY_UNWATCH_SHADER_ONLY")
         } else if crate::heapclass::arms() {
             Some("VICTORY_HEAP_CLASSES")
@@ -138,6 +141,9 @@ enum Why {
     NotReady,
     /// Shaders were declared to write it.
     Written,
+    /// Shaders wrote it lately, and `VICTORY_HWRT_CARD_INPUTS` keeps what
+    /// they wrote out of its refreshes (`crate::rtcard`).
+    RtInputs,
     /// It reaches past the arena's edge.
     Edge,
     /// Over [`LARGEST`].
@@ -150,7 +156,7 @@ enum Why {
 
 const WHYS: usize = Why::ArenaChanged as usize + 1;
 const WHY_NAMES: [&str; WHYS] =
-    ["not ready (refreshed whole)", "shaders write it", "across the arena's edge", "over 16 MiB", "a switch the lines do not go with", "another arena"];
+    ["not ready (refreshed whole)", "shaders write it", "shaders wrote it lately (RT inputs kept)", "across the arena's edge", "over 16 MiB", "a switch the lines do not go with", "another arena"];
 
 /// What a list records for a use of a copy ([`at_record`]).
 pub(crate) enum Record {
@@ -195,7 +201,9 @@ const READY_N: usize = 15;
 const OLD_N: usize = 16;
 const OLD_BYTES: usize = 17;
 const OLD_US: usize = 18;
-const FALLBACK: usize = 19;
+/// Bytes of lines kept out of copies for RT (`Shadow::put_lines`).
+const RT_KEPT: usize = 19;
+const FALLBACK: usize = 20;
 const COUNTS: usize = FALLBACK + WHYS;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -348,7 +356,7 @@ pub(crate) fn at_record(shadow: &Arc<Shadow>) -> Record {
     match shadow.line_state() {
         READY => {
             if shadow.written() {
-                return fell_back(Why::Written);
+                return fell_back(written_why(shadow));
             }
             count(MARKS, 1);
             Record::Lines
@@ -360,7 +368,7 @@ pub(crate) fn at_record(shadow: &Arc<Shadow>) -> Record {
     }
 }
 
-const WHYS_BY_NUMBER: [Why; WHYS] = [Why::NotReady, Why::Written, Why::Edge, Why::TooBig, Why::Switch, Why::ArenaChanged];
+const WHYS_BY_NUMBER: [Why; WHYS] = [Why::NotReady, Why::Written, Why::RtInputs, Why::Edge, Why::TooBig, Why::Switch, Why::ArenaChanged];
 
 fn refuse(shadow: &Shadow, why: Why) -> Record {
     shadow.set_line_state(REFUSED + why as u8);
@@ -442,10 +450,18 @@ fn ready_now(shadow: &Arc<Shadow>) -> Record {
         return Record::Lines;
     }
     if shadow.written() {
-        return fell_back(Why::Written);
+        return fell_back(written_why(shadow));
     }
     count(FALLBACK + Why::NotReady as usize, 1);
     Record::Whole
+}
+
+/// Why a copy shaders were declared to write is left to its refresh steps:
+/// counted apart where `VICTORY_HWRT_CARD_INPUTS` keeps what they wrote
+/// lately out of its refreshes (the drains keep it out too,
+/// `Shadow::put_lines`).
+fn written_why(shadow: &Shadow) -> Why {
+    if crate::rtcard::tracking() && shadow.rt_marked() { Why::RtInputs } else { Why::Written }
 }
 
 /// Whether `shadow` is registered: [`drain`] keeps it up to date.
@@ -604,6 +620,12 @@ fn put_block(block: usize, lines: &[u64; WORDS], copies: &[Arc<Shadow>], left: &
     });
 }
 
+/// A drain kept `bytes` of lines out of a copy, as its refresh keeps what
+/// shaders wrote lately for RT (`VICTORY_HWRT_CARD_INPUTS`).
+pub(crate) fn rt_kept(bytes: u64) {
+    count(RT_KEPT, bytes);
+}
+
 /// The old path refreshed a copy in the arena: `bytes` copied in `us`
 /// (`super::mirror::refreshed`).
 pub(crate) fn old_path(bytes: u64, us: u64) {
@@ -644,7 +666,7 @@ pub(crate) fn line(frames: f64) {
         "arena line refresh (VICTORY_ARENA_LINE_REFRESH=1), a frame: {:.1} drains, {:.2} ms; refreshed by lines {:.0} (a copy and \
          a block each), {:.0} lines, {:.2} MB ({:.2} MB of title memory read); noted in registered blocks {:.2} MB by their writers, \
          {:.2} MB by 4 KiB parts, {:.2} MB by whole blocks; {:.1} due blocks noted at submissions; {:.0} lines left under shaders' \
-         writes for later; uses marked, no refresh step, {:.0}, marks taken as refreshes after a write of the arena {:.0} ({:.1} \
+         writes for later, {:.3} MB kept out for RT inputs; uses marked, no refresh step, {:.0}, marks taken as refreshes after a write of the arena {:.0} ({:.1} \
          submissions); left to the old path: [{}]; the old path in the arena: {:.0} refreshes, {:.2} MB, {:.2} ms; copies \
          registered {:.1}, made ready {:.1}; {blocks} blocks registered",
         per(c[DRAINS]),
@@ -658,6 +680,7 @@ pub(crate) fn line(frames: f64) {
         per(c[NOTED_WHOLE]) / 1e6,
         per(c[SWEPT]),
         per(c[LEFT_LINES]),
+        per(c[RT_KEPT]) / 1e6,
         per(c[MARKS]),
         per(c[MARKS_REFRESHED]),
         per(c[CLOSED]),
@@ -732,7 +755,7 @@ mod tests {
 
     #[test]
     fn refusals_are_numbered_back_to_their_reasons() {
-        for why in [Why::NotReady, Why::Written, Why::Edge, Why::TooBig, Why::Switch, Why::ArenaChanged] {
+        for why in [Why::NotReady, Why::Written, Why::RtInputs, Why::Edge, Why::TooBig, Why::Switch, Why::ArenaChanged] {
             assert_eq!(WHYS_BY_NUMBER[why as usize] as usize, why as usize);
             assert!(REFUSED as usize + why as usize <= u8::MAX as usize);
         }

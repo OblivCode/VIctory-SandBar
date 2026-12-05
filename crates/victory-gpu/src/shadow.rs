@@ -6241,6 +6241,12 @@ impl Shadow {
         self.line.load(Ordering::Acquire)
     }
 
+    /// Whether shaders wrote it lately, as `crate::rtcard` notes it: its
+    /// refreshes keep what they wrote out (`VICTORY_HWRT_CARD_INPUTS`).
+    pub(crate) fn rt_marked(&self) -> bool {
+        self.rtcard.any()
+    }
+
     /// [`Shadow::line_state`] is `state` from here on.
     pub(crate) fn set_line_state(&self, state: u8) {
         self.line.store(state, Ordering::Release);
@@ -6285,6 +6291,21 @@ impl Shadow {
             Vec::new()
         };
         let (free, left) = crate::arena::lines::around(&clipped, &busy);
+        // `VICTORY_HWRT_CARD_INPUTS` (`crate::rtcard`): what a shader of
+        // another list wrote lately that an RT build reads (with
+        // `VICTORY_CARD_INPUTS_ALL`, anything a shader wrote lately, in a copy
+        // in the card's memory) is kept out, as a refresh keeps it
+        // ([`Shadow::card_inputs`]: there only the dwords the CPU rewrote are
+        // taken, and sent; in a copy in the PC's memory none).
+        let free: Vec<(usize, usize)> = if crate::rtcard::tracking() && self.rtcard.any() {
+            let all: usize = free.iter().map(|r| r.1 - r.0).sum();
+            let rest: Vec<(usize, usize)> =
+                self.card_inputs(free.into_iter().map(|(a, b)| (a, b, true)).collect()).into_iter().map(|r| (r.0, r.1)).collect();
+            crate::arena::lines::rt_kept(all.saturating_sub(rest.iter().map(|r| r.1 - r.0).sum::<usize>()) as u64);
+            rest
+        } else {
+            free
+        };
         let keep_stores = self.card.is_some() && self.changes_only.load(Ordering::Relaxed);
         let mut put = Vec::with_capacity(free.len());
         let mut bytes = 0;
