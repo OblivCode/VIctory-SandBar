@@ -111,7 +111,7 @@ struct List {
     compute_root_headers: [u32; 128],
     pipeline_shadow: [u32; 8],
     /// Newer titles' lists are larger: the title's state flush
-    /// (title+0x32786) copies a pipeline's 32 bytes to +0x544..+0x564 and
+    /// copies a pipeline's 32 bytes to +0x544..+0x564 and
     /// tests +0x548, so its layout runs past 0x560. Its size is unknown;
     /// this keeps our fields clear of whatever the title writes there.
     newer: [u32; 256],
@@ -3303,7 +3303,7 @@ fn indirect_buffer_address(base: u64, width: u64, offset: u64, bytes: u64) -> Op
 }
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
-/// offset)`. The title's signatures (title+0x2479466, 2026-11-24)
+/// offset)`. The title's signatures (as it made them, 2026-11-24)
 /// hold one argument each: draw (stride 16), indexed draw (20), dispatch
 /// (12), mesh dispatch (12), and the console's single-pass dispatch, type
 /// 105 (stride 12: the three group counts; its flags live in the
@@ -3422,7 +3422,7 @@ impl ValueWait {
     /// read, `crate::host::copy_mapped`). Asking Windows first whether the
     /// memory is committed (`VirtualQuery`) walks the page tables to the
     /// end of the region: the title keeps these values in a 1.1 GB
-    /// allocation (0xd00000000), where one question took about 8 ms, and a
+    /// allocation, where one question took about 8 ms, and a
     /// queue asks at every submission and every signal, for each queue that
     /// stands at a wait (the title has five queues). That was
     /// 1.0-2.2 s of every cutscene frame on the thread that submits (runs
@@ -4481,7 +4481,7 @@ const fn newer_slot(slot: usize) -> usize {
 
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `Barrier(group count, groups)`, with 16-byte groups `(type, count,
-/// barriers)` and 40-byte buffer barriers (title+0x95e0 builds them).
+/// barriers)` and 40-byte buffer barriers (a function of the title's builds them).
 /// 0x470: `OMSetSampleMaskX(quad sample mask)`, from the title's state
 /// flush. 0x4a0: `AllocateFromCommandAllocatorX`.
 const NEWER_METHODS: [(usize, *const ()); 3] = [

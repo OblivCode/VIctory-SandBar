@@ -99,7 +99,7 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     // texture database. A package without it (a `data/ttdb` of another
     // packaging: `ttdb_peds.ttpf`, `ttdb_props.ttpf`, `textures_loose.ttpf`
     // and no `graphics` folder) never opens it, and the title stops at its
-    // own breakpoint, +0x3e42541, with nothing saying why (#421, #595,
+    // own breakpoint, with nothing saying why (#421, #595,
     // #1622).
     required_files: &[RequiredFile {
         path: "data/ttdb/graphics/ttdb_graphics.ttpf",

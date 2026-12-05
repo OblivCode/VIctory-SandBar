@@ -6643,7 +6643,7 @@ impl Shadow {
     /// title's threads write the same buffers while the GPU runs (its
     /// command memory shares the big GPU heap with what shaders write), and
     /// putting back the copy's older bytes there broke the title's own
-    /// records (a fence list read as -1, title+0x4e9b54a). Returns the bytes
+    /// records (a fence list read as -1 in its frame allocator). Returns the bytes
     /// written. The range must lie in ranges declared with
     /// [`Shadow::writing`] and not yet done: `Host::execute` passes the
     /// union of a submission's ranges, each byte once, then calls
@@ -7343,7 +7343,7 @@ impl Shadow {
             if !busy.is_empty() {
                 // Around ranges shaders are writing: collect the free gaps and
                 // ask `watch::writes` ONCE for their whole span instead of once
-                // per gap (a large heap like 174 MB `0x28aa0000` can have 20+
+                // per gap (a large heap like a 174 MB one can have 20+
                 // pending ranges), then copy only the free gaps.
                 busy.sort_unstable();
                 let mut gaps: Vec<(usize, usize)> = Vec::with_capacity(busy.len() + 1);

@@ -152,7 +152,7 @@ const TITLE_TOP_BITS: u32 = 37;
 /// (`VICTORY_TITLE_SPARE_MB`, 8,192 by default, 0: none). On some PCs the
 /// window is full by the time the title asks for its 6.5 GB heap
 /// (`XMemVirtualAlloc refused size=6538919936 ... os error 8`, then the
-/// crash at +0x1e6c284): reservations made after ours take it. The spare
+/// crash that follows): reservations made after ours take it. The spare
 /// is given back and the title's request is tried again.
 static TITLE_SPARE: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 
@@ -208,7 +208,7 @@ pub fn reserve_title_spare() {
 /// allocate before the title's first reservations, and on one PC (#4043,
 /// Series S, RTX 4080) they left 81 free runs below 4 GiB, the largest 9 MB:
 /// the title's 185 MB 32-bit reservation was refused and it stopped at its
-/// breakpoint (+0x19f4f58) before its window opened. Taken from the top
+/// breakpoint before its window opened. Taken from the top
 /// (MEM_TOP_DOWN): the title's own walk fills from the bottom. Given back on a
 /// refusal.
 static LOW_SPARE: std::sync::Mutex<usize> = std::sync::Mutex::new(0);

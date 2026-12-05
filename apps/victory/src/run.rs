@@ -70,7 +70,7 @@ const ARCHIVE_CHECK_ENV: &str = "VICTORY_ARCHIVE_CHECK";
 /// superboynick in Marvisak/VIctory#12), so one that is not is damaged. In
 /// Marvisak/VIctory#3492 a resumed download had left a file of the right size with its first
 /// 16 MiB zeroed (`pack\story000_restofworld\story000_restofworld.rpf`), and the title
-/// trapped at +0x29defb1 one to four minutes into the start, which names nothing. Blocks
+/// trapped one to four minutes into the start, which names nothing. Blocks
 /// zeroed further in are not seen here.
 #[cfg(windows)]
 fn damaged_archives(title_dir: &Path) -> Vec<std::path::PathBuf> {
@@ -454,7 +454,7 @@ pub fn run(
         Some(build) => {
             println!("build          {} ({hash})", build.label);
             // The archive the title opens first: without it, or with another file in its
-            // place, the title stops in its package mounts at a breakpoint (+0x2237178)
+            // place, the title stops in its package mounts at a breakpoint
             // before any window, which names nothing (Marvisak/VIctory#8 and #12).
             if execute {
                 let title_dir = exe.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -654,7 +654,7 @@ pub fn run(
         );
         println!("missing dlls   {message}");
         // None of their imports can be bound, so the title stops at its first
-        // call into one (the game, build 1.0.2.1, at +0x2237178 during
+        // call into one (the game, build 1.0.2.1, during
         // System Init, #930) with nothing saying why. Stubs only if asked for.
         if execute && matches!(unimplemented, Unimplemented::Trap) {
             anyhow::bail!(
@@ -995,10 +995,10 @@ fn timers(base: usize, size: usize) {
 }
 
 /// The title's watchdog thread ends the process when the title's heartbeat has not changed for 30
-/// one-second ticks: it writes `0x4D8BD421` to address 0 (`+0x23cf683`, an access violation
+/// one-second ticks: it writes `0x4D8BD421` to address 0 (an access violation
 /// that reads as a crash). Here a stall that recovers (a long shader build or stream-in on a slow
-/// PC) is not a hang, and every run on an RTX 5060 Laptop that ended at `+0x23cf683` had stood 30 s
-/// with its frames stopped first. Bit 0 of the byte at `+0x71b6340` is the watchdog's quit flag:
+/// PC) is not a hang, and every run on an RTX 5060 Laptop that ended at that write had stood 30 s
+/// with its frames stopped first. Bit 0 of a global byte of the title's is the watchdog's quit flag:
 /// set, its thread leaves before it counts (found in an earlier fork's issue #1428). Set here
 /// only for the image this was read from: the trap must be where it was found. Set again every
 /// half second, as the title may clear it while it starts. `VICTORY_TITLE_WATCHDOG=1`: the

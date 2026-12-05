@@ -1,12 +1,12 @@
 //! Native 1:1 mouse camera aiming hook for the title
-//! (build 1.0.2.1; RVAs from the preferred base `0x140000000`), enabled by
+//! (build 1.0.2.1; RVAs from its preferred base), enabled by
 //! default (`VICTORY_NATIVE_MOUSE=0` disables it).
 //!
-//! Hooks `look_pull_140e4e3d0` (`0x140e4e3d0`), the single unified consumer
+//! Hooks the look pull function, the single unified consumer
 //! that populates the `LookInputBlock` `(dHeading, dPitch)` radian deltas for
-//! both consumer cameras (`camOrbitAimRigNode::Update` at `0x14420a0e0` and
-//! `camFirstPersonOrFreeCam::Update` at `0x143220c70`). On return from
-//! `0x140e4e3d0`, accumulated raw mouse deltas `(dx, dy)` are scaled by
+//! both consumer cameras (`camOrbitAimRigNode::Update` and
+//! `camFirstPersonOrFreeCam::Update`). On return from
+//! the look pull, accumulated raw mouse deltas `(dx, dy)` are scaled by
 //! sensitivity and the engine's own zoom/FOV scale (`[this + 0x30]`,
 //! `[this + 0x34]`) and added directly into the output radian deltas
 //! `[this + 0x00]` (`Heading`) and `[this + 0x04]` (`Pitch`).
@@ -22,9 +22,9 @@ use crate::modules::gameinput;
 const PREFERRED: usize = 0x1_4000_0000;
 const LOOK_PULL: usize = 0x00e4_e3d0;
 const LOOK_PULL_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
-/// Engine millisecond timestamp (`u32`) read by `look_pull_140e4e3d0` at `+0xe4e5fb`.
+/// Engine millisecond timestamp (`u32`) read by the look pull function.
 const ENGINE_TIME_MS: usize = 0x0abb_ef40;
-/// UI / Frontend / Pause / Radial wheel globals (RVAs from preferred base `0x140000000`).
+/// UI / Frontend / Pause / Radial wheel globals (RVAs from the preferred base).
 const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
 const USER_PAUSE: usize = 0x0abb_e2e0;
 const MENU_PAUSE: usize = 0x0abb_e2e1;
@@ -35,18 +35,18 @@ const LOCAL_PLAYER: usize = 0x0ab5_6e38;
 const UI_HUD_MGR: usize = 0x0999_abd8;
 const HUD_STD_STATE_VFN: usize = 0x04df_8430;
 
-/// Entity & ECS globals for pure-memory vehicle/seat detection (v1.0.2.1, base `0x140000000`).
-const ENTITY_TYPE_VEHICLE: u8 = 2; // pool[2] (`0x0abb_e7d0`), handle bits `0x0004_0000`
-const ENTITY_TYPE_PED: u8 = 3; // pool[3] (`0x0abb_6918`), handle bits `0x0006_0000`
+/// Entity & ECS globals for pure-memory vehicle/seat detection (v1.0.2.1, RVAs).
+const ENTITY_TYPE_VEHICLE: u8 = 2; // pool[2], handle bits `0x0004_0000`
+const ENTITY_TYPE_PED: u8 = 3; // pool[3], handle bits `0x0006_0000`
 const INVALID_HANDLE_IDX: u32 = 0x0001_ffff;
 
-/// `CVehicleModelInfo` (`[veh + 0x20]`) aircraft check (`0x140193530`, `0x14213bce0`, `0x14031a9bb`).
+/// `CVehicleModelInfo` (`[veh + 0x20]`) aircraft check (as three of the title's functions make it).
 const MODEL_TYPE_MASK: u8 = 0x07;
 const MODEL_TYPE_VEHICLE: u8 = 5; // `(u8 [model_info + 0x99] & 7) == 5` (`MI_TYPE_VEHICLE`)
 const VEH_MODEL_TYPE_OFF: u64 = 0x1dc; // `u32` `eVehicleType`: 0=car, 1=plane, 2=quad, 5=heli, 6=blimp, 7=bike, 8=bicycle, 9..=11=boat, 12..=13=train
 const VEH_TYPE_AIRCRAFT_MASK: u32 = 0x62; // `(1 << 1) | (1 << 5) | (1 << 6)`: plane, heli, blimp
 
-/// `CPed` (`0x60000`) ECS component table (`0x144dd7540`, `0x144da10f0`).
+/// `CPed` (`0x60000`) ECS component table (as two of the title's lookups read it).
 const PED_COMP_STRIDE: usize = 0x0abb_eecc; // u32 stride per ped index
 const PED_COMP_MAP: usize = 0x0abb_eed8; // *const u16 (0xffff = absent)
 const PED_COMP_POOLS: usize = 0x0abb_eee8; // *const u8: +comp*16 = base ptr (u64), +comp*16+8 = elem size (u64)
@@ -54,26 +54,26 @@ const PED_COMP_VEH_ALT: usize = 0x46; // fallback seated vehicle ptr (`+0xdb2 & 
 const PED_COMP_VEHICLE: usize = 0x47; // primary ped-vehicle state (`+0x10 & 0x20`, `+0x898`)
 const PED_IN_VEHICLE_BIT: u32 = 0x20;
 
-/// `CPed::ms_pPool` (`0x144eb3809`) & `ENTITY_POOLS[3]` (`0x0abb_e7c0 + 3 * 8`) fallback.
+/// `CPed::ms_pPool` & `ENTITY_POOLS[3]` (the entity pools' fourth entry) fallback.
 const PED_POOL: usize = 0x0abb_6918;
 const ENTITY_POOL_PED: usize = 0x0abb_e7d8;
 
-/// Global per-entity-type ECS registry (`0x144eb3780`, inline table at `base + 0x0abb_f3b0`, stride `0x238`).
+/// Global per-entity-type ECS registry (an inline table in the image's data, stride `0x238`).
 /// Offset `+0x77` holds the `CSeatComponent` slot index (`0xff` = absent); `seat_comp + 0x40` is `CSeatManager`.
 const GLOBAL_COMP_REGISTRY: usize = 0x0abb_f3b0;
 const GLOBAL_COMP_REG_STRIDE: usize = 0x238;
 const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 
-/// `camFollowAutoCenter::Update` call site (`0x1407c5ee1 -> 0x140b69900`).
+/// `camFollowAutoCenter::Update` call site and its target.
 const AUTO_CENTER_CALL_SITE: usize = 0x007c_5ee1;
 const AUTO_CENTER_TARGET: usize = 0x00b6_9900;
 
-/// Verified RAGE `joaat` HUD component hashes (`0x14012ac20`, `0x1427899c7`, `0x1427899e9`).
+/// Verified RAGE `joaat` HUD component hashes (as the title's own code compares them).
 const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): Weapon / Equipment / Radio wheel
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
 
-/// Interactive Map UI / InputHandler / MapCam globals & hooks (v1.0.2.1, base `0x140000000`).
+/// Interactive Map UI / InputHandler / MapCam globals & hooks (v1.0.2.1, RVAs).
 const MAP_MGR: usize = 0x074f_c260;
 const MAP_INPUT_HANDLER_VTABLE: usize = 0x061b_ae50;
 const MAP_UPDATE_ENTRY: usize = 0x0232_2ea0;
@@ -110,7 +110,7 @@ const MAP_MGR_RESET_IDLE: usize = 0x022d_dfc0;
 const MAP_MGR_RESET_IDLE_PROLOGUE: [u8; 8] = [0xc7, 0x81, 0xb8, 0x04, 0x00, 0x00, 0x00, 0x00];
 const MAP_UPDATE_STALE_US: u64 = 250_000;
 
-/// UI focus & hover hit-test RVAs & prologues (v1.0.2.1, base `0x140000000`).
+/// UI focus & hover hit-test RVAs & prologues (v1.0.2.1).
 const UI_SCREENS_LOOP: usize = 0x022b_f310;
 const UI_SCREENS_LOOP_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20];
 const FWUI_GET_BOUNDS: usize = 0x0108_abf0;
@@ -302,7 +302,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
 }
 
 unsafe fn reset_spring(spring: *mut u8, val: f32) {
-    // Matches `camDampedSpring::Reset` (`0x1453e9e70` / `0x14076ff70`):
+    // Matches `camDampedSpring::Reset` (both of the title's copies):
     // `+0x00 = val`, `+0x04 = 0.0` (velocity), `+0x10 = val`, `+0x18 = 1.0`.
     // SAFETY: caller guarantees `spring` points to a 0x1c-byte damped spring.
     unsafe {
@@ -319,7 +319,7 @@ unsafe fn apply_auto_center_hold(ac: u64, cur_h: f32, cur_p: f32) {
     }
     let out = [cur_h, cur_p, 0.0f32, 0.0f32];
     // SAFETY: `ac` is a live `camFollowAutoCenter` instance whose layout matches
-    // `0x140b69900` (`Update`) and `0x140b6a610` (`Reset`).
+    // the title's `Update` and `Reset`.
     unsafe {
         let out_ptr = ((ac + 0xe8) as *const u64).read_unaligned();
         if ptr_ok(out_ptr) {
@@ -331,7 +331,7 @@ unsafe fn apply_auto_center_hold(ac: u64, cur_h: f32, cur_p: f32) {
         reset_spring(ac_ptr.add(0x64), 0.0);
         reset_spring(ac_ptr.add(0x80), cur_h);
         reset_spring(ac_ptr.add(0x9c), cur_p);
-        // `camFollowAutoCenter::Reset` (`0x140b6a610`) zeroes `+0x178` and leaves `+0x17c` untouched.
+        // `camFollowAutoCenter::Reset` zeroes `+0x178` and leaves `+0x17c` untouched.
         ac_ptr.add(0x178).cast::<f32>().write_unaligned(0.0);
     }
 }
@@ -531,7 +531,7 @@ unsafe fn ensure_map_cursor_ready(base: usize, handler: u64) {
     }
     // SAFETY: `handler` is a validated live `MapInputHandler*` on the map update thread,
     // and helper prologues were validated at install time. Initializes the cursor only when
-    // inactive (`+0x159 == 0`), matching `MapInputHandler::OnInputEvent` (`0x1423237a6`),
+    // inactive (`+0x159 == 0`), matching `MapInputHandler::OnInputEvent`,
     // without touching `MapCam + 0x3cc` (`m_bInteriorMode`).
     unsafe {
         if ((handler + 0x159) as *const u8).read() == 0 {
@@ -578,7 +578,7 @@ unsafe fn is_map_handler_bound(base: usize, handler: u64) -> bool {
     if base == 0 || !ptr_ok(handler) {
         return false;
     }
-    // SAFETY: `handler` is pointer-validated; matches vtable `0x1461bae50`,
+    // SAFETY: `handler` is pointer-validated; matches the handler's vtable,
     // root uiBehavior active byte (`+0x3c != 0`), and live input binding (`+0x48 != 0`).
     unsafe {
         if (handler as *const u64).read_unaligned() != (base + MAP_INPUT_HANDLER_VTABLE) as u64 {
@@ -659,7 +659,7 @@ unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
     {
         return;
     }
-    // SAFETY: `callhook`'s saved volatile registers at `call MAP_SET_CURSOR_NORM` (`0x142323392`).
+    // SAFETY: `callhook`'s saved volatile registers at `call MAP_SET_CURSOR_NORM`.
     let regs = unsafe { &*regs };
     let base = BASE.load(Ordering::Acquire);
     if base == 0 || !ptr_ok(regs.rcx) || !ptr_ok(regs.rdx) {
@@ -740,8 +740,8 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
             if MAP_HELPERS_OK.load(Ordering::Relaxed) && mouse_cursor {
                 ensure_map_cursor_ready(base, handler);
                 // Keep `MapCam + 0x48b` non-zero while mouse cursor mode is active so
-                // `0x1422da940` never sticky-locks `[MapCam + 0x474]` past `snap_radius`
-                // (`0x142324ec6`) or pulls the camera toward a hovered blip (`0x1422c7a29`).
+                // the title's map camera update never sticky-locks `[MapCam + 0x474]` past
+                // `snap_radius` or pulls the camera toward a hovered blip.
                 ((rax + 0x48b) as *mut u8).write(2);
                 let norm_xy = gameinput::ui_cursor_norm();
                 type SetCursorNormFn = unsafe extern "C" fn(u64, *const [f32; 2]);
@@ -884,7 +884,7 @@ unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -
                 if vfn != (base + HUD_STD_STATE_VFN) as u64 {
                     return false;
                 }
-                // Matches `0x1452295a0`: state == 2, suppress == 0, and visibility bits `((vis & 2) != 0) || ((vis & 1) == 0)`.
+                // Matches the title's own check: state == 2, suppress == 0, and visibility bits `((vis & 2) != 0) || ((vis & 1) == 0)`.
                 let state = unsafe { ((comp + 0x3a) as *const u8).read() };
                 if state != 2 {
                     return false;
@@ -949,7 +949,7 @@ unsafe fn widget_from_holder(holder: u64) -> Option<u64> {
     if !ptr_ok(holder) {
         return None;
     }
-    // SAFETY: `holder` is a validated widget holder (`0x14530dc70` reads `+0x10`).
+    // SAFETY: `holder` is a validated widget holder (the title's getter reads `+0x10`).
     let w = unsafe { ((holder + 0x10) as *const u64).read_unaligned() };
     ptr_ok(w).then_some(w)
 }
@@ -959,7 +959,7 @@ unsafe fn is_widget_visible(w: u64) -> bool {
         return false;
     }
     // SAFETY: `w` is a validated `fwuiWidget*`; checks vtable pointer and visibility bytes
-    // matching `0x14530e200` and `0x142a2b0b9..0x142a2b0c9`.
+    // matching the title's own visibility checks.
     unsafe {
         let vtbl = (w as *const u64).read_unaligned();
         if !ptr_ok(vtbl) {
@@ -976,7 +976,7 @@ unsafe fn is_focus_input_active(ctrl_or_mgr: u64) -> bool {
     if !ptr_ok(ctrl_or_mgr) {
         return false;
     }
-    // SAFETY: matches `0x14232f2f0`: `*(ptr + 0x48)` != 0 && `u8[p48 + 0x20]` != 0.
+    // SAFETY: matches the title's own check: `*(ptr + 0x48)` != 0 && `u8[p48 + 0x20]` != 0.
     unsafe {
         let p48 = ((ctrl_or_mgr + 0x48) as *const u64).read_unaligned();
         ptr_ok(p48) && ((p48 + 0x20) as *const u8).read() != 0
@@ -1508,7 +1508,7 @@ pub fn is_menu_or_paused() -> bool {
 
 /// Resolves an entity's ECS component pointer from a `(stride, map, pools)` table.
 ///
-/// Matches the title, v1.0.2.1 (`0x144e63d10` / `0x14529f640` / `0x140adfb80` / `0x144fc0920`).
+/// Matches the title, v1.0.2.1 (four of its lookups do the same).
 unsafe fn ecs_slot_ptr(
     ent_idx: usize,
     stride: usize,
@@ -1582,7 +1582,7 @@ unsafe fn ped_from_pool_ref(base: usize, ped_ref: u32) -> Option<u64> {
     if idx == INVALID_HANDLE_IDX {
         return None;
     }
-    // SAFETY: reads `CPed::ms_pPool` (`0x144eb3809`) or `ENTITY_POOLS[3]` guarded by `ptr_ok` & masks.
+    // SAFETY: reads `CPed::ms_pPool` or `ENTITY_POOLS[3]` guarded by `ptr_ok` & masks.
     unsafe {
         let mut pool = ((base + PED_POOL) as *const u64).read_unaligned();
         if !ptr_ok(pool) {
@@ -1619,8 +1619,8 @@ unsafe fn vehicle_ped_is_in(base: usize, local_player: u64, ped_handle: u32) -> 
     if !ptr_ok(local_player) {
         return None;
     }
-    // SAFETY: verifies `local_player` entity type is `CPed` (3), then queries `0x47` (`0x144dd7540`,
-    // `+0x10 & 0x20` + `+0x898`) with `0x46` (`0x144da10f0`, `+0xdb2 & 1` + `+0xda0`) fallback.
+    // SAFETY: verifies `local_player` entity type is `CPed` (3), then queries `0x47`
+    // (`+0x10 & 0x20` + `+0x898`) with `0x46` (`+0xdb2 & 1` + `+0xda0`) fallback.
     unsafe {
         if ((local_player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
             return None;
@@ -1656,7 +1656,7 @@ unsafe fn veh_seat_comp(base: usize, veh_handle: u32) -> Option<u64> {
         return None;
     }
     let type_idx = ((veh_handle >> 17) & 0x1f) as usize;
-    // SAFETY: reads `GLOBAL_COMP_REGISTRY` (`0x144eb3780`) at `base + 0x0abb_f3b0`.
+    // SAFETY: reads `GLOBAL_COMP_REGISTRY` in the mapped image's data.
     unsafe {
         let reg = base + GLOBAL_COMP_REGISTRY + type_idx * GLOBAL_COMP_REG_STRIDE;
         let stride = ((reg + 0x14) as *const u32).read_unaligned() as usize;
@@ -1671,7 +1671,7 @@ unsafe fn veh_seat_comp(base: usize, veh_handle: u32) -> Option<u64> {
 }
 
 unsafe fn is_ped_driver_of_vehicle(base: usize, veh: u64, local_player: u64) -> bool {
-    // SAFETY: queries `0x144eb3750` + `0x144eb37f0` `CSeatManager` (`seat_comp + 0x40`)
+    // SAFETY: queries the vehicle's `CSeatManager` (`seat_comp + 0x40`) as the title does
     // and resolves the driver seat pool reference via `CPed::ms_pPool`.
     unsafe {
         let veh_handle = ((veh + 0x9c) as *const u32).read_unaligned();
@@ -1694,8 +1694,8 @@ unsafe fn is_aircraft_vehicle(veh: u64) -> bool {
         return false;
     }
     // SAFETY: `veh_untagged` is a validated `CVehicle` (`+0x20` = `CVehicleModelInfo*`,
-    // `0x140193530` / `0x14213bce0`); `+0x99 & 7 == 5` verifies `MI_TYPE_VEHICLE` and
-    // `+0x1dc` holds `eVehicleType` (`0x62` bitmask = 1 Plane, 5 Heli, 6 Blimp per `0x14031a9bb`).
+    // as the title reads it); `+0x99 & 7 == 5` verifies `MI_TYPE_VEHICLE` and
+    // `+0x1dc` holds `eVehicleType` (`0x62` bitmask = 1 Plane, 5 Heli, 6 Blimp, as the title tests it).
     unsafe {
         let model_info = ((veh_untagged + 0x20) as *const u64).read_unaligned();
         if !ptr_ok(model_info) {
@@ -2140,7 +2140,7 @@ mod tests {
             veh.0[0x30] = ENTITY_TYPE_VEHICLE;
             write_u32(&mut veh.0, 0x9c, veh_handle);
 
-            // Wire `CPed::ms_pPool` (`0x0abb_6918`).
+            // Wire `CPed::ms_pPool`.
             write_u64(&mut ped_pool, 0x00, ped_storage_ptr);
             write_u32(&mut ped_pool, 0x08, 0x100);
             write_u64(&mut ped_pool, 0x28, ped_flags.as_ptr() as u64);

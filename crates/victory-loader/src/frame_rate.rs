@@ -5,29 +5,29 @@
 //! What the title does (game_scarlett_master.exe 1.0.2.1, image offsets):
 //!
 //! - Its graphics settings hold a frame rate (+0x210 of the settings object,
-//!   30 on Series X). Two functions that apply the settings, +0x1e0fb30 and
-//!   +0x22434a0, turn it into a frame time: `frame_us = 1e6 /
+//!   30 on Series X). Two functions that apply the settings turn it into a
+//!   frame time: `frame_us = 1e6 /
 //!   clamp(rate)`, 0 and 1000 or more being 1000 (the code's "no limit"),
-//!   stored at +0x98f84ac.
-//! - +0x247ab10 sets the frame interval from it: the display's rate is 60,
+//!   stored in a global of the title's.
+//! - Another function sets the frame interval from it: the display's rate is 60,
 //!   or 120 if its mode list (the output's `GetDisplayModeList`) has a
-//!   120 Hz mode (+0x2481ca0); the divisor is `min(display / rate, 4)`, or
-//!   1 for a rate above the display's; the interval is a table at
-//!   +0x61ece60 (`[16667, 16667, 33333, 50000, 66667]` at 60 Hz, `[8333,
+//!   120 Hz mode (a function of its own asks); the divisor is `min(display / rate, 4)`, or
+//!   1 for a rate above the display's; the interval is a table in the
+//!   title's data (`[16667, 16667, 33333, 50000, 66667]` at 60 Hz, `[8333,
 //!   8333, 16667, 25000, 33333]` at 120 Hz) and goes to
 //!   `SetFrameIntervalX` (device +0x270), with `ScheduleFrameEventX`
 //!   (+0x278) after it. At 30 and 60 Hz: 33,333 us, the flat 33.3 ms of the
 //!   menus and videos.
-//! - +0x120530, once a flag (+0x7453ec9, set by +0x21b77c0) is up, is a
+//! - One function, once a flag (a global another function sets) is up, is a
 //!   limiter of its own on `QueryPerformanceCounter`: it waits until
 //!   `1000 / trunc(1e6 / frame_us)` ms have passed since the last frame.
-//! - +0x3eaf5d0 hands `1e6 / frame_us` to scripts, and +0x234490 scales
+//! - One function hands `1e6 / frame_us` to scripts, and another scales
 //!   per-frame amounts by it (1.0 below 60 except 0.7 at 40, 0.5 from 60).
 //!
-//! - The simulation: +0x22264d0 hands each of its timers the real time
-//!   since the last frame (`QueryPerformanceCounter`); +0x2226040 makes the
-//!   step of it, at most 1/15 s and at least `1 / rate` (+0x6849844, made
-//!   at +0x22435de and +0x2241190 from +0x2241fd0, which reads the same
+//! - The simulation: one function hands each of its timers the real time
+//!   since the last frame (`QueryPerformanceCounter`); another makes the
+//!   step of it, at most 1/15 s and at least `1 / rate` (a global, made
+//!   in two places from what a third function returns, which reads the same
 //!   setting). So at 30 every frame shorter than 33.3 ms still moves game
 //!   time 33.3 ms: a fixed 30 Hz step for fast frames, delta time for slow
 //!   ones.
@@ -35,7 +35,7 @@
 //! So reporting a 120 Hz display alone changes nothing at 30 (divisor 4,
 //! 33,333 us). Here the two loads of the setting (`mov eax, [reg+210h]`)
 //! become `mov eax, rate ; nop`, so the title's frame time, interval and
-//! own limiter follow the rate asked for, and +0x2241fd0 returns the rate
+//! own limiter follow the rate asked for, and that third function returns the rate
 //! too (1000 for no limit), so the shortest step follows; the setting
 //! itself is left as it is. Each site's bytes, from the load to the store of the frame time, are
 //! compared before anything is written, by their length and BLAKE3 hash (no
@@ -122,8 +122,8 @@ pub enum Kind {
     /// `mov eax, [reg+210h]` before the frame time is made of it: becomes
     /// `mov eax, rate ; nop` (6 bytes).
     Load,
-    /// +0x2241fd0, the rate the timers' shortest step is made of (`1 /
-    /// rate`, +0x6849844): `cmp dword [rax+210h], 0` becomes `mov eax, rate
+    /// The function that returns the rate the timers' shortest step is made of
+    /// (`1 / rate`): `cmp dword [rax+210h], 0` becomes `mov eax, rate
     /// ; jmp` to its `vcvtsi2ss` (7 bytes). Left as it was, the timers step at
     /// least 1/30 s however short the frame: at 60 frames a second the game
     /// ran at twice its speed (run fps-1, menus). For no limit, 1000.
@@ -132,21 +132,21 @@ pub enum Kind {
 
 /// The three reads (game_scarlett_master.exe 1.0.2.1, image offsets).
 pub const SITES: [Site; 3] = [
-    // +0x1e0fb30: mov eax, [rdi+210h] ... mov [+0x98f84ac], eax
+    // The first settings function: mov eax, [rdi+210h] ... mov [frame time], eax
     Site {
         at: 0x1e0fc62,
         kind: Kind::Load,
         len: 56,
         hash: "cd1788fdbef9991dd4f69d96f68c438bd9b739b149e532c4839db140f95ad6e7",
     },
-    // +0x22434a0: mov eax, [rsi+210h] ... mov [+0x98f84ac], eax
+    // The second settings function: mov eax, [rsi+210h] ... mov [frame time], eax
     Site {
         at: 0x224359a,
         kind: Kind::Load,
         len: 58,
         hash: "dbf806417dd47b8d671825844b93516843e04d5c43cc3bc157cd473d9b905e50",
     },
-    // +0x2241fd0: cmp dword [rax+210h], 0 ; je ; call ; mov eax, [rax+210h] ; vcvtsi2ss xmm0, xmm0, rax
+    // The rate function: cmp dword [rax+210h], 0 ; je ; call ; mov eax, [rax+210h] ; vcvtsi2ss xmm0, xmm0, rax
     Site {
         at: 0x2241fdb,
         kind: Kind::SimRate,
@@ -156,10 +156,10 @@ pub const SITES: [Site; 3] = [
 ];
 
 /// Title data worth seeing while it runs (`VICTORY_TIMER_LOG=1`): the frame
-/// time (+0x98f84ac) and the limiter's flag (+0x7453ec9).
+/// time and the limiter's flag.
 pub const FRAME_US: usize = 0x98f84ac;
 pub const LIMITER_ON: usize = 0x7453ec9;
-/// The title's timers (each set up at +0x22261a9 with a step of 0.05 s and
+/// The title's timers (each set up in one place with a step of 0.05 s and
 /// 50 ms): +0 and +4 times, +0xc the step in seconds, +0x10 in milliseconds.
 pub const TIMERS: [usize; 7] = [0xa943788, 0x856c6b4, 0xabbef40, 0xa958358, 0xa958380, 0x74fa558, 0xa943768];
 

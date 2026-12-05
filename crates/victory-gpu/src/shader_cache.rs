@@ -471,8 +471,8 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
 /// descriptor tables (the 32-byte records `descriptor` leaves in the title's
 /// slots) and the nodes of its frame allocator's lists. A count added to a
 /// node's pointer moves it by that many bytes; the title follows it some
-/// frames later and faults in its own code (an access violation at title
-/// image +0x4e9b54a, a read at a pointer plus 0xc: seen on that fork, and in
+/// frames later and faults in its own code (an access violation in the
+/// title's frame allocator, a read at a pointer plus 0xc: seen on that fork, and in
 /// two crash records of our own on an RTX 3080, 2026-12-01). With card pools
 /// the card writes title memory, or a copy landed into it, and nothing on
 /// the CPU side can tell such an add from the title's own data in time.

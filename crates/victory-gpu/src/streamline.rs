@@ -416,7 +416,7 @@ static CHECK_PRESENT_MISSING: AtomicBool = AtomicBool::new(false);
 ///
 /// FSR 3 frame generation needs DLSS *upscaling*, not just DLSS loaded. DLAA
 /// runs DLSS as anti-aliasing at scale 1.0, so it is not upscaling and leaves
-/// the title on its own FidelityFX path, which breaks at victory-image+0x2219650
+/// the title on its own FidelityFX path, which stops at its fatal-error break
 /// (issue #663). Count it as "no DLSS upscaling" for the frame-generation guard.
 fn fsr_needs_dlss(fsr_framegen: bool, mode: Mode, available_dlss: bool) -> bool {
     fsr_framegen && (!available_dlss || mode == Mode::Dlaa)
@@ -458,7 +458,7 @@ pub fn init(asked: &Asked) -> Available {
     // FSR 3 frame generation needs DLSS for the upscaling, on either console. On Series X the
     // title's own FidelityFX takes the Series S sizes only and the title fails without DLSS; on
     // Series S, with its own FidelityFX upscaler running beside our frame generation, the title
-    // stopped on a check (0x80000003 at +0x2219650) seconds into the start (2026-11-27: muted
+    // stopped on a check (0x80000003 at its fatal-error break) seconds into the start (2026-11-27: muted
     // runs here, issues #272, #308 and #331; with DLSS on, both consoles ran). Those Series S
     // starts had the scene at DLAA's scale (frame generation alone keeps it at the picture's
     // size, #308's logs: `images/upscaler-dlaa`), which stops that title with or without FSR 3:
@@ -1541,7 +1541,7 @@ fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
 pub fn upscale(up: &Upscale) -> Taken {
     // DLSS given up: the title's own upscaling alone, as in a start without NVIDIA's files.
     // Nothing is noted for frame generation (turned off with it, `ngx_evaluate_failed`): the
-    // title's FidelityFX beside our frame generation stops the title on a check (+0x2219650).
+    // title's FidelityFX beside our frame generation stops the title on a check (its fatal-error break).
     if DLSS_GIVEN_UP.load(Relaxed) {
         return Taken::No("the driver refused DLSS's upscalings (DLSS and frame generation are off for the run)");
     }

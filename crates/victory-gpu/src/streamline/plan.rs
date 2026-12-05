@@ -77,7 +77,7 @@ impl Mode {
     /// scene size (Series S 1280x720, Series X 2560x1440: 2/3 of the output),
     /// and a larger scene does not fit: its allocator fails on a render
     /// target of that size during loading and stops the title at its
-    /// fatal-error break (0x80000003 at +0x2219650, #663, with or without
+    /// fatal-error break (0x80000003, #663, with or without
     /// frame generation): 0x882000 bytes for Series S at 1080p, 0x1fe0000
     /// (3840x2176 R11G11B10) for Series X at 2160p. DLAA's scene is the
     /// output's full size, so it runs only where that is no larger than the
@@ -104,7 +104,7 @@ impl Mode {
     /// Series S, DLAA is quality. The Series S title renders its scene at
     /// 1280x720 for its 1920x1080 picture (quality's scale). With the scene
     /// at DLAA's 1920x1080 it stops on a check during the boot screens
-    /// (0x80000003 at +0x2219650), its registers there the same each time
+    /// (0x80000003 at its fatal-error break), its registers there the same each time
     /// (a 0x882000-byte request, 64 KiB aligned), whether DLSS asked for
     /// that scale or frame generation alone kept the scene at the picture's
     /// size: issues #308, #331, #663, #707 and #710, with and without FSR 3

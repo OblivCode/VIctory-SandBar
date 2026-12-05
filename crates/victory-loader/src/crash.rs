@@ -507,7 +507,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
 
 #[cfg(feature = "diagnostics")]
 /// A write to address 0: how the title kills itself on purpose. Its GPU
-/// watchdog (the thread at image+0x2215a60) writes there 30 s after the
+/// watchdog (a thread of its own) writes there 30 s after the
 /// frame loop stops.
 fn writes_zero(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD) -> bool {
     record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION

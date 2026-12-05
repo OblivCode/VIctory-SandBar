@@ -1751,7 +1751,7 @@ fn remap_sync() -> bool {
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
 /// pages of a pool (memory the title mapped physical pages into) at the
 /// batches' addresses. The title streams textures into pool pages
-/// and maps them into its tiled heap this way (title+0xf2c470, ranges of
+/// and maps them into its tiled heap this way (one function of its, ranges of
 /// one constant page or of unmapped pages). Done at once, once the flights
 /// sent ahead whose shaders may write the pages have landed
 /// ([`crate::host::land_before_remap`]): every earlier submission has run,
@@ -1897,10 +1897,10 @@ const METHODS: [(usize, *const ()); 18] = [
 /// before it kept in place. First inferred from the title's calls, now as
 /// the console's `ID3D12CommandQueue` has it: the two
 /// are `InsertGpuMarker` 0x70 and `InsertTimingMarker` 0x78, then Signal
-/// 0x80 `(fence, value)`, `GetTimestampFrequency` 0x90 (title+0x24841a6),
+/// 0x80 `(fence, value)`, `GetTimestampFrequency` 0x90,
 /// `SuspendX`/`ResumeX` 0xb8/0xc0, `PresentX` 0x100 and
 /// `ExecuteCommandLists2X` 0x118 `(count, lists, token, flags)`
-/// (title+0x24821dd).
+/// (as the title's calls have them).
 const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }

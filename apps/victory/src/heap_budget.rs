@@ -1,7 +1,7 @@
 //! Room for a full-size scene in the supported Series X retail image (the
 //! game, 1.0.2.1). With the scene drawn at the output's 3840x2160
 //! (`VICTORY_DLSS_MODE=dlaa`, or `VICTORY_NATIVE_4K=1`) the title stops a
-//! few seconds in at its out-of-memory break (+0x2219650): two of its memory
+//! few seconds in at its out-of-memory break: two of its memory
 //! budgets are sized for the console's 2560x1440 scene, and both are
 //! constants of the image, so telling the title of more memory changes
 //! nothing. The two switches below make them bigger before the image is
@@ -11,23 +11,23 @@
 //!
 //! 1. The render-target heap (`VICTORY_RT_HEAP_MB=<MB>`). The title makes
 //!    nine heaps at start from one of two tables of sizes in its read-only
-//!    data (+0x6186250: 0x50 bytes each, a total and then nine sizes; the
+//!    data (0x50 bytes each, a total and then nine sizes; the
 //!    second is the Series X's, 13,312 MB in all). Heap 2 of it (2,199 MB) is
-//!    where the scene's render targets go (+0x1e1d4bd: committed at once,
-//!    then handed to the allocator at +0x71c2808). A 3840x2160 scene has
+//!    where the scene's render targets go (committed at once,
+//!    then handed to the title's allocator). A 3840x2160 scene has
 //!    2.25 times the pixels and does not fit: the break is reached from
-//!    +0x4fac3c0, which found no room for 2 MB or 32 MB. Heap 2 is made the
+//!    the allocator, which found no room for 2 MB or 32 MB. Heap 2 is made the
 //!    size asked and the total raised by as much. On an RTX 5090: 6,000 MB
 //!    still ran out, 8,000 MB runs, 12,000 MB upset the title's allocator.
 //!
 //! 2. The scene pool (`VICTORY_SCENE_POOL_MB=<MB>`). A second pool of
-//!    64 KiB units (+0x1d488a0: 0x2c60 units, 710 MB, on Series X; reserved
-//!    there and checked at +0x2473e83, whose `int3` at +0x2473e88 stopped a
+//!    64 KiB units (0x2c60 units, 710 MB, on Series X; reserved
+//!    in one function and checked in another, whose `int3` stopped a
 //!    full-size start asking 1,357 MB of it once heap 2 had room). Its
 //!    array of one 8-byte entry per unit lies in the title's data, sized
-//!    for the stock count (+0x75eaee0): more units ran past it, over a
-//!    lookup table's count at +0x760b030, which the next lookup read 60 MB
-//!    past the image (an access violation at +0x5524010). So the array
+//!    for the stock count: more units ran past it, over a
+//!    lookup table's count just after it, which the next lookup read 60 MB
+//!    past the image (an access violation). So the array
 //!    goes to a new zeroed section of its own, big enough, and the four
 //!    places that take its address are pointed there, before the count is
 //!    raised. 1,600 MB runs.

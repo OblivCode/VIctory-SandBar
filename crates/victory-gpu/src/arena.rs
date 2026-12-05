@@ -5,7 +5,7 @@
 //!
 //! Why, measured with the copy counter (`crate::copycount`,
 //! `VICTORY_CARD_COPIES=1`, RTX 3080, 2026-12-01): the title reserves one
-//! 16 GiB placeholder (at 0x500000000 in those runs; `XMemVirtualAlloc`
+//! 16 GiB placeholder (at the same address in those runs; `XMemVirtualAlloc`
 //! kind 0x20402000, the 2 MiB and 64 KiB page bits and `MEM_RESERVE`) and
 //! maps physical pages into it; the card reads ~3.4 GB of it. Refreshes
 //! copied 14-19 MB a frame from it, because guard blocks are 64 KiB, of
@@ -78,7 +78,7 @@ pub fn arena_reserved(at: usize, len: usize, protect: u32) {
         return;
     }
     // Only GPU memory: the title's arena asks with protection 0x801 (a GPU
-    // bit set). The first big placeholder of a run (0x100000000, 16 GiB) is
+    // bit set). The first big placeholder of a run (also 16 GiB, lower down) is
     // not it (run arena-upload, 2026-12-01: taken for it, the run fell to
     // 7 fps and the arena stayed guarded).
     if protect & 0xf800 == 0 {

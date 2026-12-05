@@ -12,7 +12,7 @@
 //!
 //! Series S's preset sets three video settings: the legacy UI flag (1), the
 //! legacy UI size (3840x2160) and the output size (1920x1080). Every reader
-//! (the UI layout, the title's screen size `0x92D7924`, the pause map's
+//! (the UI layout, the title's screen size global, the pause map's
 //! target size) takes what it needs from them. Series X's preset has the flag
 //! at 0 and no legacy size, so with a 1440p output its menus and HUD were laid
 //! out on a 2560x1440 stage with their 4K-sized content, 1.5 times too large.
@@ -89,7 +89,7 @@ fn for_monitor((w, h): (u32, u32)) -> (u32, u32) {
     // 5120x1440 at 125% reads 4096x1152) and on taller shapes (2560x1600),
     // the title makes smaller UI targets than the 2560x1440 ones the UI pool
     // is sized for, leaves more than 0x1FFFFF of it over and stops at its
-    // assert (`int3` at `0x247AF2D`, every start). 2560x1440 starts there.
+    // assert (its `int3`, every start). 2560x1440 starts there.
     if h < DEFAULT.1 || u64::from(w) * 9 < u64::from(h) * 16 {
         return DEFAULT;
     }
@@ -124,12 +124,12 @@ const SDR_MODE: u32 = 0x0615_c100;
 const STOCK_SDR_MODE: &str = "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf";
 const LEGACY_UI_WIDTH: u32 = 3840;
 const LEGACY_UI_HEIGHT: u32 = 2160;
-/// The UI memory pool's size in the UI setup at `0x247AD10`: `mov ecx,
+/// The UI memory pool's size in the title's UI setup: `mov ecx,
 /// 0x4000000`, the Series X value (Series S: `0x5200000`, picked by
 /// `cmovne` on the title's Series S check).
 const UI_POOL: u32 = 0x0247_ad4a;
 const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
-/// The settings collection's copy (`0x1D70750`), which every settings store
+/// The settings collection's copy function, which every settings store
 /// goes through (the init's apply, the runtime updates, the backups): its
 /// last store of the video block and the `vzeroupper` after it (11 bytes).
 /// The video settings start at collection `+0x450`, so the legacy UI flag is
@@ -139,7 +139,7 @@ const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
 const SETTINGS_COPY: u32 = 0x01d7_0b98;
 const STOCK_SETTINGS_COPY: &str = "9d8829e6720f7624fd7004b8905ccfd6e1d9c6610ec186100f8350e091344038";
 const SETTINGS_COPY_LEN: usize = 11;
-/// Padding (`int3`, 60 bytes from `0x55FF284`) between two functions, inside
+/// Padding (`int3`, 60 bytes) between two functions, inside
 /// the mapped code.
 const SETTINGS_CAVE: u32 = 0x055f_f285;
 const SETTINGS_CAVE_LEN: usize = 59;
@@ -206,12 +206,12 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
 
     // With the legacy UI flag set, the UI setup makes two 3840x2160 legacy
     // UI surfaces and two 2560x1440 UI targets in one pool, and asserts that
-    // no more than 0x1FFFFF of it is left over (`0x247AF25`). Rounded to
-    // 2 MiB: 0x5E00000 (94 MiB). The stock Series X 64 MiB had no room for
-    // the legacy surfaces (the title's allocator asserted, `int3` at
-    // `0x56A2AFD`). The UI targets stay 2560x1440 at every output size: sized
+    // no more than 0x1FFFFF of it is left over (an assert in the UI setup).
+    // Rounded to 2 MiB: 0x5E00000 (94 MiB). The stock Series X 64 MiB had no
+    // room for the legacy surfaces (the title's allocator asserted at its
+    // `int3`). The UI targets stay 2560x1440 at every output size: sized
     // for a wider output (3440x1440: 12.25 MiB more), more than 0x1FFFFF was
-    // left over and every start stopped at that assert (`int3` at `0x247AF2D`).
+    // left over and every start stopped at that assert (its `int3`).
     let pool_size = u32::try_from(
         (ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(DEFAULT.0, DEFAULT.1)? * 2)
             .next_multiple_of(2 << 20),
@@ -236,7 +236,7 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     ensure!(*scale == (2.0f32 / 3.0).to_le_bytes(), "unexpected Series X temporal scene scale");
     let (render_width, render_height) = if render_1080p { (1920, 1080) } else { (width(), height()) };
     *scale = (render_width as f32 / width() as f32).to_le_bytes();
-    // The Settings preview panels' viewport (`0x58048D4`) loads the legacy
+    // The Settings preview panels' viewport loads the legacy
     // UI size, which is right with the legacy flag set: left stock.
     Ok((render_width, render_height))
 }

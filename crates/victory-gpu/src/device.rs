@@ -667,7 +667,7 @@ fn dump_description(slot: usize, calls: u32, desc: *const u8) {
 
 /// Device methods 0x1c8 `DeserializeGraphicsPipelineStateX` and 0x218
 /// `DeserializeComputePipelineStateX` (`SLOT`; the console's device method
-/// table). The title calls both (title+0x2477578 and title+0x24800d5) to
+/// table). The title calls both (one call site each) to
 /// load pipelines it cached from `Serialize*PipelineStateX`, asks for
 /// `ID3D12PipelineState`, and on success draws with what `out` names; on
 /// failure it goes without that pipeline, silently.

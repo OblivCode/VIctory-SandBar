@@ -2,19 +2,19 @@
 //! switch, on without a command line.
 //!
 //! What the title does (game_scarlett_master.exe 1.0.2.1, image offsets):
-//! +0x2216220 runs at start with argc and argv, and sets the byte at
-//! +0x74fc238 when argv[1] starts with `-skipToIIS`. Its one reader, the
-//! scene playback update at +0x2348ed0, plays each scene marked for it
-//! (bit 0 of its byte +0x7c) at rate 100 (the float at +0x6159c58), so the
+//! one function runs at start with argc and argv, and sets a global byte
+//! when argv[1] starts with `-skipToIIS`. Its one reader, the
+//! scene playback update, plays each scene marked for it
+//! (bit 0 of its byte +0x7c) at rate 100 (a float in the title's data), so the
 //! opening scenes run through in a moment. VIctory hands the title no
 //! command line, so here the argc test becomes the store: the flag is set
 //! every launch and the function returns.
 //!
 //! `VICTORY_SKIP_TO_IIS=all` also drops the bit 0 test at both places the
-//! update reads it (+0x2348f7b and +0x2348fdb), so every scene it plays runs
+//! update reads it, so every scene it plays runs
 //! at rate 100, marked or not.
 
-/// +0x2216220 from +0x221625c: `cmp ecx, 2 ; jl end ; mov rcx, [rdx+8]`.
+/// In that function: `cmp ecx, 2 ; jl end ; mov rcx, [rdx+8]`.
 pub const ARGV_TEST: u32 = 0x221625c;
 pub const ARGV_TEST_BYTES: [u8; 9] = [0x83, 0xf9, 0x02, 0x7c, 0x22, 0x48, 0x8b, 0x4a, 0x08];
 

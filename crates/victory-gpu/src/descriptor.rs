@@ -2576,7 +2576,7 @@ pub(crate) extern "system" fn create_srv(
 /// Diagnostics (#3706, misaligned addresses on NVIDIA with the hardware
 /// ray-tracing path): buffer views whose first byte is not a multiple of 16,
 /// counted by first byte % 16, apart for views into the buffer the tester's
-/// device loss named (0x28960000, 182,452,224 bytes) and elsewhere. One line
+/// device loss named (182,452,224 bytes) and elsewhere. One line
 /// per distinct (kind, residue, element size, inside) and a line with the
 /// counts each time a count reaches a power of two; the same lines with
 /// both builders let a run with the title's builder be compared with one

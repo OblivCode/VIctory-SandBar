@@ -456,7 +456,7 @@ fn place_view_checked(start: u64, len: u64, window: bool) -> Result<Placed, crat
 /// over the title's own memory (our view of its run of the section) before
 /// it would get a copy, on the card or not: shaders read the title's bytes,
 /// and its CPU stores need no finding and no copy. For the one big view the
-/// title rewrites each frame (27 MB at ~0x5b3f0000, ~26 MB a frame of
+/// title rewrites each frame (27 MB, ~26 MB a frame of
 /// refreshes, 2026-12-01). What cannot be opened (not one run of one
 /// section, over `VICTORY_INPLACE_MB`) is a copy as before.
 pub(crate) fn place_view_big(start: u64, len: u64, window: bool) -> Option<Placed> {

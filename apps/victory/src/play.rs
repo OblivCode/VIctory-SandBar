@@ -818,7 +818,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // Only with DLSS upscaling on (not DLAA, which runs at native resolution): it never runs
     // without DLSS's upscaling, and made ready without it (the
     // title's FidelityFX then left with AMD's files) the title stopped during the boot screens
-    // (0x80000003 at +0x2219650, or exit code 3; #331, #459: --no-framegen-ready avoided it).
+    // (0x80000003 at its fatal-error break, or exit code 3; #331, #459: --no-framegen-ready avoided it).
     let wants_fg = framegen || o.framegen_ready && !o.no_framegen_ready;
     if (pc_fsr || dlss_on && dlss != "dlaa" && fg_type != "dlss") && wants_fg {
         set("VICTORY_FSR_FRAMEGEN", if pc_fsr { "4" } else { "1" });
@@ -2566,7 +2566,7 @@ VICTORY_MENU_ULTRA=1
     #[test]
     fn dlaa_does_not_enable_fsr_frame_generation() {
         // DLAA runs at native resolution (scale 1.0), not upscaling; FSR 3 frame generation
-        // crashes without DLSS upscaling (0x80000003 at +0x2219650, #663).
+        // crashes without DLSS upscaling (0x80000003, #663).
         let mut o = options();
         o.dlss = "dlaa".to_owned();
         o.framegen = Some(3);

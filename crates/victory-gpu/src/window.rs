@@ -223,12 +223,12 @@ fn current_thread() -> u32 {
 /// [`reserve`] on other threads waits.
 ///
 /// Made for DLSS's start (`crate::streamline::device_made`): `slSetD3DDevice`
-/// starts NGX, NGX starts CUDA through NVAPI, and CUDA reserves 36 GB at
-/// 0xf00000000 and 16 GB at 0x1800000000, 52 of the window's 124 GB (a
+/// starts NGX, NGX starts CUDA through NVAPI, and CUDA reserves 36 GB and
+/// 16 GB inside the window, 52 of the window's 124 GB (a
 /// debugger on `VirtualAlloc2`, RTX 4070 Ti, driver of 2026-11, 2026-12-02).
 /// After the title's two 24 GB placeholders and its 6.1 GB heap, its 2.4 GB
 /// heap on Series X then found 507 MB at most (#6, #17, the stop at
-/// +0x5eb1fcc). `VICTORY_FENCE_DLSS_START=0`: not fenced.
+/// its breakpoint). `VICTORY_FENCE_DLSS_START=0`: not fenced.
 pub struct Fence {
     pieces: Vec<usize>,
     _held: RwLockWriteGuard<'static, ()>,

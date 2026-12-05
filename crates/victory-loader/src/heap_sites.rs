@@ -35,7 +35,7 @@
 //! TLS-array load a call of its thunk, and that call's displacement is where the page it lives
 //! on landed. So a row holds no bytes such a call would change: it names the load in `tls`,
 //! which takes its nine whole bytes, or its window stops before the load begins. The one row
-//! of `OWN` whose window ran into a load (+0x325bbf3) does the latter, and
+//! of `OWN` whose window ran into a load (the matrix rows below) does the latter, and
 //! `no_row_holds_bytes_the_tls_redirect_changes` holds the tables to it.
 
 /// Bytes of the cells the stubs read.
@@ -181,20 +181,20 @@ const RECORD6: &[Insn] = &[Insn::Store(6, Note::Record)];
 /// The stores of game_scarlett_master.exe 1.0.2.1 (image offsets) that write
 /// its view heap, as far as the guard has named them.
 ///
-/// - The six record stores of the table fillers (+0x4d9efd0 graphics,
-///   +0x4eec8e0 compute), as renderer port #2 has them (`descriptor_sites`):
+/// - The six record stores of the table fillers (one for graphics, one for
+///   compute), as renderer port #2 has them (`descriptor_sites`):
 ///   `vmovups [table + slot], ymm0`, flags set again by the `cmp` after.
-/// - +0x18849c and its copy +0x2474afc: a 24-byte node the frame allocator
-///   (+0x4d9f400) just handed out is pushed on the list of the allocator's
+/// - A store and the same store in a copy of its function: a 24-byte node the
+///   frame allocator just handed out is pushed on the list of the allocator's
 ///   page it lies in (`mov rdx, [header + 48h]; mov [node], rdx`). The node
 ///   lies in the heap's memory, as everything the frame allocator hands out
 ///   does; it is no record. The load before the store is part of the span.
-/// - +0x4fb05b8: a slot of the pool of persistent slots (the first megabytes
+/// - A slot of the pool of persistent slots (the first megabytes
 ///   of the heap, where views made by calls live) goes back to the pool: its
 ///   first word becomes the index of the next free one (`mov [slot], edx`),
 ///   then a `lock cmpxchg` makes it the head. The `mov rax, rdx` after is part
 ///   of the span; the `and` after that sets the flags.
-/// - +0x4e9b4e2: a 24-byte node `{0, object, value}` of the frame
+/// - A 24-byte node `{0, object, value}` of the frame
 ///   allocator's, in two spans: the first two stores (a call follows, after
 ///   which no flag is read), then the `add` and the third store (a jump
 ///   follows: the flags are kept).
@@ -238,11 +238,11 @@ mod pool_users;
 
 /// The sites [`sites`] adds to renderer port #2's.
 const OWN: [Site; 31] = [
-    // The frame allocator's node functions (+0x188430 and its copy +0x2474a90,
+    // The frame allocator's node functions (one function and its copy,
     // with their callees): every store into the node, the objects it names
     // and the page headers, hooked from what each register holds, not from
     // what faulted. A store that lands outside the heap is done as before.
-    // +0x188493..: the node's page header noted in the caller's object, the node pushed on the header's list, the header's head set (`[rdi+10h]`, `[rbx]`, `[rcx+rax+48h]`); a `shl` sets the flags after.
+    // The node's page header noted in the caller's object, the node pushed on the header's list, the header's head set (`[rdi+10h]`, `[rbx]`, `[rcx+rax+48h]`); a `shl` sets the flags after.
     Site {
         name: "frame allocator node pushed on its page's list",
         window: 0x18848f,
@@ -256,7 +256,7 @@ const OWN: [Site; 31] = [
         ],
         flags_live: false,
     },
-    // +0x2474af3..: the same in the copy of the function (allocator +0x4e32440).
+    // The same in the copy of the function (in the allocator's copy).
     Site {
         name: "frame allocator node pushed on its page's list (copy)",
         window: 0x2474aef,
@@ -270,7 +270,7 @@ const OWN: [Site; 31] = [
         ],
         flags_live: false,
     },
-    // +0x188504: the node's second word (`[rbx+8]`), after a virtual call returns; a call follows.
+    // The node's second word (`[rbx+8]`), after a virtual call returns; a call follows.
     Site {
         name: "frame allocator node: its object",
         window: 0x1884fe,
@@ -279,7 +279,7 @@ const OWN: [Site; 31] = [
         insns: &[Insn::Plain(3), Insn::Store(4, Note::Other)],
         flags_live: false,
     },
-    // +0x2474b64: the same in the copy.
+    // The same in the copy.
     Site {
         name: "frame allocator node: its object (copy)",
         window: 0x2474b5e,
@@ -288,7 +288,7 @@ const OWN: [Site; 31] = [
         insns: &[Insn::Plain(3), Insn::Store(4, Note::Other)],
         flags_live: false,
     },
-    // +0x18850d: the node's third word and the object noted in the caller's (`[rbx+10h]`, `[rdi+8]`), where the call returns; the span ends at a branch target.
+    // The node's third word and the object noted in the caller's (`[rbx+10h]`, `[rdi+8]`), where the call returns; the span ends at a branch target.
     Site {
         name: "frame allocator node: its value",
         window: 0x18850d,
@@ -297,7 +297,7 @@ const OWN: [Site; 31] = [
         insns: &[Insn::Store(3, Note::Other), Insn::Store(4, Note::Other)],
         flags_live: false,
     },
-    // +0x2474b6d: the same in the copy.
+    // The same in the copy.
     Site {
         name: "frame allocator node: its value (copy)",
         window: 0x2474b6d,
@@ -306,7 +306,7 @@ const OWN: [Site; 31] = [
         insns: &[Insn::Store(3, Note::Other), Insn::Store(4, Note::Other)],
         flags_live: false,
     },
-    // +0x188549: what +0x2474be0 or +0x2474c50 returned, noted in the caller's object (`[rdi+50h]`, `[rdi+48h]`), from the branch target where both meet; a call follows.
+    // What either of the allocator's two getters returned, noted in the caller's object (`[rdi+50h]`, `[rdi+48h]`), from the branch target where both meet; a call follows.
     Site {
         name: "frame allocator user noted",
         window: 0x18853e,
@@ -320,7 +320,7 @@ const OWN: [Site; 31] = [
         ],
         flags_live: false,
     },
-    // +0x2474ba9: the same in the copy.
+    // The same in the copy.
     Site {
         name: "frame allocator user noted (copy)",
         window: 0x2474b9e,
@@ -334,7 +334,7 @@ const OWN: [Site; 31] = [
         ],
         flags_live: false,
     },
-    // +0x18855b: the record +0x4f202c0 returned, filled (`[rax]` to `[rax+28h]`); an `add rsp` follows.
+    // The record a callee returned, filled (`[rax]` to `[rax+28h]`); an `add rsp` follows.
     Site {
         name: "frame allocator record filled",
         window: 0x188554,
@@ -350,7 +350,7 @@ const OWN: [Site; 31] = [
         ],
         flags_live: false,
     },
-    // +0x2474bbb: the same in the copy (+0x52234f0).
+    // The same in the copy (with the callee's copy).
     Site {
         name: "frame allocator record filled (copy)",
         window: 0x2474bb4,
@@ -366,7 +366,7 @@ const OWN: [Site; 31] = [
         ],
         flags_live: false,
     },
-    // +0x2474a48: a loop that links the allocator's objects into a list and fills them (`[r8+8]`, `[rdi]` .. `[rdi+28h]`), from its top; a `test` follows.
+    // A loop that links the allocator's objects into a list and fills them (`[r8+8]`, `[rdi]` .. `[rdi+28h]`), from its top; a `test` follows.
     Site {
         name: "frame allocator objects linked",
         window: 0x2474a42,
@@ -383,7 +383,7 @@ const OWN: [Site; 31] = [
         ],
         flags_live: false,
     },
-    // +0x2474a69: the list's last object pointed at its global head (`[rdx+8]`; the head itself is a global); an `add rsp` follows.
+    // The list's last object pointed at its global head (`[rdx+8]`; the head itself is a global); an `add rsp` follows.
     Site {
         name: "frame allocator objects' list ended",
         window: 0x2474a62,
@@ -396,7 +396,7 @@ const OWN: [Site; 31] = [
         ],
         flags_live: false,
     },
-    // +0x2474c8e: +0x2474c50's next index (`[rdi+20h]`); an `add rsp` follows.
+    // The second getter's next index (`[rdi+20h]`); an `add rsp` follows.
     Site {
         name: "frame allocator user's index",
         window: 0x2474c88,
@@ -405,7 +405,7 @@ const OWN: [Site; 31] = [
         insns: &[Insn::Plain(3), Insn::Store(3, Note::Other)],
         flags_live: false,
     },
-    // +0x4e9b4d2: the page's head written out (`[r14]`) and the `test` after.
+    // The page's head written out (`[r14]`) and the `test` after.
     Site {
         name: "frame allocator page's head handed out",
         window: 0x4e9b4cb,
@@ -414,7 +414,7 @@ const OWN: [Site; 31] = [
         insns: &[Insn::Store(3, Note::Other), Insn::Plain(3)],
         flags_live: false,
     },
-    // +0x4e9b4ff: the node (or none) noted in the page (`[rdi+48h]`) and the size left (`[rsi]`), from the branch target; the span ends at the next one.
+    // The node (or none) noted in the page (`[rdi+48h]`) and the size left (`[rsi]`), from the branch target; the span ends at the next one.
     Site {
         name: "frame allocator page's node noted",
         window: 0x4e9b4fa,
@@ -423,7 +423,7 @@ const OWN: [Site; 31] = [
         insns: &[Insn::Store(4, Note::Other), Insn::Store(3, Note::Other)],
         flags_live: false,
     },
-    // +0x4e9b585: the count of the object a node names (`[rsi+0Ch]`), where a call returns; a `shl` sets the flags after.
+    // The count of the object a node names (`[rsi+0Ch]`), where a call returns; a `shl` sets the flags after.
     Site {
         name: "frame allocator object's count",
         window: 0x4e9b580,
@@ -456,7 +456,7 @@ const OWN: [Site; 31] = [
         insns: &[Insn::Plain(4), Insn::Store(4, Note::Other)],
         flags_live: true,
     },
-    // +0x4d9f25f..+0x4d9f26e: four records of a table of 128 bytes, copied at
+    // Four records of a table of 128 bytes, copied at
     // once by the graphics table filler (`vmovups [rbx + 60h, 40h, 20h, 0], ymm3..0`);
     // the movs after it are followed by an `xor`.
     Site {
@@ -472,7 +472,7 @@ const OWN: [Site; 31] = [
         ],
         flags_live: false,
     },
-    // +0x1228f1: an object the call before handed out, filled with constants
+    // An object the call before handed out, filled with constants
     // and floats (two loads relative to the instruction are moved with the
     // span), to its end at +60h.
     Site {
@@ -491,7 +491,7 @@ const OWN: [Site; 31] = [
             Insn::Plain(5),
             Insn::Store(5, Note::Other),
             Insn::Plain(5),
-            // +0x12291f on: the next entries of the object, of 1Ch bytes each.
+            // From there on: the next entries of the object, of 1Ch bytes each.
             Insn::Store(5, Note::Other),
             Insn::Plain(5),
             Insn::Store(5, Note::Other),
@@ -521,8 +521,8 @@ const OWN: [Site; 31] = [
         ],
         flags_live: false,
     },
-    // +0x325bbf9: three rows of a matrix (`vmovaps [rsi + 0, 10h, 20h]`); a
-    // jump follows, and after it the title's load of its TLS array at +0x325bc08, of which the
+    // Three rows of a matrix (`vmovaps [rsi + 0, 10h, 20h]`); a
+    // jump follows, and after it the title's load of its TLS array, of which the
     // window keeps nothing: `tls::redirect` makes it a call of a thunk of ours.
     Site {
         name: "matrix rows",
@@ -536,7 +536,7 @@ const OWN: [Site; 31] = [
         ],
         flags_live: true,
     },
-    // +0x325bd6c: an entry of 12 bytes (`mov [rcx + r8*8 + 0, 4, 8]`); a
+    // An entry of 12 bytes (`mov [rcx + r8*8 + 0, 4, 8]`); a
     // `shl` sets the flags after.
     Site {
         name: "entry of 12 bytes",
@@ -550,7 +550,7 @@ const OWN: [Site; 31] = [
         ],
         flags_live: false,
     },
-    // +0x325be12: a loop's word (`mov [rax + r8*4], r9d`) and its `inc`; the
+    // A loop's word (`mov [rax + r8*4], r9d`) and its `inc`; the
     // loop's `and` and `cmp` set the flags before its `jb`.
     Site {
         name: "words of a loop",
@@ -560,7 +560,7 @@ const OWN: [Site; 31] = [
         insns: &[Insn::Store(4, Note::Other), Insn::Plain(3)],
         flags_live: false,
     },
-    // +0x325bef7: a loop's entry of 24 bytes (`mov [r9 + 0 .. 14h]`); an
+    // A loop's entry of 24 bytes (`mov [r9 + 0 .. 14h]`); an
     // `add` follows.
     Site {
         name: "entries of 24 bytes",
@@ -577,7 +577,7 @@ const OWN: [Site; 31] = [
         ],
         flags_live: false,
     },
-    // +0x399ca0: four words of an entry (`mov [r15 + 0, 4, 20h, 24h]`); a
+    // Four words of an entry (`mov [r15 + 0, 4, 20h, 24h]`); a
     // `test` follows the movs after.
     Site {
         name: "entry at r15",
@@ -592,7 +592,7 @@ const OWN: [Site; 31] = [
         ],
         flags_live: false,
     },
-    // +0x5574df6: 96 bytes of a block the call before handed out, zeroed
+    // 96 bytes of a block the call before handed out, zeroed
     // (`vmovups [rax + 0, 20h, 40h], ymm0`); no flag is read before the
     // `imul` and `shr` after.
     Site {
@@ -607,7 +607,7 @@ const OWN: [Site; 31] = [
         ],
         flags_live: false,
     },
-    // +0x1263ad: an object of 48h bytes taken from a run of them
+    // An object of 48h bytes taken from a run of them
     // (`rdx = head[rax]`, `head[rax] = rdx + 48h`), filled; the store of the
     // head is hooked too (it is no heap memory as far as known: then it is
     // done as before).
@@ -635,7 +635,7 @@ const OWN: [Site; 31] = [
         ],
         flags_live: false,
     },
-    // +0x13b3df3: the same kind of object, from +0x13b3dc0, and the store of
+    // The same kind of object, from another function, and the store of
     // its run's head.
     Site {
         name: "object of 48h bytes, from +0x13b3dc0",
@@ -666,7 +666,7 @@ const OWN: [Site; 31] = [
         ],
         flags_live: false,
     },
-    // +0x555e3b1: the pool of persistent slots made (+0x555e340, once, when
+    // The pool of persistent slots made (by the pool's maker, once, when
     // the heap is): each slot's first word the index of the next, all given
     // back. The span is the store and the `inc` after the loop's target; the
     // loop's `cmp` sets the flags.
@@ -678,7 +678,7 @@ const OWN: [Site; 31] = [
         insns: &[Insn::Store(3, Note::Freed), Insn::Plain(3)],
         flags_live: false,
     },
-    // +0x555e3c2: the last slot's word, the end of the chain (-1); an `add
+    // The last slot's word, the end of the chain (-1); an `add
     // rsp` follows.
     Site {
         name: "persistent slots' chain ended",
@@ -1486,7 +1486,7 @@ pub struct PoolHooked {
 }
 
 /// The pool hooks (`VICTORY_POOL_HOOKS=1`; `victory-gpu`'s `pool_hooks`), all
-/// of them or none: the general pools' fill (`memcpy` at +0x4f3f877) becomes a
+/// of them or none: the general pools' fill (a `memcpy` in the title) becomes a
 /// call of `copy` (`extern "system" fn(dest, src, len) -> dest`); the two free
 /// lists' links calls of `link(address, value)`; the special pool's stores
 /// stores through our view, noted in the cells at `special` (whose way to our
@@ -1914,7 +1914,7 @@ mod tests {
     /// loader's call reaches: `tls::redirect` writes `call rel32` and four nops over the load's
     /// nine bytes, and that displacement is the distance to a page `near()` allocated, which no
     /// build gives twice. A window that hashed even the call's first byte would hash the
-    /// allocation instead of the title — this is the shape of the row at +0x325bbf3, whose window
+    /// allocation instead of the title — this is the shape of the matrix rows' row, whose window
     /// stops with the jump before its load, and it is what the row looked like before it stopped.
     #[test]
     fn a_window_that_stops_before_a_load_hashes_the_title_not_the_thunk() {

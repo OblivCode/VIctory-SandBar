@@ -12,9 +12,9 @@
 //!
 //! What the title does (game_scarlett_master.exe): each draw's and each
 //! dispatch's descriptor tables are allocated from its frame allocator
-//! (image +0x4d9f400; the allocator's memory is the placed shader-visible
-//! view heap) and filled by two functions, +0x4d9efd0 (graphics) and
-//! +0x4eec8e0 (compute), three loops each, one record at a time: `and r,
+//! (the allocator's memory is the placed shader-visible
+//! view heap) and filled by two functions, one for graphics and one for
+//! compute, three loops each, one record at a time: `and r,
 //! 7FE0h` (the slot's byte offset in the table), `vmovups ymm0, [record]`,
 //! `vmovups [table + r], ymm0`. Found with `dumpbin /disasm` from the write
 //! faults of run faults-6 (book records "the instruction at a made the
@@ -48,13 +48,13 @@ pub struct Site {
 /// 1.0.2.1, image offsets).
 #[rustfmt::skip]
 pub const SITES: [Site; 6] = [
-    // +0x4d9efd0, loop 1: [rcx+rsi]
+    // The graphics filler, loop 1: [rcx+rsi]
     Site { window: 0x4d9f04f, store: 10, store_len: 5, len: 21, digest: 0x24aaddbb91f5d641, tls: &[] },
     // loop 2: [rcx+rsi]
     Site { window: 0x4d9f10d, store: 10, store_len: 5, len: 22, digest: 0x01c469e424969744, tls: &[] },
     // loop 3: [r9+rsi]
     Site { window: 0x4d9f19c, store: 12, store_len: 6, len: 26, digest: 0x5d1242630e29f130, tls: &[] },
-    // +0x4eec8e0, loop 1: [r9+r8]
+    // The compute filler, loop 1: [r9+r8]
     Site { window: 0x4eec95d, store: 11, store_len: 6, len: 23, digest: 0x4873c890f037004c, tls: &[] },
     // loop 2: [rdi+r8]
     Site { window: 0x4eeca08, store: 10, store_len: 6, len: 22, digest: 0xdafe62094030da4e, tls: &[] },

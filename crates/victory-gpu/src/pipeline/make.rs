@@ -862,8 +862,8 @@ fn time_for_frame(spent: &mut (u64, Duration), frame: u64) -> Option<&mut Durati
 /// run, with nothing in the pipeline library,
 /// one frame of the prologue met dozens of compute programs and made them
 /// one after the other for over 30 s; the title's own watchdog ends the game
-/// when its frames stop that long (the access violation at
-/// `+0x23cf683`, #1031, #1428).
+/// when its frames stop that long (its access violation, a write to
+/// address 0, #1031, #1428).
 fn compute_room(frame: u64) -> bool {
     let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
     time_for_frame(&mut spent, frame).is_some_and(|time| *time < compute_waits_most())
@@ -1177,8 +1177,8 @@ pub(crate) fn presented() {
 }
 
 /// How long the title may go without a present before pipeline waits stop
-/// (`VICTORY_HELD_FRAME_MS`, off by default). The title's GPU watchdog (the
-/// thread at image+0x2215a60) counts 30 one-second looks at the frame tick
+/// (`VICTORY_HELD_FRAME_MS`, off by default). The title's GPU watchdog (a
+/// thread of its own) counts 30 one-second looks at the frame tick
 /// and then writes to address 0. Budgets are per title frame, so on a cold
 /// library one frame that is held can still wait a whole budget for each of
 /// several passes and stay held past 30 s.
