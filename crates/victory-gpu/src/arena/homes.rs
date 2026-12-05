@@ -37,7 +37,7 @@
 //! `VICTORY_ARENA_MIRROR_MB`; the pages of a section the title gives back
 //! give theirs back ([`section_gone`]).
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -1872,12 +1872,185 @@ pub(crate) fn line(frames: f64) -> String {
 pub(crate) fn alias_in_place() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = asked() && std::env::var_os("VICTORY_ARENA_ALIAS_IN_PLACE").is_some_and(|v| v == "1");
+        let on = asked() && (std::env::var_os("VICTORY_ARENA_ALIAS_IN_PLACE").is_some_and(|v| v == "1") || written_in_place());
         if on {
             tracing::info!("pages on the card: arena pages the title also shows elsewhere are read in place (VICTORY_ARENA_ALIAS_IN_PLACE=1)");
         }
         on
     })
+}
+
+/// `VICTORY_ARENA_WRITTEN_IN_PLACE=1` (with `VICTORY_PAGES_ON_CARD=1`; off
+/// by default): [`alias_in_place`] keyed on the title's writes, not on its
+/// mappings. A physical page goes in place when the title first writes it
+/// through a view outside the arena ([`note_written`], from the guards'
+/// fault), not when a second view is mapped: nearly every arena page has
+/// one (the title's own view of its whole memory, 3.3 GB of pages marked
+/// in place in the runs of 2026-12-03 to 05), while the pages it writes so
+/// are some 90 MB in any 60 frames (`VICTORY_ARENA_PAGE_CENSUS`, spin,
+/// 2026-12-05).
+///
+/// The guards leave a block over such a page alone ([`block_in_place`]) only
+/// once nothing of ours reads it from its home:
+/// - not before [`GRACE`] frames after it went in place, so that what was
+///   placed over its home before is let go of and asked anew
+///   (`crate::shadow::in_place_let_go`) and the lists and heap slots that
+///   held it are done with it;
+/// - never while a texture or a range not placed in place reads it from the
+///   mirror ([`held_by_mirror`]); one that comes later makes it guarded and
+///   due again (its home is behind).
+pub(crate) fn written_in_place() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = asked() && std::env::var_os("VICTORY_ARENA_WRITTEN_IN_PLACE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("pages on the card: arena pages the title writes through another view are read in place from then on (VICTORY_ARENA_WRITTEN_IN_PLACE=1)");
+        }
+        on
+    })
+}
+
+/// Frames a block over a page newly in place stays guarded ([`written_in_place`]).
+const GRACE: u64 = 60;
+
+/// Title addresses written through a view outside the arena, noted by the
+/// guards' fault handler (no lock there), taken at the arena's sweep.
+const WRITTEN_RING: usize = 8192;
+static WRITTEN_AT: [AtomicUsize; WRITTEN_RING] = [const { AtomicUsize::new(0) }; WRITTEN_RING];
+static WRITTEN_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// The arena's blocks left alone by the guards ([`written_in_place`]), and
+/// those a texture or a range not in place reads from the mirror.
+static FREE_BITS: [AtomicU64; IN_PLACE_WORDS] = [const { AtomicU64::new(0) }; IN_PLACE_WORDS];
+static HELD_BITS: [AtomicU64; IN_PLACE_WORDS] = [const { AtomicU64::new(0) }; IN_PLACE_WORDS];
+/// Arena blocks gone in place, with the frame they did, waiting for [`GRACE`].
+static GRACE_LIST: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+/// Counters: pages gone in place, blocks freed, blocks held back by the
+/// mirror, blocks made guarded again, notes dropped (the ring full).
+static WRITTEN_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const W_PAGES: usize = 0;
+const W_FREED: usize = 1;
+const W_HELD: usize = 2;
+const W_AGAIN: usize = 3;
+const W_DROPPED: usize = 4;
+
+/// The guards' fault handler: the title wrote `at`, a view outside the arena
+/// of an arena page ([`written_in_place`]). No lock, no allocation.
+#[inline]
+pub(crate) fn note_written(at: usize) {
+    if !written_in_place() {
+        return;
+    }
+    let i = WRITTEN_NEXT.fetch_add(1, Relaxed);
+    if i < WRITTEN_RING {
+        WRITTEN_AT[i].store(at | 1, Relaxed);
+    } else {
+        WRITTEN_COUNTS[W_DROPPED].fetch_add(1, Relaxed);
+    }
+}
+
+fn frame_now() -> u64 {
+    crate::host::moment() >> 32
+}
+
+/// At the arena's sweep (the submitting thread): the pages written since go
+/// in place, and blocks past their grace are left to the title.
+pub(crate) fn written_tick() {
+    if !written_in_place() {
+        return;
+    }
+    let n = WRITTEN_NEXT.swap(0, Relaxed).min(WRITTEN_RING);
+    let mut pages: Vec<usize> = Vec::new();
+    for slot in &WRITTEN_AT[..n] {
+        let at = slot.swap(0, Relaxed);
+        if at != 0 {
+            pages.push((at & !1) & !(PAGE - 1));
+        }
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    let frame = frame_now();
+    let Some((lo, hi)) = super::range() else {
+        return;
+    };
+    let mut newly: Vec<usize> = Vec::new();
+    for page in pages {
+        let Some((section, offset)) = crate::inplace::page_at(page) else {
+            continue;
+        };
+        {
+            let mut set = IN_PLACE.lock().unwrap_or_else(|e| e.into_inner());
+            if !set.get_or_insert_with(std::collections::HashSet::new).insert((section, offset)) {
+                continue;
+            }
+        }
+        WRITTEN_COUNTS[W_PAGES].fetch_add(1, Relaxed);
+        for a in crate::inplace::pages_of(page).into_iter().filter(|a| (lo..hi).contains(a)) {
+            if let Some((w, m)) = in_place_bit(a) {
+                IN_PLACE_BITS[w].fetch_or(m, Relaxed);
+                newly.push(a);
+            }
+        }
+    }
+    for &a in &newly {
+        // What was placed over its home before: asked anew, now in place.
+        crate::shadow::in_place_let_go(a as u64, PAGE as u64);
+    }
+    let mut list = GRACE_LIST.lock().unwrap_or_else(|e| e.into_inner());
+    list.extend(newly.into_iter().map(|a| (a, frame)));
+    list.retain(|&(a, since)| {
+        if frame.saturating_sub(since) < GRACE {
+            return true;
+        }
+        let Some((w, m)) = in_place_bit(a) else {
+            return false;
+        };
+        if IN_PLACE_BITS[w].load(Relaxed) & m == 0 {
+            return false;
+        }
+        if HELD_BITS[w].load(Relaxed) & m != 0 {
+            WRITTEN_COUNTS[W_HELD].fetch_add(1, Relaxed);
+            return false;
+        }
+        FREE_BITS[w].fetch_or(m, Relaxed);
+        WRITTEN_COUNTS[W_FREED].fetch_add(1, Relaxed);
+        false
+    });
+}
+
+/// The mirror lends `[start, start + len)` of the arena to a texture or to a
+/// range not placed in place ([`written_in_place`]): its blocks stay
+/// guarded from now on, and one left to the title so far is guarded and due
+/// again (its home missed the title's writes meanwhile).
+pub(crate) fn held_by_mirror(start: usize, len: usize) {
+    if !written_in_place() || len == 0 {
+        return;
+    }
+    let mut a = start & !(PAGE - 1);
+    while a < start.saturating_add(len) {
+        if let Some((w, m)) = in_place_bit(a)
+            && HELD_BITS[w].fetch_or(m, Relaxed) & m == 0
+            && FREE_BITS[w].fetch_and(!m, Relaxed) & m != 0
+        {
+            WRITTEN_COUNTS[W_AGAIN].fetch_add(1, Relaxed);
+            crate::watch::arena_guard_again(a / PAGE);
+        }
+        a += PAGE;
+    }
+}
+
+/// A buffer or view over the arena placed on the mirror (`crate::shadow`):
+/// with [`written_in_place`], remembered with the copies in place (`remember`)
+/// so that a page going in place lets go of it, and, over a page already in
+/// place (a range not placed in place), its blocks held by the mirror.
+pub(crate) fn placed_on_mirror<T>(shadow: &std::sync::Arc<T>, start: u64, len: u64, remember: fn(&std::sync::Arc<T>)) {
+    if !written_in_place() {
+        return;
+    }
+    remember(shadow);
+    if range_in_place(start as usize, len as usize).0 {
+        held_by_mirror(start as usize, len as usize);
+    }
 }
 
 /// The physical pages read in place (section, byte offset of the page).
@@ -1934,6 +2107,23 @@ pub(crate) fn page_shown(section: usize, offset: u64, shown: &[usize]) {
     }
     let mut set = IN_PLACE.lock().unwrap_or_else(|e| e.into_inner());
     let set = set.get_or_insert_with(std::collections::HashSet::new);
+    if written_in_place() {
+        // Keyed on writes: a page written before shown at a new address of
+        // the arena is in place there too, guarded through its grace.
+        if !set.contains(&(section, offset)) {
+            return;
+        }
+        let frame = frame_now();
+        let mut list = GRACE_LIST.lock().unwrap_or_else(|e| e.into_inner());
+        for &a in shown.iter().filter(|a| inside(a)) {
+            if let Some((w, m)) = in_place_bit(a)
+                && IN_PLACE_BITS[w].fetch_or(m, Relaxed) & m == 0
+            {
+                list.push((a, frame));
+            }
+        }
+        return;
+    }
     if !set.contains(&(section, offset)) {
         if !shown.iter().any(|a| !inside(a)) {
             return;
@@ -1962,6 +2152,7 @@ pub(crate) fn arena_views_gone(at: usize, len: usize) {
     while a < at + len {
         if let Some((w, m)) = in_place_bit(a) {
             IN_PLACE_BITS[w].fetch_and(!m, Relaxed);
+            FREE_BITS[w].fetch_and(!m, Relaxed);
         }
         a += PAGE;
     }
@@ -1971,6 +2162,14 @@ pub(crate) fn arena_views_gone(at: usize, len: usize) {
 /// page read in place. Cheap, no lock: for the guards and the fault handler.
 #[inline]
 pub(crate) fn block_in_place(block: usize) -> bool {
+    // Keyed on writes: left alone by the guards only once free.
+    let bits = if written_in_place() { &FREE_BITS } else { &IN_PLACE_BITS };
+    alias_in_place() && in_place_bit(block.wrapping_mul(PAGE)).is_some_and(|(w, m)| bits[w].load(Relaxed) & m != 0)
+}
+
+/// Whether the arena's block `block` shows a page read in place (for the
+/// views made over it; [`block_in_place`] is the guards').
+fn block_shows_in_place(block: usize) -> bool {
     alias_in_place() && in_place_bit(block.wrapping_mul(PAGE)).is_some_and(|(w, m)| IN_PLACE_BITS[w].load(Relaxed) & m != 0)
 }
 
@@ -1980,7 +2179,7 @@ pub(crate) fn range_in_place(at: usize, len: usize) -> (bool, bool) {
     let (mut any, mut all) = (false, true);
     let mut a = at & !(PAGE - 1);
     while a < at.saturating_add(len.max(1)) {
-        let here = block_in_place(a / PAGE);
+        let here = block_shows_in_place(a / PAGE);
         any |= here;
         all &= here;
         a += PAGE;
@@ -2027,6 +2226,23 @@ fn in_place_line(frames: f64, homes: &Homes) -> String {
     let (pages, with_home) = set.as_ref().map_or((0, 0), |s| (s.len(), s.iter().filter(|k| homes.of.contains_key(k)).count()));
     drop(set);
     let shown: u64 = IN_PLACE_BITS.iter().map(|w| u64::from(w.load(Relaxed).count_ones())).sum();
+    let written = if written_in_place() {
+        let count = |bits: &[AtomicU64; IN_PLACE_WORDS]| bits.iter().map(|w| u64::from(w.load(Relaxed).count_ones())).sum::<u64>();
+        let w = |i: usize| WRITTEN_COUNTS[i].swap(0, Relaxed) as f64 / frames.max(1.0);
+        format!(
+            "; keyed on writes (VICTORY_ARENA_WRITTEN_IN_PLACE): {} blocks left to the title, {} held by the mirror, {} in their grace; a frame {:.1} pages gone in place, {:.1} blocks freed, {:.1} held back, {:.2} guarded again, {:.1} notes dropped",
+            count(&FREE_BITS),
+            count(&HELD_BITS),
+            GRACE_LIST.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            w(W_PAGES),
+            w(W_FREED),
+            w(W_HELD),
+            w(W_AGAIN),
+            w(W_DROPPED),
+        )
+    } else {
+        String::new()
+    };
     format!(
         "; read in place (VICTORY_ARENA_ALIAS_IN_PLACE): {pages} pages ({} MB, {with_home} of them with a home), {shown} arena blocks show them; a frame {:.1} pages marked, {:.1} buffers/views placed in place ({:.2} MB), left to the mirror: {:.1} not all pages in place, {:.1} not one run or refused, {:.1} textures over such pages; arena sweep (guards, due blocks) {:.2} ms",
         (pages * PAGE) >> 20,
@@ -2037,7 +2253,7 @@ fn in_place_line(frames: f64, homes: &Homes) -> String {
         per(IP_NOT_RUN),
         per(IP_TEXTURES),
         per(IP_SWEEP_US) / 1e3,
-    )
+    ) + &written
 }
 
 #[cfg(test)]

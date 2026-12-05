@@ -2436,6 +2436,16 @@ fn arena_due(block: usize) {
     }
 }
 
+/// The arena's `block` is read from its home again
+/// (`crate::arena::homes`'s `held_by_mirror`): its other views guarded at the
+/// next sweep and the block due, as a block guarded again is.
+pub(crate) fn arena_guard_again(block: usize) {
+    if crate::arena::holds_block(block) {
+        due_because(block, DUE_REGUARDED);
+        ARENA_COVER.set(block);
+    }
+}
+
 /// Why an arena block was made due ([`due_because`]): a guard of a view of
 /// its page opened by a write; a write fault at its own address; its views
 /// changed (a remap), at the cover; a view that could not be made read-only;
@@ -6329,6 +6339,7 @@ pub(crate) fn install() {
         // counted, or, from a stub of ours, the block's way beside told).
         if ours.is_none() && ALIASED.any(block, block + 1) && PROTECTED.any(block, block + 1) && !crate::arena::holds_block(block) {
             crate::arena::pagecensus::note(at);
+            crate::arena::homes::note_written(at);
             crate::arena::hooks::fault(r.ExceptionAddress as usize, at);
         } else if ALIASED.any(block, block + 1) && PROTECTED.any(block, block + 1) {
             crate::arena::hooks::not_given(ours.is_some());

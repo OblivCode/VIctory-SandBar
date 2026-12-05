@@ -1822,6 +1822,8 @@ pub(crate) fn texture(start: u64, len: u64) -> Option<u64> {
     if super::homes::alias_in_place() && super::homes::range_in_place(start as usize, len as usize).0 {
         super::homes::in_place_counted(super::homes::IP_TEXTURES, 1);
     }
+    // Read from the mirror: its blocks stay guarded (`VICTORY_ARENA_WRITTEN_IN_PLACE`).
+    super::homes::held_by_mirror(start as usize, len as usize);
     TAKING_TEXTURE.set(true);
     let taken = take(start, len);
     TAKING_TEXTURE.set(false);
@@ -2286,6 +2288,7 @@ pub(crate) fn due(blocks: &[usize]) {
 /// the mirror's ranges any more, so this is where their due blocks come
 /// from. With `VICTORY_ARENA_COVER_STATS=1` the whole arena.
 pub(crate) fn sweep() {
+    super::homes::written_tick();
     sweep_pool();
     let Some(made) = MADE.get().and_then(Option::as_ref).filter(|_| on()) else {
         return;

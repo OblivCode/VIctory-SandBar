@@ -10794,7 +10794,9 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         }
         #[cfg(windows)]
         if let Some(placed) = crate::arena::mirror::placed(key.0, len) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
+            crate::arena::homes::placed_on_mirror(&shadow, key.0, len, remember_placed);
+            entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
         }
         // In the card's own memory mapped for the CPU (`crate::cardpool`):
@@ -11550,7 +11552,9 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     #[cfg(windows)]
     if let Some(placed) = crate::arena::mirror::placed(start, len) {
-        return Some(Arc::new(Shadow::placed(placed, start, len, true)));
+        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+        crate::arena::homes::placed_on_mirror(&shadow, start, len, remember_placed);
+        return Some(shadow);
     }
     // In the card's own memory mapped for the CPU (`crate::cardpool`): the
     // title's bytes are the card's.
