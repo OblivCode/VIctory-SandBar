@@ -1482,28 +1482,32 @@ pub(super) fn give_back(want: usize, frames: u32, fence: u64, unbound: u32) -> V
     }
     let started = std::time::Instant::now();
     let now = super::evict::now();
-    let tiles = super::mirror::tiles_by_home();
+    let mut tiles = super::mirror::tiles_by_home();
     if want != 0 || unbound != 0 {
         let cutoff = now.saturating_sub(frames);
-        let last = |home: &Home| tiles.get(&index(home.heap, home.page)).map_or(home.touched, |t| t.0.max(home.touched));
         // `(heap, last use, page, the cutoff it is judged by, whether unbound)`.
-        let mut idle: Vec<(u32, u32, (usize, u64), u32, bool)> = if want != 0 {
-            homes.of.iter().filter(|(_, h)| !h.pinned && last(h) <= cutoff).map(|(k, h)| (h.heap, last(h), *k, cutoff, false)).collect()
-        } else {
-            Vec::new()
-        };
-        // Homes given out first from the heaps with the fewest homes in use,
-        // less the idle ones: the heaps that would empty.
-        let mut busy: Vec<i64> = homes.heaps.iter().map(|h| h.as_ref().map_or(0, |h| h.live as i64)).collect();
-        for &(heap, ..) in &idle {
-            busy[heap as usize] -= 1;
+        // The oldest homes first, from the homes journal's order (not every
+        // home looked at: `super::mirror`'s `HomesTiles::oldest`).
+        let mut idle: Vec<(u32, u32, (usize, u64), u32, bool)> = Vec::new();
+        if want != 0 {
+            let of_home = |n: u32, used: u32| {
+                let key = homes.back.get(&n)?;
+                let h = homes.of.get(key)?;
+                (!h.pinned).then_some(used.max(h.touched))
+            };
+            let most = want.saturating_mul(4).max(1024);
+            for (n, at) in tiles.oldest(want, cutoff, most, of_home) {
+                if let Some(&key) = homes.back.get(&n) {
+                    idle.push((n / heap_pages(), at, key, cutoff, false));
+                }
+            }
+            super::evict::counted(super::evict::LOOK_LOOKED, idle.len() as u64);
         }
-        idle.sort_by_key(|&(heap, last, _, _, _)| (busy[heap as usize], last));
-        idle.truncate(want);
         let picked = std::time::Instant::now();
         // [`super::evict::unbound_on`]: homes whose tiles no title buffer,
         // view or texture stands over, unused for `unbound` frames, whatever
         // the card's memory.
+        let last = |home: &Home| tiles.get(&index(home.heap, home.page)).map_or(home.touched, |t| t.0.max(home.touched));
         if unbound != 0 {
             let ucut = now.saturating_sub(unbound);
             let taken: std::collections::HashSet<(usize, u64)> = idle.iter().map(|i| i.2).collect();
@@ -1541,6 +1545,7 @@ pub(super) fn give_back(want: usize, frames: u32, fence: u64, unbound: u32) -> V
             if super::mirror::used_since(t, cut) || (unbound_one && t.iter().any(|&tile| super::mirror::bound(tile))) {
                 super::mirror::recommit(t);
                 super::evict::counted(super::evict::KEPT, 1);
+                tiles.kept(n);
                 continue;
             }
             homes.of.remove(&key);

@@ -1369,6 +1369,23 @@ pub(crate) fn placed_gone(start: u64, len: u64) {
 struct Showing {
     tiles: std::collections::HashMap<u32, Vec<u32>>,
     unshown: Vec<(u32, u32)>,
+    /// The homes shown, oldest use first, as last known: a home is put at
+    /// the back when it is first shown, and when a look finds it used since
+    /// it was put there ([`HomesTiles::oldest`]). Uses themselves (stamps per
+    /// tile, many threads) do not move it: the order is put right lazily, a
+    /// home at most once a look. Entries of homes no longer shown are
+    /// dropped when met.
+    order: std::collections::VecDeque<u32>,
+    /// The homes in `order` (each once).
+    queued: std::collections::HashSet<u32>,
+}
+
+impl Showing {
+    fn queue(&mut self, home: u32) {
+        if self.queued.insert(home) {
+            self.order.push_back(home);
+        }
+    }
 }
 static SHOWING: Mutex<Option<Showing>> = Mutex::new(None);
 
@@ -1378,9 +1395,14 @@ fn showing_moved(tile: u32, old: u32, new: u32) {
         return;
     }
     let mut guard = SHOWING.lock().unwrap_or_else(|e| e.into_inner());
-    let s = guard.get_or_insert_with(|| Showing { tiles: std::collections::HashMap::new(), unshown: Vec::new() });
+    let s = guard.get_or_insert_with(|| Showing { tiles: std::collections::HashMap::new(), unshown: Vec::new(), order: std::collections::VecDeque::new(), queued: std::collections::HashSet::new() });
     if new != 0 {
-        s.tiles.entry(new - 1).or_default().push(tile);
+        let list = s.tiles.entry(new - 1).or_default();
+        let first = list.is_empty();
+        list.push(tile);
+        if first {
+            s.queue(new - 1);
+        }
     }
     if old != 0
         && let Some(list) = s.tiles.get_mut(&(old - 1))
@@ -1442,8 +1464,8 @@ pub(super) fn shows(n: u32) -> bool {
 }
 
 /// Homes the journal counts as shown, and homes waiting in its list.
-pub(super) fn showing_state() -> (usize, usize) {
-    SHOWING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or((0, 0), |s| (s.tiles.len(), s.unshown.len()))
+pub(super) fn showing_state() -> (usize, usize, usize) {
+    SHOWING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or((0, 0, 0), |s| (s.tiles.len(), s.unshown.len(), s.order.len()))
 }
 
 /// Every tile of the arena mapped to a home, by home number, read in place
@@ -1461,6 +1483,52 @@ impl HomesTiles {
         let tiles = self.guard.as_ref()?.tiles.get(home)?;
         let last = tiles.iter().map(|&t| made.used.get(t as usize).map_or(0, |u| u.load(Relaxed))).max().unwrap_or(0);
         Some((last, &tiles[..]))
+    }
+}
+
+impl HomesTiles {
+    /// Up to `want` shown homes whose last use, as `last` gives it for the
+    /// home and its tiles' last use (`None`: never given back, a pinned one),
+    /// is at or before `cutoff`, taken from the front of the order: the
+    /// homes met used since are put at the back. At most `most` homes are
+    /// looked at (each once).
+    pub(super) fn oldest(&mut self, want: usize, cutoff: u32, most: usize, last: impl Fn(u32, u32) -> Option<u32>) -> Vec<(u32, u32)> {
+        let Some(made) = self.made else {
+            return Vec::new();
+        };
+        let Some(s) = self.guard.as_mut() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut looked = 0;
+        while out.len() < want && looked < most.min(s.order.len()) {
+            let Some(home) = s.order.pop_front() else {
+                break;
+            };
+            s.queued.remove(&home);
+            looked += 1;
+            let Some(tiles) = s.tiles.get(&home) else {
+                continue;
+            };
+            if !seen.insert(home) {
+                continue;
+            }
+            let used = tiles.iter().map(|&t| made.used.get(t as usize).map_or(0, |u| u.load(Relaxed))).max().unwrap_or(0);
+            match last(home, used) {
+                Some(at) if at <= cutoff => out.push((home, at)),
+                _ => s.queue(home),
+            }
+        }
+        out
+    }
+
+    /// A home [`oldest`](Self::oldest) gave that was kept after all: back
+    /// at the end of the order.
+    pub(super) fn kept(&mut self, home: u32) {
+        if let Some(s) = self.guard.as_mut() {
+            s.queue(home);
+        }
     }
 }
 

@@ -341,7 +341,13 @@ const SPAN_NO_FUNCTION: usize = 23;
 const SPAN_INDIRECT: usize = 24;
 const SPAN_TOO_LONG: usize = 25;
 const SPAN_FORM: usize = 26;
-const N_COUNTS: usize = 27;
+/// Microseconds of the sweeps: telling the arena what was taken (its copies
+/// into the homes among it), and finding the views of a slot's block.
+const SWEEP_TELL_US: usize = 27;
+const SWEEP_VIEWS_US: usize = 28;
+/// Sweeps.
+const SWEEPS: usize = 29;
+const N_COUNTS: usize = 30;
 static COUNTS: [AtomicU64; N_COUNTS] = [const { AtomicU64::new(0) }; N_COUNTS];
 static SPANS_ALL: AtomicU64 = AtomicU64::new(0);
 /// Places patched since the start.
@@ -364,7 +370,7 @@ pub(crate) fn line(frames: f64) {
         "arena hooks (VICTORY_ARENA_HOOKS=1): {} places patched in all, {} slots; a frame: {:.2} places queued, {:.2} patched, \
          refused {:.2} for their form, {:.2} with no room for a jump (too short with no padding near, or no stub in reach), \
          {:.2} changed; {:.2} tried again (a thread inside); {:.1} deltas set, {:.1} not ({:.2} with no slot left); \
-         {:.1} lines noted, {:.3} MB told the arena; {:.3} ms taking them, {:.3} ms patching;          {} queued from the site files in all, {} added to them; guard faults a frame: {:.1} from stubs (patched places),          {:.1} at places not patched yet, {:.1} at refused places, {:.1} at patched places (a thread inside), {:.1} with no place,          {:.1} ours, {:.1} at the arena's own address; spans (VICTORY_ARENA_HOOK_SPANS): {} patched in all, a frame {:.2} patched,          refused {:.2} not decoded, {:.2} a target inside, {:.2} no function, {:.2} an indirect jump, {:.2} too long, {:.2} a form not taken",
+         {:.1} lines noted, {:.3} MB told the arena; {:.3} ms taking them in {:.1} sweeps ({:.3} telling the arena, {:.3} finding the views), {:.3} ms patching;          {} queued from the site files in all, {} added to them; guard faults a frame: {:.1} from stubs (patched places),          {:.1} at places not patched yet, {:.1} at refused places, {:.1} at patched places (a thread inside), {:.1} with no place,          {:.1} ours, {:.1} at the arena's own address; spans (VICTORY_ARENA_HOOK_SPANS): {} patched in all, a frame {:.2} patched,          refused {:.2} not decoded, {:.2} a target inside, {:.2} no function, {:.2} an indirect jump, {:.2} too long, {:.2} a form not taken",
         PATCHED_ALL.load(Relaxed),
         USED.load(Relaxed) - 1,
         per(c[QUEUED]),
@@ -379,6 +385,9 @@ pub(crate) fn line(frames: f64) {
         per(c[LINES]),
         per(c[BYTES]) / 1e6,
         per(c[SWEEP_US]) / 1e3,
+        per(c[SWEEPS]),
+        per(c[SWEEP_TELL_US]) / 1e3,
+        per(c[SWEEP_VIEWS_US]) / 1e3,
         per(c[PATCH_US]) / 1e3,
         CACHED_ALL.fetch_add(c[CACHED], Relaxed) + c[CACHED],
         super::sitecache::saved(),
@@ -1409,9 +1418,12 @@ pub(crate) fn sweep() {
     };
     let began = std::time::Instant::now();
     let (mut lines, mut bytes) = (0u64, 0u64);
+    let (mut tell_ns, mut views_ns) = (0u64, 0u64);
     let mut tell = |views: &[usize], taken: &[u64; WORDS]| {
+        let at = std::time::Instant::now();
         lines += taken.iter().map(|w| u64::from(w.count_ones())).sum::<u64>();
         bytes += crate::watch::hooked_lines(views, taken);
+        tell_ns += at.elapsed().as_nanos() as u64;
     };
     let pending = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
     for (views, taken) in &pending {
@@ -1422,7 +1434,9 @@ pub(crate) fn sweep() {
             continue;
         }
         let taken = take_lines(slot);
+        let at = std::time::Instant::now();
         let views = crate::inplace::pages_of(slot.block.load(Relaxed) * BLOCK);
+        views_ns += at.elapsed().as_nanos() as u64;
         if !views.is_empty() {
             tell(&views, &taken);
         }
@@ -1430,6 +1444,9 @@ pub(crate) fn sweep() {
     count(LINES, lines);
     count(BYTES, bytes);
     count(SWEEP_US, began.elapsed().as_micros() as u64);
+    count(SWEEP_TELL_US, tell_ns / 1000);
+    count(SWEEP_VIEWS_US, views_ns / 1000);
+    count(SWEEPS, 1);
 }
 
 #[cfg(test)]

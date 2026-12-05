@@ -231,7 +231,7 @@ pub(super) fn now() -> u32 {
 /// microseconds of the passes, passes; given back unshown
 /// ([`unshown_on`]), unshown but touched lately and kept; given back
 /// unbound ([`unbound_on`]), found unbound in the looks.
-pub(super) static COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+pub(super) static COUNTS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 pub(super) const EVICTED: usize = 0;
 pub(super) const GONE: usize = 1;
 pub(super) const MISSES: usize = 2;
@@ -249,6 +249,8 @@ pub(super) const UNBOUND_FOUND: usize = 13;
 /// Microseconds of the looks: picking the idle homes, finding the unbound.
 pub(super) const LOOK_PICK_US: usize = 14;
 pub(super) const LOOK_UNBOUND_US: usize = 15;
+/// Idle homes the looks picked from the journal's order.
+pub(super) const LOOK_LOOKED: usize = 16;
 /// Homes a look gives back unbound at most.
 pub(super) const UNBOUND_MOST: usize = 4096;
 
@@ -323,7 +325,7 @@ fn line(memory: Option<(u64, u64)>) {
     LAST.store(now, Relaxed);
     let frame = crate::frame::current();
     let frames = frame.saturating_sub(FRAME.swap(frame, Relaxed)).max(1) as f64;
-    let c: [u64; 16] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+    let c: [u64; 17] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     let per = |n: u64| n as f64 / frames;
     let memory = memory.or_else(card_memory).map_or_else(
         || "unknown".to_owned(),
@@ -340,7 +342,7 @@ fn line(memory: Option<(u64, u64)>) {
     tracing::info!(
         "homes given back (VICTORY_HOMES_EVICT_STATS) over {frames:.0} frames: {}; a frame: {:.1} given back unused, {:.1} with their section, {:.1} made again \
          ({:.1} within {EARLY} frames of going: too early), {:.2} found used at the last check and kept, {:.2} heaps released, {:.1} pages pinned (the card writes them), \
-         {:.1} tiles mapped to nothing; looks {} taking {:.2} ms each ({:.2} picking the idle, {:.2} finding the unbound); unshown (VICTORY_HOMES_UNSHOWN): {:.1} given back, {:.1} touched lately and kept,          journal {:?} (homes shown, waiting); unbound (VICTORY_HOMES_UNBOUND): {:.1} given back, {:.1} found; the card's own memory: {memory}",
+         {:.1} tiles mapped to nothing; looks {} taking {:.2} ms each ({:.2} picking {:.0} idle from the journal's order, {:.2} finding the unbound); unshown (VICTORY_HOMES_UNSHOWN): {:.1} given back, {:.1} touched lately and kept,          journal {:?} (homes shown, waiting unshown, in the order); unbound (VICTORY_HOMES_UNBOUND): {:.1} given back, {:.1} found; the card's own memory: {memory}",
         super::homes::evict_state(),
         per(c[EVICTED]),
         per(c[GONE]),
@@ -353,6 +355,7 @@ fn line(memory: Option<(u64, u64)>) {
         c[PASSES],
         c[PASS_US] as f64 / 1e3 / c[PASSES].max(1) as f64,
         c[LOOK_PICK_US] as f64 / 1e3 / c[PASSES].max(1) as f64,
+        c[LOOK_LOOKED] as f64 / c[PASSES].max(1) as f64,
         c[LOOK_UNBOUND_US] as f64 / 1e3 / c[PASSES].max(1) as f64,
         per(c[UNSHOWN]),
         per(c[UNSHOWN_KEPT]),
