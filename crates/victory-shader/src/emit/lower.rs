@@ -4634,7 +4634,7 @@ impl<'a> Lower<'a> {
             // finite ones, and only where the finite one of two is 0.
             let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
             let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
+            if self.s.m.same_magnitude_source(a, b) || fa && fb || not_zero(self, a) || not_zero(self, b) {
                 return m;
             }
             let asked = match (fa, fb) {

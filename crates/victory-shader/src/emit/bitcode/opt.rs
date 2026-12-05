@@ -748,6 +748,35 @@ impl Module {
         }
     }
 
+    /// Whether `a` and `b` denote values with identical magnitude (and therefore
+    /// identical zero / Inf / NaN status), unwrapping bitcasts, float negation
+    /// (`fsub -0.0, x`), and `FAbs` emitted before CSE runs.
+    pub(crate) fn same_magnitude_source(&self, a: V, b: V) -> bool {
+        fn peel(m: &Module, mut v: V) -> V {
+            for _ in 0..8 {
+                let V::Inst(i) = v else { break };
+                match &m.insts[i as usize].op {
+                    Op::Cast(Cast::Bitcast, inner) => v = *inner,
+                    Op::Bin(Bin::Sub, lhs, rhs)
+                        if m.float_k(*lhs).is_some_and(|k| k.to_bits() == 0x8000_0000) =>
+                    {
+                        v = *rhs;
+                    }
+                    Op::Call(func, args)
+                        if m.funcs[*func as usize].name == "dx.op.unary.f32"
+                            && args.len() == 2
+                            && m.int_k(args[0]).is_some_and(|(_, code)| code == 6) =>
+                    {
+                        v = args[1];
+                    }
+                    _ => break,
+                }
+            }
+            v
+        }
+        peel(self, a) == peel(self, b)
+    }
+
     /// The constant `x` of the integer type `ty`, kept sign-extended as
     /// [`Module::i32`] and [`Module::bool`] keep theirs.
     fn k(&mut self, ty: Ty, bits: u32, x: u64) -> V {
