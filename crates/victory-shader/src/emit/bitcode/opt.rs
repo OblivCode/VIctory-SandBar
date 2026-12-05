@@ -706,13 +706,7 @@ impl Module {
         let held = |b: f32| (b < 126.0).then_some(b);
         match &self.insts[i as usize].op {
             Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => Some(32.0),
-            Op::Cast(Cast::Bitcast, x) => match *x {
-                V::Inst(j) => match self.insts[j as usize].op {
-                    Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => of(y),
-                    _ => None,
-                },
-                _ => None,
-            },
+            Op::Cast(Cast::Bitcast, x) => self.bounded_bits(*x, self.type_of(v), depth),
             Op::Bin(Bin::Mul, a, b) => held(of(*a)? + of(*b)?),
             Op::Bin(Bin::Add | Bin::Sub, a, b) => held(of(*a)?.max(of(*b)?) + 1.0),
             Op::Select(_, a, b) => Some(of(*a)?.max(of(*b)?)),
@@ -722,6 +716,7 @@ impl Module {
                     // Saturated, a fraction, a cosine or sine (of a number).
                     (7, [_]) => Some(0.0),
                     (6, [x]) => of(*x),
+                    (21, [x]) => of(*x).filter(|&b| b <= 6.0).map(|b| 2.0f32.powf(b)),
                     (22 | 12 | 13, [x]) => of(*x).map(|_| 0.0),
                     (26..=29, [x]) => held(of(*x)? + 1.0),
                     // Of two numbers; or one of them the other way round: the
@@ -744,6 +739,24 @@ impl Module {
                     _ => None,
                 }
             }
+            _ => None,
+        }
+    }
+
+    /// Like [`Module::bounded`], for an `i32` register value holding `float_ty`
+    /// bits (through `bitcast`, `select`, or `i32` bit-pattern constants).
+    fn bounded_bits(&self, v: V, float_ty: Ty, depth: u32) -> Option<f32> {
+        if let Some((32, bits)) = self.int_k(v) {
+            let k = f32::from_bits(bits as u32);
+            return k.is_finite().then(|| k.abs().max(1e-30).log2().ceil());
+        }
+        let V::Inst(j) = v else { return None };
+        let depth = depth.checked_sub(1)?;
+        match &self.insts[j as usize].op {
+            Op::Cast(Cast::Bitcast, y) if self.type_of(*y) == float_ty => self.bounded(*y, depth),
+            Op::Select(_, a, b) => Some(
+                self.bounded_bits(*a, float_ty, depth)?.max(self.bounded_bits(*b, float_ty, depth)?),
+            ),
             _ => None,
         }
     }
