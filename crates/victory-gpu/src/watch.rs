@@ -3409,6 +3409,12 @@ pub(crate) fn hooked_lines(views: &[usize], lines: &[u64; 16]) -> u64 {
     for &view in views {
         let block = view / BLOCK;
         if crate::arena::holds_block(block) {
+            if crate::arena::hook_batch() {
+                let bytes: Vec<(usize, usize)> = runs.iter().map(|&(a, b)| (a * 64, b * 64)).collect();
+                crate::arena::wrote_runs(block * BLOCK, &bytes);
+                told += bytes.iter().map(|&(a, b)| (b - a) as u64).sum::<u64>();
+                continue;
+            }
             for &(a, b) in &runs {
                 crate::arena::wrote(block * BLOCK + a * 64, (b - a) * 64);
                 told += ((b - a) * 64) as u64;

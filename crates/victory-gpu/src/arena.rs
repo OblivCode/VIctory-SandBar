@@ -211,6 +211,43 @@ pub(crate) fn wrote(at: usize, len: usize) {
     wrote_by(at, len, std::panic::Location::caller());
 }
 
+/// [`wrote`] of the arena hooks' runs in one 64 KiB page at `page` (byte
+/// offsets `[a, b)` in it, in order; `VICTORY_ARENA_HOOK_BATCH=1`): the
+/// runs go into the page's home exactly ([`homes::copy_runs_in`]), and the
+/// notices that follow (the mirror's marks, the card pools', the journal's)
+/// once, for the range from the first run's start to the last one's end. The
+/// same as a [`wrote`] a run, but one look and one lock a page instead of a
+/// pass through every notice a run; a notice wider than the bytes written
+/// (within the page) at most.
+#[track_caller]
+pub(crate) fn wrote_runs(page: usize, runs: &[(usize, usize)]) {
+    let (Some(&(first, _)), Some(&(_, end))) = (runs.first(), runs.last()) else {
+        return;
+    };
+    if mirror::pages() && !REMAP.get() && !homes::homes_have_it() {
+        homes::copy_runs_in(page, runs);
+    }
+    let (at, len) = (page + first, end - first);
+    mirror::wrote(at, len);
+    crate::cardpool::card_written(at as u64, len as u64);
+    crate::heapclass::written(at as u64, len as u64);
+    let Some((at, len)) = part(at, len) else {
+        return;
+    };
+    NOTED.fetch_add(len as u64, Ordering::Relaxed);
+    if check_on() {
+        last_noted(at, len, std::panic::Location::caller());
+    }
+    crate::watch::owner_wrote(at, len);
+}
+
+/// Whether the hooks' runs are told a page at a time ([`wrote_runs`];
+/// `VICTORY_ARENA_HOOK_BATCH=1`, off by default).
+pub(crate) fn hook_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ARENA_HOOK_BATCH"))
+}
+
 /// [`wrote`] for a remap: the title shows other pages at `[at, at + len)`.
 /// Nothing was written to those pages; with the pages at home on the card
 /// (`homes`) their homes keep what they hold (what the card wrote there

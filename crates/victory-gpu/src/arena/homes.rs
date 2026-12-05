@@ -1048,6 +1048,39 @@ fn ds_line(frames: f64) -> String {
     ) + &checked
 }
 
+/// [`copy_in`] of the hooks' runs in one page (`super::wrote_runs`): the
+/// runs `[a, b)` (byte offsets in the page at `page`, in order) copied from
+/// title memory into its home, if it has one, under one look and one lock.
+#[track_caller]
+pub(crate) fn copy_runs_in(page: usize, runs: &[(usize, usize)]) {
+    let Some((section, offset)) = crate::inplace::page_at(page) else {
+        return;
+    };
+    let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(home) = homes.of.get_mut(&(section, offset)).map(|home| {
+        home.touched = super::evict::now();
+        *home
+    }) else {
+        return;
+    };
+    let base = homes.cpu(&home);
+    let mut copied = 0u64;
+    for &(a, b) in runs {
+        if b <= a || b > PAGE {
+            continue;
+        }
+        // SAFETY: a home of ours, mapped for the CPU; `b - a` bytes inside its page.
+        let dst = unsafe { std::slice::from_raw_parts_mut((base + a) as *mut u8, b - a) };
+        if crate::host::read_into((page + a) as *const u8, dst) {
+            copied += (b - a) as u64;
+        }
+    }
+    drop(homes);
+    COUNTS[COPIED_BYTES].fetch_add(copied, Relaxed);
+    let by = std::panic::Location::caller();
+    *BY.lock().unwrap_or_else(|e| e.into_inner()).entry((by.file(), by.line())).or_default() += copied;
+}
+
 /// A writer wrote `[at, at + len)` of title memory (`super::wrote`, every
 /// channel but remaps): what of it lies on pages with a home, wherever the
 /// title shows them (the arena, the page pool, any view), is copied into
