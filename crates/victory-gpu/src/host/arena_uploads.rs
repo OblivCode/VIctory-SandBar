@@ -63,9 +63,61 @@ impl Drop for InUse {
 }
 
 /// The copies: upload memory (the first list's, held until its submission
-/// lands), the offset there, the mirror's window buffer, the offset in it,
-/// bytes, and the title address they hold.
-type Copy = (ID3D12Resource, u64, ID3D12Resource, u64, u64, usize);
+/// lands), the offset there, the window index, the offset in it, and bytes.
+type Copy = (ID3D12Resource, u64, usize, u64, u64);
+
+/// One batched compute scatter job for a mirror window.
+struct ScatterJob {
+    win_idx: usize,
+    src_gpu: u64,
+    count: u32,
+}
+
+/// Small 4-byte-aligned ranges up to this size are packed as `[offset, value]`
+/// dword pairs and applied with one compute scatter dispatch per window instead
+/// of thousands of tiny `CopyBufferRegion` calls.
+const SCATTER_MAX_LEN: usize = 256;
+/// Max dword pairs per window scatter batch (256K pairs = 2 MiB, under `PIECE`).
+const SCATTER_MAX_PAIRS: usize = 256 * 1024;
+
+const SCATTER: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
+cbuffer Span : register(b0) {
+    uint first;
+    uint count;
+};
+ByteAddressBuffer pairs : register(t0);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint i = first + id.x;
+    if (i >= count) { return; }
+    uint2 p = pairs.Load2(i * 8u);
+    dst.Store(p.x, p.y);
+}
+"#;
+
+fn scatter_pass(host: &Host) -> Option<&'static Pass> {
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+    PASS.get_or_init(|| {
+        let made = (|| -> windows::core::Result<Pass> {
+            let code = crate::hlsl::compile_compute("arena mirror scatter", SCATTER)?;
+            // SAFETY: compiled DXBC with embedded root signature.
+            unsafe {
+                let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code)?;
+                let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })?;
+                Ok(Pass { root, pso })
+            }
+        })();
+        made.map_err(|e| tracing::warn!(%e, "arena mirror: scatter compute pass failed to compile; falling back to CopyBufferRegion")).ok()
+    })
+    .as_ref()
+}
 
 /// The submission whose first list is `first`: its new tiles mapped, and a
 /// list copying what is to be sent into the mirror, the bytes read from
@@ -80,62 +132,205 @@ pub(super) fn send(host: &Host, first: &HostList, fence: u64) -> Option<ID3D12Co
     crate::arena::mirror::sweep();
     // Taken before the mappings are put on the queue: every range taken lies
     // in tiles given out before it was marked, so mapped here at the latest.
-    let taken = crate::arena::mirror::take_dirty();
+    let batch = crate::arena::mirror::take_dirty();
     crate::arena::mirror::map_pending(&host.device, host.queue(), fence);
-    if taken.is_empty() {
+    if batch.ranges.is_empty() && batch.direct_scatters.is_empty() {
         return None;
     }
-    let ranges = taken;
     let started = std::time::Instant::now();
+    let scatter_candidates = batch
+        .ranges
+        .iter()
+        .filter(|&&(_, len, _, offset)| len <= SCATTER_MAX_LEN && (len & 3) == 0 && (offset & 3) == 0)
+        .count();
+    let pass = if !batch.direct_scatters.is_empty() || scatter_candidates >= 16 { scatter_pass(host) } else { None };
+
+    fn push_pair_ranges(out: &mut Vec<(usize, usize)>, base_addr: usize, pairs: &[[u32; 2]]) {
+        for &[off, _] in pairs {
+            let at = base_addr + off as usize;
+            match out.last_mut() {
+                Some((prev_at, prev_len)) if *prev_at + *prev_len == at => *prev_len += 4,
+                _ => out.push((at, 4)),
+            }
+        }
+    }
+
     let mut copies: Vec<Copy> = Vec::new();
+    let mut sent_ranges: Vec<(usize, usize)> = Vec::with_capacity(batch.ranges.len() + batch.direct_scatters.len());
+    let mut retry: Vec<(usize, usize)> = Vec::new();
+    let mut per_win_pairs: Vec<Vec<[u32; 2]>> = (0..batch.windows.len()).map(|_| Vec::new()).collect();
+    let mut per_win_ranges: Vec<Vec<(usize, usize)>> = (0..batch.windows.len()).map(|_| Vec::new()).collect();
+    let mut per_win_base: Vec<Option<usize>> = vec![None; batch.windows.len()];
+    let mut per_win_direct_blocks: Vec<Vec<(usize, usize)>> = (0..batch.windows.len()).map(|_| Vec::new()).collect();
+    let mut per_win_direct_count: Vec<usize> = vec![0; batch.windows.len()];
     let mut bytes = 0u64;
-    'ranges: for (i, (at, len, window, offset)) in ranges.iter().enumerate() {
-        let (at, len, offset) = (*at, *len, *offset);
+    let mut tmp = [0u32; SCATTER_MAX_LEN / 4];
+
+    if pass.is_some() {
+        for (win_idx, base_addr, mut pairs, blocks) in batch.direct_scatters {
+            per_win_base[win_idx] = Some(base_addr);
+            per_win_direct_blocks[win_idx].extend(blocks);
+            if per_win_pairs[win_idx].is_empty() {
+                per_win_pairs[win_idx] = pairs;
+            } else {
+                per_win_pairs[win_idx].append(&mut pairs);
+            }
+        }
+        for (win_idx, pairs) in per_win_pairs.iter().enumerate() {
+            per_win_direct_count[win_idx] = pairs.len();
+        }
+    } else {
+        // Fallback when compute scatter failed to compile: emit CopyBufferRegion runs from pre-read words.
+        for (win_idx, base_addr, pairs, _) in batch.direct_scatters {
+            let mut k = 0;
+            while k < pairs.len() {
+                let start_off = pairs[k][0];
+                let mut end = k + 1;
+                while end < pairs.len()
+                    && pairs[end][0] == start_off + ((end - k) as u32) * 4
+                    && (end - k) * 4 < crate::arena::mirror::PIECE
+                {
+                    end += 1;
+                }
+                let run_bytes = (end - k) * 4;
+                let Some((buffer, from, data)) = first.scratch_at(run_bytes as u64) else {
+                    push_pair_ranges(&mut retry, base_addr, &pairs[k..]);
+                    break;
+                };
+                // SAFETY: `data` holds `run_bytes` writable upload bytes.
+                unsafe {
+                    let dst = data.cast::<u32>();
+                    for (j, &[_, w]) in pairs[k..end].iter().enumerate() {
+                        dst.add(j).write_unaligned(w);
+                    }
+                }
+                copies.push((buffer, from, win_idx, u64::from(start_off), run_bytes as u64));
+                sent_ranges.push((base_addr + start_off as usize, run_bytes));
+                crate::arena::mirror::sent_at(base_addr + start_off as usize, run_bytes as u64);
+                bytes += run_bytes as u64;
+                k = end;
+            }
+        }
+    }
+
+    'ranges: for (i, &(at, len, win_idx, offset)) in batch.ranges.iter().enumerate() {
+        if pass.is_some()
+            && len <= SCATTER_MAX_LEN
+            && (len & 3) == 0
+            && (offset & 3) == 0
+        {
+            let words = len / 4;
+            crate::host::copy_mapped(tmp.as_mut_ptr().cast(), at as *const u8, len, false);
+            let pairs = &mut per_win_pairs[win_idx];
+            let base_off = offset as u32;
+            for (k, &w) in tmp[..words].iter().enumerate() {
+                pairs.push([base_off + (k as u32) * 4, w]);
+            }
+            per_win_ranges[win_idx].push((at, len));
+            continue;
+        }
         let mut done = 0;
         while done < len {
             let n = (len - done).min(crate::arena::mirror::PIECE);
             let Some((buffer, from, data)) = first.scratch_at(n as u64) else {
                 // No upload memory now: the rest at the next submission.
-                let mut rest = vec![(at + done, len - done)];
-                rest.extend(ranges[i + 1..].iter().map(|r| (r.0, r.1)));
-                crate::arena::mirror::again(&rest);
+                retry.push((at + done, len - done));
+                retry.extend(batch.ranges[i + 1..].iter().map(|r| (r.0, r.1)));
                 break 'ranges;
             };
             // Through the arena's own address (the copies over it read
             // there too): pages it does not show read as zeros.
             crate::host::copy_mapped(data, (at + done) as *const u8, n, false);
-            copies.push((buffer, from, window.clone(), offset + done as u64, n as u64, at + done));
+            copies.push((buffer, from, win_idx, offset + done as u64, n as u64));
+            sent_ranges.push((at + done, n));
             crate::arena::mirror::sent_at(at + done, n as u64);
             done += n;
             bytes += n as u64;
         }
     }
-    crate::arena::mirror::sent(copies.len() as u64, bytes, started.elapsed().as_micros() as u64);
-    if copies.is_empty() {
+
+    let mut scatters: Vec<ScatterJob> = Vec::new();
+    let mut sent_direct_wins: Vec<usize> = Vec::new();
+    let mut direct_card_blocks: Vec<(usize, usize)> = Vec::new();
+    for win_idx in 0..per_win_pairs.len() {
+        let pairs = &per_win_pairs[win_idx];
+        if pairs.is_empty() {
+            continue;
+        }
+        let mut win_jobs: Vec<ScatterJob> = Vec::new();
+        let mut ok = true;
+        for chunk in pairs.chunks(SCATTER_MAX_PAIRS) {
+            let pair_bytes = (chunk.len() * 8) as u64;
+            let Some((_, src_gpu, _, data)) = first.scratch_alloc(pair_bytes, false) else {
+                ok = false;
+                break;
+            };
+            // SAFETY: `data` points to `pair_bytes` bytes of upload scratch memory; `chunk` is `[u32; 2]` (8 bytes each).
+            unsafe { std::ptr::copy_nonoverlapping(chunk.as_ptr().cast::<u8>(), data, pair_bytes as usize) };
+            win_jobs.push(ScatterJob { win_idx, src_gpu, count: chunk.len() as u32 });
+        }
+        if !ok {
+            retry.extend(&per_win_ranges[win_idx]);
+            if let Some(base_addr) = per_win_base[win_idx] {
+                push_pair_ranges(&mut retry, base_addr, &pairs[..per_win_direct_count[win_idx]]);
+            }
+            continue;
+        }
+        bytes += (pairs.len() * 4) as u64;
+        sent_ranges.extend(&per_win_ranges[win_idx]);
+        if per_win_direct_count[win_idx] != 0 {
+            sent_direct_wins.push(win_idx);
+            direct_card_blocks.extend(&per_win_direct_blocks[win_idx]);
+        }
+        scatters.extend(win_jobs);
+    }
+
+    if !retry.is_empty() {
+        crate::arena::mirror::again(&retry);
+    }
+
+    let ops = (copies.len() + scatters.len()) as u64;
+    crate::arena::mirror::sent(ops, bytes, started.elapsed().as_micros() as u64);
+    if copies.is_empty() && scatters.is_empty() {
         return None;
     }
-    let Some(list) = record(host, &copies) else {
-        // Not sent after all: at the next submission.
-        let ranges: Vec<(usize, usize)> = copies.iter().map(|c| (c.5, c.4 as usize)).collect();
-        crate::arena::mirror::again(&ranges);
+    let Some(list) = record(host, &batch.windows, &copies, &scatters, pass) else {
+        // Not sent after all: at the next submission (only exact dwords for coherent blocks).
+        for win_idx in sent_direct_wins {
+            if let Some(base_addr) = per_win_base[win_idx] {
+                push_pair_ranges(&mut sent_ranges, base_addr, &per_win_pairs[win_idx][..per_win_direct_count[win_idx]]);
+            }
+        }
+        crate::arena::mirror::again(&sent_ranges);
         return None;
     };
+    sent_ranges.extend(direct_card_blocks);
     // (See the module's notes: a texture that looked since the notice is
-    // detiled again.)
-    for c in &copies {
-        crate::cardpool::card_written(c.5 as u64, c.4);
+    // detiled again. Deduplicate per 64 KiB block to avoid thousands of locks.)
+    sent_ranges.sort_unstable_by_key(|r| r.0);
+    let mut last_blk: Option<u64> = None;
+    for &(at, len) in &sent_ranges {
+        let first_b = (at as u64) >> 16;
+        let last_b = ((at + len - 1) as u64) >> 16;
+        if last_blk.is_some_and(|prev| prev >= last_b && first_b <= prev) {
+            continue;
+        }
+        crate::cardpool::card_written(at as u64, len as u64);
+        last_blk = Some(last_blk.map_or(last_b, |prev| prev.max(last_b)));
     }
     Some(list)
 }
 
-/// Records `copies` into a list of ours: each of the mirror's window buffers
-/// is promoted to the copy destination by its first copy (a buffer in the
-/// common state, as every buffer is at the start of an
-/// `ExecuteCommandLists` call), and put back to the common state after the
-/// last, which also makes the copies seen by
-/// whatever reads the mirror behind them. The list is retired behind the
-/// submission now being prepared.
-fn record(host: &Host, copies: &[Copy]) -> Option<ID3D12CommandList> {
+/// Records `copies` and compute `scatters` into a list of ours: each mirror
+/// window buffer starts in `COMMON`, ends in `COMMON`, and is retired behind
+/// the submission now being prepared.
+fn record(
+    host: &Host,
+    windows: &[(ID3D12Resource, u64)],
+    copies: &[Copy],
+    scatters: &[ScatterJob],
+    pass: Option<&Pass>,
+) -> Option<ID3D12CommandList> {
     let taken = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
     let copier = match taken {
         Some(copier) => copier,
@@ -167,21 +362,59 @@ fn record(host: &Host, copies: &[Copy]) -> Option<ID3D12CommandList> {
     let recorded = unsafe {
         copier.allocator.Reset().map_err(|e| ("ID3D12CommandAllocator::Reset", e)).and_then(|()| {
             copier.list.Reset(&copier.allocator, None).map_err(|e| ("ID3D12GraphicsCommandList::Reset", e))?;
-            let mut windows: Vec<&ID3D12Resource> = Vec::new();
-            for (from, at, window, to, len, _) in copies {
-                copier.list.CopyBufferRegion(window, *to, from, *at, *len);
-                if !windows.iter().any(|w| w.as_raw() == window.as_raw()) {
-                    windows.push(window);
+            let mut has_copy = vec![false; windows.len()];
+            let mut has_scatter = vec![false; windows.len()];
+            for (from, at, win_idx, to, len) in copies {
+                copier.list.CopyBufferRegion(&windows[*win_idx].0, *to, from, *at, *len);
+                has_copy[*win_idx] = true;
+            }
+            if !scatters.is_empty()
+                && let Some(pass) = pass
+            {
+                let mut to_uav: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(scatters.len());
+                for job in scatters {
+                    if !has_scatter[job.win_idx] {
+                        has_scatter[job.win_idx] = true;
+                        let before = if has_copy[job.win_idx] {
+                            D3D12_RESOURCE_STATE_COPY_DEST
+                        } else {
+                            D3D12_RESOURCE_STATE_COMMON
+                        };
+                        to_uav.push(transition(&windows[job.win_idx].0, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                    }
+                }
+                crate::barstat::rb(&copier.list, &to_uav);
+                copier.list.SetComputeRootSignature(&pass.root);
+                copier.list.SetPipelineState(&pass.pso);
+                for job in scatters {
+                    copier.list.SetComputeRootShaderResourceView(1, job.src_gpu);
+                    copier.list.SetComputeRootUnorderedAccessView(2, windows[job.win_idx].1);
+                    let mut first = 0u32;
+                    while first < job.count {
+                        let groups = (job.count - first).div_ceil(64).min(65535);
+                        let constants = [first, job.count];
+                        copier.list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                        copier.list.Dispatch(groups, 1, 1);
+                        first = first.saturating_add(groups * 64);
+                    }
                 }
             }
-            let back: Vec<D3D12_RESOURCE_BARRIER> =
-                windows.iter().map(|w| transition(w, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)).collect();
-            crate::barstat::rb(&copier.list, &back);
+            let mut back: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(windows.len());
+            for (i, (win, _)) in windows.iter().enumerate() {
+                if has_scatter[i] {
+                    back.push(transition(win, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON));
+                } else if has_copy[i] {
+                    back.push(transition(win, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON));
+                }
+            }
+            if !back.is_empty() {
+                crate::barstat::rb(&copier.list, &back);
+            }
             copier.list.Close().map_err(|e| ("ID3D12GraphicsCommandList::Close (an invalid copy or barrier)", e))
         })
     };
     if let Err((call, e)) = recorded {
-        tracing::error!(%e, call, copies = copies.len(), "arena mirror: its copies' list did not record; they wait for the next submission");
+        tracing::error!(%e, call, copies = copies.len(), scatters = scatters.len(), "arena mirror: its copies' list did not record; they wait for the next submission");
         // (Not given back: it may be left open.)
         return None;
     }
