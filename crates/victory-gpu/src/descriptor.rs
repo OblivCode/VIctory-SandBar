@@ -712,10 +712,10 @@ pub(crate) fn sync_heaps() {
         let began = std::time::Instant::now();
         let copied = host.copied_begin(step as usize);
         let samplers = heap.samplers();
-        // (A hooked round is read through the kernel, as the donor's: a run of
-        // marked slots is no page, and the heap's memory is read-only at the
-        // title's addresses by design.)
-        let in_place = sync_in_place() && step == 32 && crate::safecopy::on() && !hooked;
+        // `safecopy::changed` and `safecopy::copy` only read the heap's
+        // read-only title pages, avoiding hundreds of kernel `read_into` calls
+        // per frame on hooked runs too.
+        let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
         let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
         crate::land::each_view(true, found.len(), &|n| {
             let mut out = SyncPart::default();
@@ -737,8 +737,10 @@ pub(crate) fn sync_heaps() {
                     // fails where a page is not there.
                     let whole =
                         unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
-                    out.pages += 1;
-                    out.views += u64::from(crate::watch::guarded(from, to));
+                    if !hooked {
+                        out.pages += 1;
+                        out.views += u64::from(crate::watch::guarded(from, to));
+                    }
                     out.bytes += (to - from) as u64;
                     out.looked += count;
                     out.short += u64::from(!whole);
@@ -998,10 +1000,10 @@ pub(crate) fn sync_line(frames: f64) {
             sync_jobs().0
         );
     }
-    if pages == 0 {
+    if pages == 0 && looked == 0 {
         return;
     }
-    if sync_in_place() {
+    if sync_in_place() && pages > 0 {
         tracing::info!(
             "the heaps' records read where they are (VICTORY_SYNC_IN_PLACE=1): {:.1} pages per frame, {short} of them not all \
              there since the last line",
