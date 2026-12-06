@@ -933,7 +933,8 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
 /// How the title's thread affinities are applied (`VICTORY_TITLE_AFFINITY`):
 /// `fast` (the default) maps the title's processor numbers onto the host's
 /// fastest processors first, `free` leaves the title's threads to the host's
-/// scheduler, `keep` applies them as asked.
+/// scheduler, `keep` applies them as asked. `spread` is `fast` with separate
+/// cores first (`victory_gpu::title_spread`).
 ///
 /// The title pins its threads by processor number, as on the console's eight
 /// cores that are all alike: its busiest workers (at "highest") to 0-7, one

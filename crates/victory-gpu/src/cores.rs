@@ -831,13 +831,20 @@ impl Machine {
     /// cache first (then the lower-numbered), processors under none last; then
     /// by number, so that SMT siblings stay side by side.
     fn order(&self) -> Vec<u8> {
+        self.order_with(title_spread())
+    }
+
+    /// [`Self::order`]; with `spread` ([`title_spread`]), within a class and
+    /// a cache each core's first processor comes before any core's second.
+    fn order_with(&self, spread: bool) -> Vec<u8> {
         let first = |c: usize| self.lps.iter().filter(|l| l.cache == Some(c)).map(|l| l.lp).min().unwrap_or(0);
+        let second = |l: &Lp| spread && self.lps.iter().any(|o| o.core == l.core && o.lp < l.lp);
         let rank = |c: Option<usize>| match c {
             Some(c) => (false, std::cmp::Reverse(self.bytes(c)), first(c)),
             None => (true, std::cmp::Reverse(0), 0),
         };
         let mut lps = self.lps.clone();
-        lps.sort_by_key(|l| (std::cmp::Reverse(l.class), rank(l.cache), l.lp));
+        lps.sort_by_key(|l| (std::cmp::Reverse(l.class), rank(l.cache), second(l), l.lp));
         lps.iter().map(|l| l.lp).collect()
     }
 
@@ -1210,6 +1217,21 @@ pub fn refine_title(threads: &[(usize, f32)], was: &[Option<bool>]) -> Option<Ve
     Some(now.into_iter().map(|(h, k)| (h, k as usize)).collect())
 }
 
+/// `VICTORY_TITLE_AFFINITY=spread` (off by default; as `fast` otherwise): the
+/// title's processor numbers go to separate cores first. The title pins its
+/// busiest workers to its processors 0-7, eight cores on the console; in the
+/// host's own order those are four cores' two processors each on a processor
+/// with SMT (a 7900X3D, 2026-12-06: the title's threads ran on 0-7 alone,
+/// beside our translators on 0-9). With it, within a class and a cache, each
+/// core's first processor comes before any core's second: on that 7900X3D
+/// the title's 0-7 are five of the cache half's cores, not four. The other
+/// half comes after, as before: work moved across the halves cost more than
+/// the free cores gave ([`decide`]).
+pub fn title_spread() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TITLE_AFFINITY").is_ok_and(|v| v.trim() == "spread"))
+}
+
 /// The title's processors in the order `victory-hle` maps its 0-13 onto
 /// ([`Machine::order`], those the process may run on), and how many are of
 /// the fastest kind.
@@ -1327,6 +1349,32 @@ fn usual(role: Role) -> Vec<u32> {
     }
 }
 
+/// `VICTORY_LISTS_SPILL=0`: the list translators only where [`decide`] put
+/// them, not on the other cache domains too ([`spilled`], the default).
+fn lists_spill() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("VICTORY_LISTS_SPILL").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// `p` with the list translators allowed on the fastest cores outside the
+/// home domain as well as where [`decide`] put them, when `spill` and that
+/// was beside the title's threads (`pinned`: the processors it pins to; where
+/// it leaves the translators processors of their own, an Intel hybrid's
+/// E-cores, nothing changes). Beside the title's busy threads on the home
+/// domain there are more runnable threads than cores (a 7900X3D: the title's
+/// sixteen and our eight translators on five cores, the other six cores
+/// idle), and the scheduler, which keeps a thread where it last ran while
+/// there is room, moves one over only when its turn would otherwise wait. All
+/// of them on the other domain was slower ([`decide`]); this leaves the
+/// choice to the load. On that 7900X3D the title's threads' 31 ms of a
+/// frame's chain went to under 4 (one timeline profile each, 2026-12-06).
+fn spilled(m: &Machine, mut p: Placement, pinned: u64, spill: bool) -> Placement {
+    if spill && p.lists & pinned != 0 {
+        p.lists |= m.fast() & !m.home_bits() & !p.submit;
+    }
+    p
+}
+
 /// The sets a thread of `role` goes to as `decided`; `None`: left as it is.
 fn target(role: Role, decided: &Placement) -> Option<Vec<u32>> {
     let bits = match role {
@@ -1395,7 +1443,7 @@ fn place() {
         id => m.lps.iter().find(|l| l.id == id).map(|l| l.core),
     };
     let on = placing();
-    let decided = if on { decide(m, &masks, kept) } else { None };
+    let decided = if on { decide(m, &masks, kept).map(|p| spilled(m, p, masks.iter().filter(|&&k| k & m.all() != m.all()).fold(0, |a, k| a | k), lists_spill())) } else { None };
     let ours = OURS.lock().unwrap_or_else(|e| e.into_inner());
     let mut was = DECIDED.lock().unwrap_or_else(|e| e.into_inner());
     if *was == decided {
@@ -1866,6 +1914,34 @@ mod tests {
         // the same.
         let p = decide(&m, &[0xff_ffff, 0, 0x33ff, 0x1300, 0xff, 0x2000], None).unwrap();
         assert_eq!((processors(p.submit), processors(p.lists)), ("10-11".into(), "0-9".into()));
+    }
+
+    /// The translators' spill on the 7900X3D: every processor but the
+    /// submitting thread's core; nothing else moves, nothing changes with
+    /// `VICTORY_LISTS_SPILL=0`, nor where the title leaves the translators
+    /// processors of their own (an i9-13900K's E-cores).
+    #[test]
+    fn spill_gives_the_translators_the_other_domain_too() {
+        let m = machine(12, 2, |_| 0, |c| usize::from(c >= 6), &[96 * MB, 32 * MB]);
+        let pinned = title_on(&m).iter().filter(|&&k| k & m.all() != m.all()).fold(0, |a, k| a | k);
+        let p = decide(&m, &title_on(&m), None).unwrap();
+        assert_eq!(spilled(&m, p, pinned, false), p);
+        let s = spilled(&m, p, pinned, true);
+        assert_eq!(processors(s.lists), "0-9,12-23");
+        assert_eq!((s.submit, s.helpers, s.background), (p.submit, p.helpers, p.background));
+        assert_eq!(spilled(&m, p, 0, true), p);
+    }
+
+    /// `VICTORY_TITLE_AFFINITY=spread` on the 7900X3D: the cache half's six
+    /// first processors, then its six second ones, then the other half the
+    /// same way; without it the host's own order.
+    #[test]
+    fn spread_gives_each_core_s_first_processor_before_any_second() {
+        let m = machine(12, 2, |_| 0, |c| usize::from(c >= 6), &[96 * MB, 32 * MB]);
+        assert_eq!(m.order_with(false), (0..24).collect::<Vec<u8>>());
+        let spread = m.order_with(true);
+        assert_eq!(spread[..12], [0, 2, 4, 6, 8, 10, 1, 3, 5, 7, 9, 11]);
+        assert_eq!(spread[12..], [12, 14, 16, 18, 20, 22, 13, 15, 17, 19, 21, 23]);
     }
 
     /// Six cores with SMT under one cache (a 5600X, 7600X, i5-11400,
