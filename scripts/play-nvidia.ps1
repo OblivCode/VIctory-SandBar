@@ -134,6 +134,9 @@ $fx = Join-Path $repo 'amd-sdk\FidelityFX\bin'
 if (-not $env:VICTORY_FIDELITYFX_DIR -and (Test-Path -LiteralPath $fx)) { $env:VICTORY_FIDELITYFX_DIR = (Resolve-Path -LiteralPath $fx).ProviderPath }
 
 $victory = Join-Path $repo "target\$Build\victory.exe"
+# VICTORY_PLAY_EXE=<path>: that victory.exe instead (never built here). The driver keeps its compiled pipelines by
+# the program's path, so another build started from a path played before does not make them again.
+if ($env:VICTORY_PLAY_EXE -and (Test-Path -LiteralPath $env:VICTORY_PLAY_EXE)) { $victory = $env:VICTORY_PLAY_EXE }
 # The release zip's victory.exe, beside this folder, where nothing is built.
 if (-not (Test-Path $victory) -and (Test-Path (Join-Path $repo 'victory.exe'))) { $victory = Join-Path $repo 'victory.exe' }
 # Built here when it is not, and again when the checkout's commit is not the one it was built from (a git pull):
@@ -240,14 +243,16 @@ if (-not $NoStartScreen -and -not $preload -and -not $WarmUsed -and -not $clearS
     $xRes = Get-SettingsLine 'VICTORY_MENU_RES'; if (-not $xRes) { $xRes = $Res }
     $sRes = Get-SettingsLine 'VICTORY_MENU_S_RES'; if (-not $sRes) { $sRes = '720' }
     # F1's DLSS, RAY TRACING, FRAME GENERATION and GAME POOLS IN VIDEO MEMORY rows as saved; else -Dlss, off,
-    # -FrameGen, and both pools.
+    # -FrameGen, and both pools (pool A alone on a card under 12 GB).
     $sDlss = Get-SettingsLine 'VICTORY_MENU_DLSS'; if (-not $sDlss) { $sDlss = $Dlss }
     $sRt = Get-SettingsLine 'VICTORY_MENU_RT'; if (-not $sRt) { $sRt = 'off' }
-    $sPools = Get-SettingsLine 'VICTORY_MENU_CARD_POOLS'; if (-not $sPools) { $sPools = 'both' }
+    $sPools = Get-SettingsLine 'VICTORY_MENU_CARD_POOLS'; if (-not $sPools) { $sPools = if ($cardGb -gt 0 -and $cardGb -lt 12) { 'a' } else { 'both' } }
+    # (The Series X profile's own pick: none unless picked.)
+    $xPools = Get-SettingsLine 'VICTORY_MENU_X_CARD_POOLS'; if (-not $xPools) { $xPools = 'none' }
     # (F1's FRAME GENERATION row: 0 off, 2 to 6 frames shown for each one rendered; an older file's 1 is 2.)
     $sFg = Get-SettingsLine 'VICTORY_MENU_FRAMEGEN'; if ($sFg -eq '1') { $sFg = '2' }
     if ($sFg -notin '0', '2', '3', '4', '5', '6') { $sFg = if ($FrameGen) { [string]$FrameGenX } else { '0' } }
-    $picked = Show-StartScreen (Get-SplashImage $Exe $Splash) $cardGb $(if ($chosen) { $chosen } else { 'auto' }) $xRes $sRes $sDlss $sRt $sPools $sFg
+    $picked = Show-StartScreen (Get-SplashImage $Exe $Splash) $cardGb $(if ($chosen) { $chosen } else { 'auto' }) $xRes $sRes $sDlss $sRt $sPools $sFg $xPools
     if ($picked) {
         if ($picked.Action -eq 'quit') { Write-Host 'Quit from the start screen.'; exit 0 }
         if ($picked.Console -eq 'auto') { if ($chosen) { Set-SettingsLine 'VICTORY_MENU_CONSOLE' -Remove } }
@@ -257,7 +262,9 @@ if (-not $NoStartScreen -and -not $preload -and -not $WarmUsed -and -not $clearS
         # Saved only when changed here: a row F1 never saved keeps following victory.exe play's own default.
         if ($picked.Dlss -and $picked.Dlss -ne $sDlss) { Set-SettingsLine 'VICTORY_MENU_DLSS' $picked.Dlss }
         if ($picked.Rt -and $picked.Rt -ne $sRt) { Set-SettingsLine 'VICTORY_MENU_RT' $picked.Rt }
-        if ($runsS -and $picked.Pools -and $picked.Pools -ne $sPools) { Set-SettingsLine 'VICTORY_MENU_CARD_POOLS' $picked.Pools }
+        if ($picked.Pools -and $picked.Pools -ne $(if ($runsS) { $sPools } else { $xPools })) {
+            Set-SettingsLine $(if ($runsS) { 'VICTORY_MENU_CARD_POOLS' } else { 'VICTORY_MENU_X_CARD_POOLS' }) $picked.Pools
+        }
         if ($picked.Fg -and $picked.Fg -ne $sFg) { Set-SettingsLine 'VICTORY_MENU_FRAMEGEN' $picked.Fg }
         $chosen = Get-SettingsLine 'VICTORY_MENU_CONSOLE'
         if ($picked.Action -eq 'preload') { $preload = $true }

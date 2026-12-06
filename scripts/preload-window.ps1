@@ -482,9 +482,9 @@ function Select-GameExe([string]$Note) {
 # what is chosen at first. Returns @{ Action = 'preload' | 'play' | 'quit'; Console; Res }, or $null when the
 # window cannot open (the start goes on without it).
 function Show-StartScreen([string]$Splash, [int]$CardGb, [string]$Console, [string]$XRes, [string]$SRes,
-    [string]$Dlss = 'quality', [string]$Rt = 'off', [string]$Pools = 'both', [string]$Fg = '0') {
+    [string]$Dlss = 'quality', [string]$Rt = 'off', [string]$Pools = 'both', [string]$Fg = '0', [string]$XPools = 'none') {
     $ui = {
-        param($splash, $cardGb, $console, $xRes, $sRes, $dlss, $rt, $pools, $fg)
+        param($splash, $cardGb, $console, $xRes, $sRes, $dlss, $rt, $pools, $fg, $xPools)
         Add-Type -AssemblyName System.Windows.Forms, System.Drawing
         [Windows.Forms.Application]::EnableVisualStyles()
         $ink = [Drawing.Color]::FromArgb(255, 18, 7, 30)
@@ -507,6 +507,10 @@ function Show-StartScreen([string]$Splash, [int]$CardGb, [string]$Console, [stri
         $fgModes = @(@('0', 'Off'), @('2', '2x'), @('3', '3x'), @('4', '4x'), @('5', '5x'), @('6', '6x (most)'))
         $poolModes = @(@('both', 'Both (fastest; HIGH VRAM COST: +3 GB of video memory)'), @('a', 'A: the 1277 MB pool (+1 GB of video memory)'),
             @('b', 'B: the 1795 MB pool (+1.8 GB of video memory)'), @('none', 'None (least video memory; copies each frame)'))
+        # The Series X profile's pools are larger (B: 2414 MB, 3679 at 4K): none unless picked.
+        $xPoolModes = @(@('none', 'None (least video memory; copies each frame)'), @('a', 'A: the 2199 MB pool (+2.2 GB of video memory)'),
+            @('b', 'B: the 2414 MB pool, 3679 MB at 4K (+2.4 to 3.7 GB of video memory)'),
+            @('both', 'Both (HIGH VRAM COST: +4.6 to 5.9 GB of video memory)'))
 
         $form = New-Object Windows.Forms.Form
         $form.Text = 'VIctory-SandBar'; $form.BackColor = $ink; $form.ForeColor = $white
@@ -550,7 +554,7 @@ function Show-StartScreen([string]$Splash, [int]$CardGb, [string]$Console, [stri
             (New-Text 'Upscaling' (New-Object Drawing.Font($semi, 9)) $soft 680 392),
             (New-Text 'Ray tracing' (New-Object Drawing.Font($semi, 9)) $soft 40 448),
             (New-Text 'Frame generation' (New-Object Drawing.Font($semi, 9)) $soft 360 448),
-            (New-Text 'Game pools in video memory (Series S)' (New-Object Drawing.Font($semi, 9)) $soft 560 448),
+            (New-Text 'Game pools in video memory' (New-Object Drawing.Font($semi, 9)) $soft 560 448),
             (New-Text ('Preload shaders makes every shader before the game starts (once per build or graphics driver; ' +
                 'what is done is kept), so the game does not stutter making them as you play.') $form.Font $soft 40 500 880))
         function New-Pick([int]$x, [int]$w, [int]$y = 412) {
@@ -584,8 +588,8 @@ function Show-StartScreen([string]$Splash, [int]$CardGb, [string]$Console, [stri
             foreach ($r in $list) { [void]$resPick.Items.Add($r[1]) }
             $at = 0; for ($i = 0; $i -lt $list.Count; $i++) { if ($list[$i][0] -eq $want) { $at = $i } }
             $resPick.SelectedIndex = $at
-            # (The pools' sizes are the Series S profile's.)
-            $poolPick.Enabled = [bool](& $isS)
+            # Each console's own pools and its own saved pick; always selectable.
+            if (& $isS) { Set-Picks $poolPick $poolModes $pools } else { Set-Picks $poolPick $xPoolModes $xPools }
         }
         $consolePick.Add_SelectedIndexChanged($fill)
         $at = 0; for ($i = 0; $i -lt $consoles.Count; $i++) { if ($consoles[$i][0] -eq $console) { $at = $i } }
@@ -610,7 +614,7 @@ function Show-StartScreen([string]$Splash, [int]$CardGb, [string]$Console, [stri
             $result.Res = $list[[Math]::Max(0, $resPick.SelectedIndex)][0]
             $result.Dlss = $dlssModes[[Math]::Max(0, $dlssPick.SelectedIndex)][0]
             $result.Rt = $rtModes[[Math]::Max(0, $rtPick.SelectedIndex)][0]
-            $result.Pools = $poolModes[[Math]::Max(0, $poolPick.SelectedIndex)][0]
+            $result.Pools = $(if (& $isS) { $poolModes } else { $xPoolModes })[[Math]::Max(0, $poolPick.SelectedIndex)][0]
             $result.Fg = $fgModes[[Math]::Max(0, $fgPick.SelectedIndex)][0]
             $form.Close()
         }
@@ -628,7 +632,7 @@ function Show-StartScreen([string]$Splash, [int]$CardGb, [string]$Console, [stri
     try {
         $rs = [runspacefactory]::CreateRunspace(); $rs.ApartmentState = 'STA'; $rs.Open()
         $ps = [powershell]::Create(); $ps.Runspace = $rs
-        [void]$ps.AddScript($ui.ToString()).AddArgument($Splash).AddArgument($CardGb).AddArgument($Console).AddArgument($XRes).AddArgument($SRes).AddArgument($Dlss).AddArgument($Rt).AddArgument($Pools).AddArgument($Fg)
+        [void]$ps.AddScript($ui.ToString()).AddArgument($Splash).AddArgument($CardGb).AddArgument($Console).AddArgument($XRes).AddArgument($SRes).AddArgument($Dlss).AddArgument($Rt).AddArgument($Pools).AddArgument($Fg).AddArgument($XPools)
         $out = $ps.Invoke()
         $err = if ($ps.Streams.Error.Count) { "$($ps.Streams.Error[0])" } else { '' }
         $ps.Dispose(); $rs.Dispose()

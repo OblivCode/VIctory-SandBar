@@ -724,6 +724,8 @@ const RT: &str = "VICTORY_MENU_RT";
 /// The F1 menu's row for the title's write-combined pools whole in the
 /// card's memory: none, a (the 1277 MiB pool), b (the 1795 MiB one), both.
 const POOLS: &str = "VICTORY_MENU_CARD_POOLS";
+/// The same pick for the Series X profile (the start screen's): none unless picked.
+const X_POOLS: &str = "VICTORY_MENU_X_CARD_POOLS";
 /// What ULTRA PERFORMANCE turns off: ray tracing (both kinds), the water light, the light,
 /// reflection and fog estimates, repainted textures, the gray shadow lift.
 const ULTRA_OFF: &[&str] = &[
@@ -858,7 +860,14 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // Series X profile, whose pools would add 2.4-3.7 GB to a card that
     // profile already fills. `--set VICTORY_CARD_WC_POOL=<MiB>[,<MiB>]` sets
     // the sizes on either profile.
-    let pools = saved(POOLS).filter(|p| ["none", "a", "b", "both"].contains(p)).unwrap_or("both");
+    // Unless one was picked: both from 12 GB of card memory, A alone below
+    // (a 10 GB card with A and hardware RT was at or over its budget in
+    // four runs of 2026-12-06, 8.5-9.5 of 8.8-8.9 GB; with both it does not fit).
+    #[cfg(not(test))]
+    let card_gb = card_memory_gb();
+    #[cfg(test)]
+    let card_gb = None;
+    let pools = saved(POOLS).filter(|p| ["none", "a", "b", "both"].contains(p)).unwrap_or(pools_for(card_gb));
     if series_s {
         match pools {
             "a" => set("VICTORY_CARD_WC_POOL", "1277"),
@@ -866,6 +875,18 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             "both" => set("VICTORY_CARD_WC_POOL", "1795,1277"),
             _ => {}
         }
+    } else {
+        // The Series X profile's own pick (its pools are larger: A 2199 MiB,
+        // B 2414, 3679 at 4K): none unless picked. Not run on a card yet.
+        let pools = saved(X_POOLS).filter(|p| ["none", "a", "b", "both"].contains(p)).unwrap_or("none");
+        let b = if res == "4k" { "3679" } else { "2414" };
+        match pools {
+            "a" => set("VICTORY_CARD_WC_POOL", "2199"),
+            "b" => set("VICTORY_CARD_WC_POOL", b),
+            "both" => set("VICTORY_CARD_WC_POOL", &format!("{b},2199")),
+            _ => {}
+        }
+        set(X_POOLS, pools);
     }
     set(POOLS, pools);
     let (mut dlss_on, mut framegen_x) = (false, None);
@@ -1727,6 +1748,15 @@ fn needs_pipelines(pipelines: &Path) -> bool {
 /// targets and textures, more than a smaller card has to spare.
 const SERIES_X_CARD_GB: u64 = 12;
 
+/// GAME POOLS IN VIDEO MEMORY where none was picked, on a card with `gb` of
+/// its own memory (`None`: not known): both from 12 GB, A alone below.
+fn pools_for(gb: Option<u64>) -> &'static str {
+    match gb {
+        Some(gb) if gb < SERIES_X_CARD_GB => "a",
+        _ => "both",
+    }
+}
+
 /// Whether a card with `gb` of its own memory starts as Series S.
 fn series_s_for(gb: u64) -> bool {
     gb < SERIES_X_CARD_GB
@@ -2568,6 +2598,13 @@ VICTORY_MENU_ULTRA=1
         let s = run("VICTORY_MENU_CONSOLE=series-s\r\nVICTORY_MENU_CARD_POOLS=none\r\n");
         assert_eq!(get(&s, "VICTORY_CARD_WC_POOL"), None);
         assert_eq!(get(&run("VICTORY_MENU_CARD_POOLS=both\r\n"), "VICTORY_CARD_WC_POOL"), None);
+        // The Series X profile: its own pick and sizes, none unless picked.
+        let s = run("VICTORY_MENU_X_CARD_POOLS=both\r\nVICTORY_MENU_RES=4k\r\n");
+        assert_eq!(get(&s, "VICTORY_CARD_WC_POOL").as_deref(), Some("3679,2199"));
+        assert_eq!(get(&run("VICTORY_MENU_X_CARD_POOLS=b\r\n"), "VICTORY_CARD_WC_POOL").as_deref(), Some("2414"));
+        assert_eq!(get(&run(""), "VICTORY_MENU_X_CARD_POOLS").as_deref(), Some("none"));
+        // Unpicked: A alone on a card under 12 GB, both from there and where the card is not known.
+        assert_eq!([Some(8), Some(10), Some(11), Some(12), Some(24), None].map(pools_for), ["a", "a", "a", "both", "both", "both"]);
         // RAY TRACING: one of the two switches, never both, over the older lines.
         let s = run("VICTORY_HW_RT=1\r\nVICTORY_MENU_RT=software\r\n");
         assert_eq!((get(&s, "VICTORY_BVH_BUILDER").as_deref(), get(&s, "VICTORY_HW_RT")), (Some("1"), None));
