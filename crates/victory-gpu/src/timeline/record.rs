@@ -301,10 +301,12 @@ pub(super) fn kernel(name: &'static str, bytes: u64, t0: u64) {
 
 /// Lists went to the card between `t0` ([`ticks`]) and now, the value
 /// `fence` signalled behind them, with the timestamps at `stamp`;
-/// `compute`: a submission of a compute queue of the title's ([`COMPUTE`]).
-pub(crate) fn sent(t0: u64, fence: u64, stamp: Option<usize>, compute: bool) {
+/// `compute`: a submission of a compute queue of the title's ([`COMPUTE`]);
+/// `plan`: where the two queues' plan put it (`crate::host::two_queues`'s
+/// `planned`; 0: not planned).
+pub(crate) fn sent(t0: u64, fence: u64, stamp: Option<usize>, compute: bool, plan: u8) {
     if on() {
-        let b = stamp.map_or(0, |s| s as u64 + 1) | if compute { COMPUTE } else { 0 };
+        let b = stamp.map_or(0, |s| s as u64 + 1) | if compute { COMPUTE } else { 0 } | (u64::from(plan & 7) << PLAN);
         put(Kind::Sent, "ExecuteCommandLists", (t0, ticks()), fence, b, 0);
     }
 }
@@ -312,6 +314,9 @@ pub(crate) fn sent(t0: u64, fence: u64, stamp: Option<usize>, compute: bool) {
 /// The bit of a sent event's second word (the timestamps' place plus one)
 /// that says it was a submission of a compute queue of the title's.
 pub(super) const COMPUTE: u64 = 1 << 63;
+/// Where the plan's three bits are in that word: planned at all, on the
+/// compute queue, behind a wait for the other queue.
+pub(super) const PLAN: u32 = 60;
 
 /// `value` is being stored at `at`, where the title looks for it.
 #[inline(always)]
@@ -347,7 +352,7 @@ pub(crate) fn polled(at: usize, value: u64) {
 }
 
 /// Threads of the title's that submit or present.
-static TITLES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+static TITLES: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 
 /// This thread is one of the title's that submit: what it does is sampled.
 #[inline(always)]

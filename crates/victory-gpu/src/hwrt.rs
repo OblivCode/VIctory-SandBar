@@ -438,6 +438,49 @@ fn marks_gated() -> bool {
     crate::asked_for!("VICTORY_HWRT_MARKS_GATED")
 }
 
+/// `VICTORY_HWRT_UNDER_PRESSURE=1` (off by default): while the card is at
+/// its budget, hardware RT gives memory back. The BLAS budget comes down by
+/// what the card is over ([`pressed_budget`]; the BLASes named longest ago
+/// go, as past the budget at any time), and the spare build pieces are let
+/// go and none kept ([`LeasePool`]). A 10 GB card stood 0.1-0.7 GB over its
+/// budget with pool A and hardware RT (2026-12-06) while the BLASes held
+/// 660 MB of a budget of 874 and the spare pieces 233 MB.
+fn under_pressure() -> bool {
+    crate::asked_for!("VICTORY_HWRT_UNDER_PRESSURE")
+}
+
+/// The card is at its budget now ([`under_pressure`]; looked at with the
+/// BLAS budget).
+static PRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Frames between two looks at the card's budget with [`under_pressure`].
+const PRESSED_LOOK_FRAMES: u64 = 60;
+/// The card is at its budget from this share (percent) of it in use...
+const PRESSED_FROM: u64 = 95;
+/// ...and has room again under this share.
+const PRESSED_ROOM: u64 = 85;
+/// What the BLAS budget comes back by at each look with room.
+const PRESSED_BACK: u64 = 16 << 20;
+
+/// The BLAS budget with [`under_pressure`]: `was` at the last look (`usual`
+/// without pressure), the BLASes holding `live` bytes, the card `used` of
+/// its `local` budget. At the budget: under what is live by what the card is
+/// over [`PRESSED_FROM`], and never up; with room: back by [`PRESSED_BACK`]
+/// a look, to `usual`; between: as it was. Never under [`BLAS_BUDGET_LEAST`].
+fn pressed_budget(was: u64, usual: u64, live: u64, local: u64, used: u64) -> u64 {
+    let was = was.min(usual);
+    let from = local / 100 * PRESSED_FROM;
+    if local == 0 {
+        usual
+    } else if used > from {
+        was.min(live.saturating_sub(used - from).max(BLAS_BUDGET_LEAST))
+    } else if used < local / 100 * PRESSED_ROOM {
+        (was + PRESSED_BACK).min(usual)
+    } else {
+        was
+    }
+}
+
 /// The frame the marks have been read since ([`marks_gated`]): `u64::MAX`
 /// while they are not.
 static MARKS_SINCE: AtomicU64 = AtomicU64::new(0);
@@ -1793,6 +1836,12 @@ impl<T> LeasePool<T> {
             .collect()
     }
 
+    /// Every free piece, taken, to be let go.
+    fn drain(&mut self) -> Vec<T> {
+        self.free_bytes = 0;
+        self.free.drain(..).map(|(_, piece, ..)| piece).collect()
+    }
+
     /// `piece` (of size `bucket`) given back; returned when the spare
     /// pieces are at their most, to be let go.
     fn give(&mut self, bucket: u64, piece: T) -> Option<T> {
@@ -1827,7 +1876,16 @@ impl Drop for Lease {
                         crate::cardpool::set_priority(&mgr.device, piece, D3D12_RESIDENCY_PRIORITY_LOW);
                     }
                 }
-                leases.give(self.bucket, buffer)
+                // `VICTORY_HWRT_UNDER_PRESSURE=1`, the card at its budget:
+                // no spare pieces, and those there go too.
+                if PRESSED.load(Ordering::Relaxed) {
+                    let spare = leases.drain();
+                    drop(leases);
+                    spare.into_iter().for_each(retire_resource);
+                    Some(buffer)
+                } else {
+                    leases.give(self.bucket, buffer)
+                }
             }
             None => Some(buffer),
         };
@@ -3650,9 +3708,24 @@ impl HwRtManager {
     /// looked at every [`BUDGET_LOOK_FRAMES`] frames.
     fn blas_budget_now(&self, frame: u64) -> u64 {
         let mut b = self.blas_budget.lock().unwrap_or_else(|e| e.into_inner());
-        if b.1 == u64::MAX || frame.saturating_sub(b.1) >= BUDGET_LOOK_FRAMES {
-            if let Some([local, ..]) = host().and_then(|h| h.video_memory()) {
-                b.0 = blas_budget(local);
+        let pressure = under_pressure();
+        if b.1 == u64::MAX || frame.saturating_sub(b.1) >= if pressure { PRESSED_LOOK_FRAMES } else { BUDGET_LOOK_FRAMES } {
+            if let Some([local, used, ..]) = host().and_then(|h| h.video_memory()) {
+                b.0 = if pressure && b.1 != u64::MAX {
+                    let pressed = used > local / 100 * PRESSED_FROM;
+                    if PRESSED.swap(pressed, Ordering::Relaxed) != pressed {
+                        tracing::info!(
+                            pressed,
+                            used_mb = used >> 20,
+                            budget_mb = local >> 20,
+                            blas_budget_mb = b.0 >> 20,
+                            "hardware RT: the card at its budget or with room again (VICTORY_HWRT_UNDER_PRESSURE)"
+                        );
+                    }
+                    pressed_budget(b.0, blas_budget(local), LEDGER.alive.load(Ordering::Relaxed), local, used)
+                } else {
+                    blas_budget(local)
+                };
             }
             b.1 = frame;
             LRU[4].store(b.0, Ordering::Relaxed);
@@ -7125,7 +7198,7 @@ mod tests {
 
     // --- BLAS budget, least recently used out (#3706) ---
 
-    use super::{BlasLru, BlasMemory, Ledger, LiveBlas, OwnedBuild, OwnedGeometry, blas_budget, marked};
+    use super::{BLAS_BUDGET_LEAST, BlasLru, BlasMemory, Ledger, LiveBlas, OwnedBuild, OwnedGeometry, PRESSED_FROM, blas_budget, marked, pressed_budget};
 
     fn blas(dest: u64, flags: u32) -> OwnedBuild {
         OwnedBuild {
@@ -7285,5 +7358,29 @@ mod tests {
         let wanted = lru.take_wanted();
         assert_eq!(wanted.len(), 1);
         assert_eq!(wanted[0].1.dest_va, 0xC);
+    }
+
+    /// `VICTORY_HWRT_UNDER_PRESSURE`: at the card's budget the BLAS budget
+    /// comes under what is live by what the card is over, never under the
+    /// least and never up; with room it comes back a step a look; between,
+    /// it stays. The spare pieces are all taken to be let go.
+    #[test]
+    fn the_blas_budget_follows_the_card_s_room() {
+        const MB: u64 = 1 << 20;
+        let (local, usual) = (8834 * MB, blas_budget(8834 * MB));
+        // 9,499 MB in use of 8,834: 1,107 MB over 95 %; 660 MB live.
+        assert_eq!(pressed_budget(usual, usual, 660 * MB, local, 9499 * MB), BLAS_BUDGET_LEAST);
+        // 100 MB over: under what is live by that.
+        let from = local / 100 * PRESSED_FROM;
+        assert_eq!(pressed_budget(usual, usual, 660 * MB, local, from + 100 * MB), 560 * MB);
+        // Never up while pressed, back a step with room, as it was between.
+        assert_eq!(pressed_budget(400 * MB, usual, 660 * MB, local, from + MB), 400 * MB);
+        assert_eq!(pressed_budget(400 * MB, usual, 300 * MB, local, 7000 * MB), 416 * MB);
+        assert_eq!(pressed_budget(usual, usual, 300 * MB, local, 7000 * MB), usual);
+        assert_eq!(pressed_budget(400 * MB, usual, 300 * MB, local, 8000 * MB), 400 * MB);
+        assert_eq!(pressed_budget(400 * MB, usual, 300 * MB, 0, 0), usual);
+        let mut pool: LeasePool<u32> = LeasePool::new();
+        assert_eq!((pool.give(1 << 20, 1), pool.give(2 << 20, 2)), (None, None));
+        assert_eq!((pool.drain().len(), pool.free_bytes, pool.take(1 << 20)), (2, 0, None));
     }
 }

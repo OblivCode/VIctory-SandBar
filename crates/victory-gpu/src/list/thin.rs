@@ -250,6 +250,8 @@ impl Front {
             {
                 let mut ready = held(&READY);
                 ready.push_back(recording.clone());
+                #[cfg(all(windows, feature = "diagnostics"))]
+                crate::timeline::title_thread();
                 crate::timeline::point("recording queued", std::sync::Arc::as_ptr(recording) as u64);
             }
             WORK.notify_one();

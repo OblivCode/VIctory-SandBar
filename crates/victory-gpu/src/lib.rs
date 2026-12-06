@@ -49,6 +49,8 @@ pub mod screenshot;
 mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
+mod cardcensus;
+#[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 
 /// mimalloc instead of the Windows heap: our threads make and free many
