@@ -223,8 +223,8 @@ if ($RT) { Set-SettingsLine 'VICTORY_MENU_RT' $(if ($RT -eq 'on') { 'software' }
 # says which.
 $chosen = Get-SettingsLine 'VICTORY_MENU_CONSOLE'
 
-# The start screen (scripts\preload-window.ps1, Show-StartScreen): the console, its resolution, and Preload shaders
-# or Play, saved as F1's rows. Not on the F1 menu's restarts (they say what to do), nor with -Preload, -WarmUsed or
+# The start screen (scripts\preload-window.ps1, Show-StartScreen): the console, its resolution, upscaling, ray
+# tracing, frame generation, the game's pools in video memory, and Preload shaders or Play, saved as F1's rows. Not on the F1 menu's restarts (they say what to do), nor with -Preload, -WarmUsed or
 # -NoStartScreen. The card's memory here only names what auto picks; victory.exe play picks it itself.
 if (-not $NoStartScreen -and -not $preload -and -not $WarmUsed -and -not $clearShaders) {
     $cardGb = 0
@@ -239,13 +239,26 @@ if (-not $NoStartScreen -and -not $preload -and -not $WarmUsed -and -not $clearS
     } catch { }
     $xRes = Get-SettingsLine 'VICTORY_MENU_RES'; if (-not $xRes) { $xRes = $Res }
     $sRes = Get-SettingsLine 'VICTORY_MENU_S_RES'; if (-not $sRes) { $sRes = '720' }
-    $picked = Show-StartScreen (Get-SplashImage $Exe $Splash) $cardGb $(if ($chosen) { $chosen } else { 'auto' }) $xRes $sRes
+    # F1's DLSS, RAY TRACING, FRAME GENERATION and GAME POOLS IN VIDEO MEMORY rows as saved; else -Dlss, off,
+    # -FrameGen, and both pools.
+    $sDlss = Get-SettingsLine 'VICTORY_MENU_DLSS'; if (-not $sDlss) { $sDlss = $Dlss }
+    $sRt = Get-SettingsLine 'VICTORY_MENU_RT'; if (-not $sRt) { $sRt = 'off' }
+    $sPools = Get-SettingsLine 'VICTORY_MENU_CARD_POOLS'; if (-not $sPools) { $sPools = 'both' }
+    # (F1's FRAME GENERATION row: 0 off, 2 to 6 frames shown for each one rendered; an older file's 1 is 2.)
+    $sFg = Get-SettingsLine 'VICTORY_MENU_FRAMEGEN'; if ($sFg -eq '1') { $sFg = '2' }
+    if ($sFg -notin '0', '2', '3', '4', '5', '6') { $sFg = if ($FrameGen) { [string]$FrameGenX } else { '0' } }
+    $picked = Show-StartScreen (Get-SplashImage $Exe $Splash) $cardGb $(if ($chosen) { $chosen } else { 'auto' }) $xRes $sRes $sDlss $sRt $sPools $sFg
     if ($picked) {
         if ($picked.Action -eq 'quit') { Write-Host 'Quit from the start screen.'; exit 0 }
         if ($picked.Console -eq 'auto') { if ($chosen) { Set-SettingsLine 'VICTORY_MENU_CONSOLE' -Remove } }
         else { Set-SettingsLine 'VICTORY_MENU_CONSOLE' $picked.Console }
         $runsS = $picked.Console -eq 'series-s' -or ($picked.Console -eq 'auto' -and $cardGb -lt 12)
         Set-SettingsLine $(if ($runsS) { 'VICTORY_MENU_S_RES' } else { 'VICTORY_MENU_RES' }) $picked.Res
+        # Saved only when changed here: a row F1 never saved keeps following victory.exe play's own default.
+        if ($picked.Dlss -and $picked.Dlss -ne $sDlss) { Set-SettingsLine 'VICTORY_MENU_DLSS' $picked.Dlss }
+        if ($picked.Rt -and $picked.Rt -ne $sRt) { Set-SettingsLine 'VICTORY_MENU_RT' $picked.Rt }
+        if ($runsS -and $picked.Pools -and $picked.Pools -ne $sPools) { Set-SettingsLine 'VICTORY_MENU_CARD_POOLS' $picked.Pools }
+        if ($picked.Fg -and $picked.Fg -ne $sFg) { Set-SettingsLine 'VICTORY_MENU_FRAMEGEN' $picked.Fg }
         $chosen = Get-SettingsLine 'VICTORY_MENU_CONSOLE'
         if ($picked.Action -eq 'preload') { $preload = $true }
     }

@@ -481,9 +481,10 @@ function Select-GameExe([string]$Note) {
 # Preload shaders or Play; Esc or closing it: quit. $Console ('auto', 'series-x', 'series-s'), $XRes and $SRes:
 # what is chosen at first. Returns @{ Action = 'preload' | 'play' | 'quit'; Console; Res }, or $null when the
 # window cannot open (the start goes on without it).
-function Show-StartScreen([string]$Splash, [int]$CardGb, [string]$Console, [string]$XRes, [string]$SRes) {
+function Show-StartScreen([string]$Splash, [int]$CardGb, [string]$Console, [string]$XRes, [string]$SRes,
+    [string]$Dlss = 'quality', [string]$Rt = 'off', [string]$Pools = 'both', [string]$Fg = '0') {
     $ui = {
-        param($splash, $cardGb, $console, $xRes, $sRes)
+        param($splash, $cardGb, $console, $xRes, $sRes, $dlss, $rt, $pools, $fg)
         Add-Type -AssemblyName System.Windows.Forms, System.Drawing
         [Windows.Forms.Application]::EnableVisualStyles()
         $ink = [Drawing.Color]::FromArgb(255, 18, 7, 30)
@@ -499,12 +500,19 @@ function Show-StartScreen([string]$Splash, [int]$CardGb, [string]$Console, [stri
             @('series-s', 'Series S (faster)'))
         $xSizes = @(@('1440', '2560 x 1440'), @('1080to1440', '1920 x 1080 to 2560 x 1440'), @('4k', '3840 x 2160'))
         $sSizes = @(@('720', '1280 x 720 (the game''s own)'), @('626', '1113 x 626'), @('540', '960 x 540'), @('360', '640 x 360 (arms flicker)'))
+        # F1's DLSS, RAY TRACING and GAME POOLS IN VIDEO MEMORY rows (their values as sandbar-settings.txt has them).
+        $dlssModes = @(@('quality', 'DLSS Quality'), @('balanced', 'DLSS Balanced'), @('performance', 'DLSS Performance'),
+            @('ultraperformance', 'DLSS Ultra Performance'), @('dlaa', 'DLAA (native)'), @('off', 'Off (the game''s own)'))
+        $rtModes = @(@('off', 'Off'), @('software', 'Software (in shaders)'), @('hardware', 'Hardware (the card''s ray tracing cores)'))
+        $fgModes = @(@('0', 'Off'), @('2', '2x'), @('3', '3x'), @('4', '4x'), @('5', '5x'), @('6', '6x (most)'))
+        $poolModes = @(@('both', 'Both (fastest; HIGH VRAM COST: +3 GB of video memory)'), @('a', 'A: the 1277 MB pool (+1 GB of video memory)'),
+            @('b', 'B: the 1795 MB pool (+1.8 GB of video memory)'), @('none', 'None (least video memory; copies each frame)'))
 
         $form = New-Object Windows.Forms.Form
         $form.Text = 'VIctory-SandBar'; $form.BackColor = $ink; $form.ForeColor = $white
         $form.FormBorderStyle = 'FixedSingle'; $form.MaximizeBox = $false; $form.StartPosition = 'CenterScreen'
         $form.AutoScaleDimensions = New-Object Drawing.SizeF(96, 96); $form.AutoScaleMode = 'Dpi'
-        $form.ClientSize = New-Object Drawing.Size(960, 540); $form.Font = New-Object Drawing.Font('Segoe UI', 10)
+        $form.ClientSize = New-Object Drawing.Size(960, 600); $form.Font = New-Object Drawing.Font('Segoe UI', 10)
         $form.KeyPreview = $true
         # The splash, cover-fitted, with the dark band the controls sit on.
         $img = $null
@@ -535,20 +543,38 @@ function Show-StartScreen([string]$Splash, [int]$CardGb, [string]$Console, [stri
         }
         $semi = 'Segoe UI Semibold'
         $controls = @(
-            (New-Text 'VICTORY-SANDBAR' (New-Object Drawing.Font($semi, 9)) $pink 40 298),
-            (New-Text 'Ready to play' (New-Object Drawing.Font($semi, 22)) $white 37 316),
-            (New-Text 'Console' (New-Object Drawing.Font($semi, 9)) $soft 40 372),
-            (New-Text 'Resolution' (New-Object Drawing.Font($semi, 9)) $soft 360 372),
+            (New-Text 'VICTORY-SANDBAR' (New-Object Drawing.Font($semi, 9)) $pink 40 318),
+            (New-Text 'Ready to play' (New-Object Drawing.Font($semi, 22)) $white 37 336),
+            (New-Text 'Console' (New-Object Drawing.Font($semi, 9)) $soft 40 392),
+            (New-Text 'Resolution' (New-Object Drawing.Font($semi, 9)) $soft 360 392),
+            (New-Text 'Upscaling' (New-Object Drawing.Font($semi, 9)) $soft 680 392),
+            (New-Text 'Ray tracing' (New-Object Drawing.Font($semi, 9)) $soft 40 448),
+            (New-Text 'Frame generation' (New-Object Drawing.Font($semi, 9)) $soft 360 448),
+            (New-Text 'Game pools in video memory (Series S)' (New-Object Drawing.Font($semi, 9)) $soft 560 448),
             (New-Text ('Preload shaders makes every shader before the game starts (once per build or graphics driver; ' +
-                'what is done is kept), so the game does not stutter making them as you play.') $form.Font $soft 40 432 880))
-        function New-Pick([int]$x, [int]$w) {
+                'what is done is kept), so the game does not stutter making them as you play.') $form.Font $soft 40 500 880))
+        function New-Pick([int]$x, [int]$w, [int]$y = 412) {
             $c = New-Object Windows.Forms.ComboBox
             $c.DropDownStyle = 'DropDownList'; $c.FlatStyle = 'Flat'; $c.BackColor = $field; $c.ForeColor = $white
-            $c.Location = New-Object Drawing.Point($x, 392); $c.Width = $w
+            $c.Location = New-Object Drawing.Point($x, $y); $c.Width = $w
             $c
         }
         $consolePick = New-Pick 40 300
         $resPick = New-Pick 360 300
+        $dlssPick = New-Pick 680 240
+        $rtPick = New-Pick 40 300 468
+        $fgPick = New-Pick 360 180 468
+        $poolPick = New-Pick 560 360 468
+        function Set-Picks($pick, $list, [string]$want) {
+            $pick.Items.Clear()
+            foreach ($r in $list) { [void]$pick.Items.Add($r[1]) }
+            $at = 0; for ($i = 0; $i -lt $list.Count; $i++) { if ($list[$i][0] -eq $want) { $at = $i } }
+            $pick.SelectedIndex = $at
+        }
+        Set-Picks $dlssPick $dlssModes $dlss
+        Set-Picks $rtPick $rtModes $rt
+        Set-Picks $poolPick $poolModes $pools
+        Set-Picks $fgPick $fgModes $fg
         foreach ($c in $consoles) { [void]$consolePick.Items.Add($c[1]) }
         $isS = { $i = $consolePick.SelectedIndex; ($i -eq 2) -or ($i -eq 0 -and $autoS) }
         $fill = {
@@ -558,6 +584,8 @@ function Show-StartScreen([string]$Splash, [int]$CardGb, [string]$Console, [stri
             foreach ($r in $list) { [void]$resPick.Items.Add($r[1]) }
             $at = 0; for ($i = 0; $i -lt $list.Count; $i++) { if ($list[$i][0] -eq $want) { $at = $i } }
             $resPick.SelectedIndex = $at
+            # (The pools' sizes are the Series S profile's.)
+            $poolPick.Enabled = [bool](& $isS)
         }
         $consolePick.Add_SelectedIndexChanged($fill)
         $at = 0; for ($i = 0; $i -lt $consoles.Count; $i++) { if ($consoles[$i][0] -eq $console) { $at = $i } }
@@ -565,7 +593,7 @@ function Show-StartScreen([string]$Splash, [int]$CardGb, [string]$Console, [stri
         function New-Button([string]$text, [int]$x, [int]$w, [bool]$main) {
             $b = New-Object Windows.Forms.Button
             $b.Text = $text; $b.FlatStyle = 'Flat'; $b.Font = New-Object Drawing.Font($semi, 10)
-            $b.Location = New-Object Drawing.Point($x, 482); $b.Size = New-Object Drawing.Size($w, 38)
+            $b.Location = New-Object Drawing.Point($x, 546); $b.Size = New-Object Drawing.Size($w, 38)
             if ($main) { $b.BackColor = $pink; $b.ForeColor = $ink; $b.FlatAppearance.BorderSize = 0 }
             else { $b.BackColor = $ink; $b.ForeColor = $white; $b.FlatAppearance.BorderColor = $soft }
             $b
@@ -573,20 +601,24 @@ function Show-StartScreen([string]$Splash, [int]$CardGb, [string]$Console, [stri
         $preloadButton = New-Button 'Preload shaders' 40 200 $true
         $playButton = New-Button 'Play' 256 140 $false
         $quitButton = New-Button 'Quit' 800 120 $false
-        $result = @{ Action = 'quit'; Console = ''; Res = '' }
+        $result = @{ Action = 'quit'; Console = ''; Res = ''; Dlss = ''; Rt = ''; Pools = ''; Fg = '' }
         $finish = {
             param($action)
             $result.Action = $action
             $result.Console = $consoles[$consolePick.SelectedIndex][0]
             $list = if (& $isS) { $sSizes } else { $xSizes }
             $result.Res = $list[[Math]::Max(0, $resPick.SelectedIndex)][0]
+            $result.Dlss = $dlssModes[[Math]::Max(0, $dlssPick.SelectedIndex)][0]
+            $result.Rt = $rtModes[[Math]::Max(0, $rtPick.SelectedIndex)][0]
+            $result.Pools = $poolModes[[Math]::Max(0, $poolPick.SelectedIndex)][0]
+            $result.Fg = $fgModes[[Math]::Max(0, $fgPick.SelectedIndex)][0]
             $form.Close()
         }
         $preloadButton.Add_Click({ & $finish 'preload' })
         $playButton.Add_Click({ & $finish 'play' })
         $quitButton.Add_Click({ $form.Close() })
         $form.Add_KeyDown({ param($s, $e) if ($e.KeyCode -eq 'Escape') { $form.Close() } })
-        $form.Controls.AddRange([Windows.Forms.Control[]]($controls + @($consolePick, $resPick, $preloadButton, $playButton, $quitButton)))
+        $form.Controls.AddRange([Windows.Forms.Control[]]($controls + @($consolePick, $resPick, $dlssPick, $rtPick, $fgPick, $poolPick, $preloadButton, $playButton, $quitButton)))
         $form.AcceptButton = $playButton
         $form.Add_Shown({ $form.Activate(); $playButton.Focus() })
         [void]$form.ShowDialog()
@@ -596,7 +628,7 @@ function Show-StartScreen([string]$Splash, [int]$CardGb, [string]$Console, [stri
     try {
         $rs = [runspacefactory]::CreateRunspace(); $rs.ApartmentState = 'STA'; $rs.Open()
         $ps = [powershell]::Create(); $ps.Runspace = $rs
-        [void]$ps.AddScript($ui.ToString()).AddArgument($Splash).AddArgument($CardGb).AddArgument($Console).AddArgument($XRes).AddArgument($SRes)
+        [void]$ps.AddScript($ui.ToString()).AddArgument($Splash).AddArgument($CardGb).AddArgument($Console).AddArgument($XRes).AddArgument($SRes).AddArgument($Dlss).AddArgument($Rt).AddArgument($Pools).AddArgument($Fg)
         $out = $ps.Invoke()
         $err = if ($ps.Streams.Error.Count) { "$($ps.Streams.Error[0])" } else { '' }
         $ps.Dispose(); $rs.Dispose()

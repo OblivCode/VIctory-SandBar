@@ -366,6 +366,54 @@ pub(crate) fn world_frame(drawn: u64) {
     if WORLD_SINCE.get().is_none() && world_reached(before, drawn) && WORLD_SINCE.set(std::time::Instant::now()).is_ok() {
         tracing::info!(frames = frames_begun(), "the world: the first frame of 500 draws or more");
     }
+    character_frame(drawn.saturating_sub(before));
+}
+
+/// When the player's character was first shown: after the world's first
+/// frame the title holds a shot of the surroundings for as long as its
+/// loading takes, cuts to black for a second or so, then shows the
+/// character. The first frame of 500 draws or more after 0.5 s of frames
+/// under 100 draws that came after the world's first frame; or, with no such
+/// cut seen, 40 s after the world's first frame. Scripted keys count from it
+/// with `VICTORY_KEYS_FROM=character`, so a route starts at the same place
+/// whatever the loading took.
+pub fn character_since() -> Option<std::time::Instant> {
+    CHARACTER_SINCE.get().copied()
+}
+
+static CHARACTER_SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// At a present: the draws of the frame.
+#[cfg(windows)]
+fn character_frame(draws: u64) {
+    use std::sync::Mutex;
+    if CHARACTER_SINCE.get().is_some() {
+        return;
+    }
+    let Some(world) = world_since() else {
+        return;
+    };
+    // The cut's first frame, and whether it has lasted.
+    static CUT: Mutex<(Option<std::time::Instant>, bool)> = Mutex::new((None, false));
+    let mut cut = CUT.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if draws < 100 {
+        let since = *cut.0.get_or_insert(now);
+        if !cut.1 && now.duration_since(since).as_millis() >= 500 {
+            cut.1 = true;
+            tracing::info!(after_world_s = world.elapsed().as_secs_f32(), draws, "the character: the cut to black after the world's first shot");
+        }
+    } else if draws >= 500 && cut.1 {
+        if CHARACTER_SINCE.set(now).is_ok() {
+            let black_s = cut.0.map_or(0.0, |c| now.duration_since(c).as_secs_f32());
+            tracing::info!(after_world_s = world.elapsed().as_secs_f32(), black_s, draws, "the character: the first frame of 500 draws or more after the cut");
+        }
+    } else if !cut.1 {
+        cut.0 = None;
+        if world.elapsed().as_secs() >= 40 && CHARACTER_SINCE.set(now).is_ok() {
+            tracing::warn!("the character: no cut to black seen in 40 s after the world's first frame; counted from here");
+        }
+    }
 }
 
 /// Whether a frame that ran the draws from `before` to `drawn` is one of the world's.

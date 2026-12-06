@@ -405,12 +405,14 @@ pub(crate) fn pool_on_card(at: usize) -> bool {
 
 /// The pool the mirror is of, `[start, end)` (none before it is made, or
 /// with the mirror off).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn pool_range() -> Option<(usize, usize)> {
     POOL.get().and_then(Option::as_ref).map(|m| (m.at, m.at + m.len))
 }
 
 /// The pool mirror's 64 KiB tiles that hold card memory, as runs of tile
 /// numbers from the pool's start (`[from, to)`).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn pool_committed() -> Vec<(usize, usize)> {
     POOL.get().and_then(Option::as_ref).map(|m| m.committed_runs(0, m.len.div_ceil(TILE))).unwrap_or_default()
 }
@@ -840,7 +842,7 @@ fn commit_homes(made: &Made, at: usize, len: usize) -> Result<ID3D12Heap, Refuse
         // view of the page's section (its bytes whatever the title shows
         // at the address meanwhile).
         let from = if super::evict::on() { crate::inplace::section_at(section, offset).unwrap_or(address) } else { address };
-        let Some((heap, page)) = super::homes::home(section, offset, from, most_tiles()) else {
+        let Some((heap, page)) = super::homes::home(section, offset, from, address, most_tiles()) else {
             return Err(Refused::Full);
         };
         mappings.push((made.idx, tile as u32, 1, heap.clone(), page));
@@ -888,7 +890,7 @@ pub(crate) fn shown(at: usize, len: usize, section: usize, offset: u64) {
         let tile = (address - made.at) / TILE;
         if made.is_committed(tile) {
             let page = offset + (address - at) as u64;
-            if let Some((heap, home)) = super::homes::home(section, page, address, most_tiles()) {
+            if let Some((heap, home)) = super::homes::home(section, page, address, address, most_tiles()) {
                 mappings.push((made.idx, tile as u32, 1, heap, home));
             }
         }
@@ -995,7 +997,7 @@ fn resolve_shown() {
             let Some(from) = crate::inplace::section_at(s.section, page) else {
                 continue;
             };
-            if let Some((heap, home)) = super::homes::home(s.section, page, from, most_tiles()) {
+            if let Some((heap, home)) = super::homes::home(s.section, page, from, address, most_tiles()) {
                 mappings.push((made.idx, tile as u32, 1, heap, home));
             }
         }
@@ -1028,8 +1030,12 @@ pub(crate) fn map_pending(device: &ID3D12Device, queue: &ID3D12CommandQueue, fen
     if super::evict::on()
         && let Some(made) = MADE.get().and_then(Option::as_ref)
     {
-        let nulls = super::evict::tick(fence);
-        unmap_tiles(queue, made, nulls);
+        let given = super::evict::tick(fence);
+        unmap_tiles(queue, made, given.nulls);
+        // `VICTORY_HOMES_DRAIN`: the tiles of homes moved out of a draining
+        // heap get homes again now, mapped below, after their mapping to
+        // nothing and before the submission's lists.
+        rehome(made, &given.again);
     }
     let pending = std::mem::take(&mut HEAPS.lock().unwrap_or_else(|e| e.into_inner()).pending);
     if pending.is_empty() {
@@ -1040,6 +1046,25 @@ pub(crate) fn map_pending(device: &ID3D12Device, queue: &ID3D12CommandQueue, fen
             pending.iter().filter(|p| p.0 == idx).map(|p| (p.1, p.2, p.3.clone(), p.4)).collect();
         if let Some(made) = made_by(idx).filter(|_| !of.is_empty()) {
             map_region(device, queue, made, of);
+        }
+    }
+}
+
+/// `tiles` of `made` (taken out of the mirror's, their homes moved out of a
+/// draining heap, `super::homes`' `drain_on`) are given homes again now, in
+/// other heaps, filled from title memory: as a use of them would
+/// ([`commit_homes`]). A tile refused a home is left given back, to be made
+/// again at its next use.
+fn rehome(made: &Made, tiles: &[u32]) {
+    if tiles.is_empty() {
+        return;
+    }
+    let mut tiles = tiles.to_vec();
+    tiles.sort_unstable();
+    tiles.dedup();
+    for tile in tiles {
+        if commit_homes(made, made.at + tile as usize * TILE, TILE).is_err() {
+            uncommit(&[tile]);
         }
     }
 }
@@ -1100,6 +1125,13 @@ fn map_region(device: &ID3D12Device, queue: &ID3D12CommandQueue, made: &Made, mu
                 }
             })
             .collect();
+        // `VICTORY_HOMES_DRAIN`: a tile whose mapping went to a home given
+        // back meanwhile (a remap onto a page whose home a draining heap
+        // gave up at this submission) is taken out of the mirror's, so its
+        // next use makes the page a home again instead of reading nothing.
+        if super::homes::drain_on() {
+            uncommit(&dead);
+        }
         unmap_tiles(queue, made, dead);
     }
     // By window, then heap, then place: runs next to each other joined.
@@ -1285,6 +1317,9 @@ pub(crate) fn card_writes(at: usize, len: usize) {
     if !super::evict::on() {
         return;
     }
+    // (Noted first: a home [`used`] makes now goes where pinned ones do,
+    // `VICTORY_HOMES_PINNED_HEAPS`.)
+    super::homes::note_card_writes(at, len);
     used(at, len);
     super::homes::pin(at, len);
 }
@@ -2293,6 +2328,10 @@ pub(crate) fn sweep() {
     let Some(made) = MADE.get().and_then(Option::as_ref).filter(|_| on()) else {
         return;
     };
+    // `VICTORY_ARENA_SYNC_SKIP`: no view covered, no due block noted.
+    if super::sync_skipped() {
+        return;
+    }
     let started = std::time::Instant::now();
     if stats_on() {
         crate::watch::arena_sweep(made.at, made.at + made.len);

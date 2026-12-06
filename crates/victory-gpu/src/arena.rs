@@ -302,6 +302,20 @@ pub(crate) fn wrote_not_homes(at: usize, len: usize) {
     REMAP.set(false);
 }
 
+/// `VICTORY_ARENA_SYNC_SKIP=1` (off by default; a measurement, and with
+/// `VICTORY_AB` naming it on and off while the title runs): the arena's
+/// synchronizing at a submission is left out, to see what all of it costs
+/// the frame. The hooks' lines are not told ([`hooks::sweep`]), the title's
+/// other views are not made read-only again and no due block is noted
+/// (`mirror::sweep`, `lines::submission_began`), so their guard faults end
+/// too. What the title stores through those views then reaches the card only
+/// where a stub puts it there itself (`VICTORY_ARENA_HOOK_DIRECT`): the
+/// picture may be stale. The writers' own notices, the tile mappings and the
+/// pool's part go on as before.
+pub(crate) fn sync_skipped() -> bool {
+    crate::asked_for!("VICTORY_ARENA_SYNC_SKIP")
+}
+
 /// Runs `f` with the homes left out of this thread's [`wrote`]s and
 /// [`wrote_runs`]: the hooks' stubs put those bytes there already
 /// (`VICTORY_ARENA_HOOK_DIRECT`).

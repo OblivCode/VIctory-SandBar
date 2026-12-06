@@ -49,7 +49,113 @@ pub(crate) const PAGE: usize = 64 << 10;
 /// address window. With homes given back (`super::evict`) 64 MiB, so that a
 /// heap does empty and can be released.
 fn heap_bytes() -> u64 {
-    if super::evict::on() { 64 << 20 } else { 256 << 20 }
+    if super::evict::on() { evict_heap_mb() << 20 } else { 256 << 20 }
+}
+/// `VICTORY_HOMES_HEAP_MB` (with homes given back; 64 unless set): smaller
+/// heaps empty sooner, at more mappings for the CPU.
+fn evict_heap_mb() -> u64 {
+    static MB: OnceLock<u64> = OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_HOMES_HEAP_MB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(64, |mb| mb.clamp(1, 256).next_power_of_two())
+    })
+}
+
+/// `VICTORY_HOMES_CENSUS=1` (a measurement, off): for the homes' line, how
+/// full the heaps are, what holds the emptiest, and the homes by the size
+/// of the title's section their page is of.
+fn census(homes: &Homes) -> String {
+    if !crate::asked_for!("VICTORY_HOMES_CENSUS") {
+        return String::new();
+    }
+    let pages = heap_pages() as usize;
+    let n = homes.heaps.len();
+    let (mut live, mut pinned) = (vec![0usize; n], vec![0usize; n]);
+    let mut by_section: BTreeMap<usize, usize> = BTreeMap::new();
+    for (key, home) in &homes.of {
+        live[home.heap as usize] += 1;
+        pinned[home.heap as usize] += home.pinned as usize;
+        *by_section.entry(key.0).or_default() += 1;
+    }
+    // Heaps by how full: under 1/4, 1/2, 3/4, more; those only pinned homes hold.
+    let mut fill = [0usize; 4];
+    let (mut only_pinned, mut with_pinned, mut free_pages) = (0, 0, 0);
+    for (i, heap) in homes.heaps.iter().enumerate() {
+        if heap.is_none() {
+            continue;
+        }
+        fill[(live[i] * 4 / pages.max(1)).min(3)] += 1;
+        free_pages += pages - live[i];
+        with_pinned += (pinned[i] != 0) as usize;
+        only_pinned += (pinned[i] != 0 && pinned[i] == live[i]) as usize;
+    }
+    // Sections by size: up to 1, 4, 16, 64, 256 MB, more: sections, their MB, MB of homes.
+    let sizes: BTreeMap<usize, u64> = crate::inplace::section_sizes().into_iter().collect();
+    let mut buckets = [(0usize, 0u64, 0usize); 7];
+    for (section, count) in &by_section {
+        let bucket = match sizes.get(section) {
+            None => 6,
+            Some(&bytes) => [1u64, 4, 16, 64, 256].iter().position(|&mb| bytes <= mb << 20).unwrap_or(5),
+        };
+        buckets[bucket].0 += 1;
+        buckets[bucket].1 += sizes.get(section).copied().unwrap_or(0) >> 20;
+        buckets[bucket].2 += count;
+    }
+    let names = ["<=1", "<=4", "<=16", "<=64", "<=256", ">256", "unknown"];
+    let parts: Vec<String> = names
+        .iter()
+        .zip(buckets)
+        .filter(|(_, b)| b.0 != 0)
+        .map(|(name, b)| format!("{name} MB: {} sections of {} MB with {} MB of homes", b.0, b.1, (b.2 * PAGE) >> 20))
+        .collect();
+    // Heaps set apart for pinned homes and heaps draining (`VICTORY_HOMES_PINNED_HEAPS`,
+    // `VICTORY_HOMES_DRAIN`), and the counts since the start.
+    let (mut apart, mut apart_homes, mut apart_pinned, mut draining) = (0, 0, 0, 0);
+    for (i, heap) in homes.heaps.iter().enumerate() {
+        let Some(heap) = heap else {
+            continue;
+        };
+        if heap.pinned {
+            apart += 1;
+            apart_homes += live[i];
+            apart_pinned += pinned[i];
+        }
+        draining += heap.draining as usize;
+    }
+    let h: [u64; 11] = std::array::from_fn(|i| HEAPS[i].load(Relaxed));
+    let extra = format!(
+        "; heaps since the start: {} made, {} released, {} alive; set apart for pinned homes (VICTORY_HOMES_PINNED_HEAPS): {apart} heaps with {apart_homes} homes, {apart_pinned} of them pinned, \
+         {} pinned homes in ordinary heaps; since the start {} homes made in them, pins {} there and {} in ordinary heaps; draining (VICTORY_HOMES_DRAIN): {draining} heaps now, \
+         since the start {} marked, {} given up, {} homes moved ({} MB), {} given back ({} MB), {} of their pages made a home again ({} within {} frames)",
+        h[H_MADE],
+        h[H_RELEASED],
+        homes.heaps.iter().flatten().count(),
+        pinned.iter().sum::<usize>() - apart_pinned,
+        h[H_PLACED_PINNED],
+        h[H_PIN_SET_APART],
+        h[H_PIN_ORDINARY],
+        h[H_DRAINING],
+        h[H_DRAIN_GAVE_UP],
+        h[H_MOVED],
+        (h[H_MOVED] * PAGE as u64) >> 20,
+        h[H_DRAINED],
+        (h[H_DRAINED] * PAGE as u64) >> 20,
+        h[H_DRAIN_MISSES],
+        h[H_DRAIN_EARLY],
+        super::evict::EARLY,
+    );
+    format!(
+        "; census (VICTORY_HOMES_CENSUS): heaps of {} MB by homes in use: {} under 1/4, {} under 1/2, {} under 3/4, {} more; {} MB not in use in them; {} heaps hold a pinned home, {} only pinned ones; {} homes pinned; homes by their section's size: [{}]",
+        heap_bytes() >> 20,
+        fill[0],
+        fill[1],
+        fill[2],
+        fill[3],
+        (free_pages * PAGE) >> 20,
+        with_pinned,
+        only_pinned,
+        pinned.iter().sum::<usize>(),
+        parts.join("; ")
+    ) + &extra
 }
 pub(crate) fn heap_pages() -> u32 {
     (heap_bytes() / PAGE as u64) as u32
@@ -74,6 +180,189 @@ struct Heap {
     /// Its homes not free: a page's, or given back and still held
     /// ([`Homes::held`]).
     live: u32,
+    /// Set apart for homes of pages the card writes
+    /// ([`pinned_heaps_on`]): only those are given out of it, and only it
+    /// gives them.
+    pinned: bool,
+    /// Being emptied ([`drain_on`]): nothing is given out of it, and its
+    /// homes are given back as they go idle; the frame it began.
+    draining: bool,
+    drain_since: u32,
+}
+
+/// Whether homes of pages the card writes are given out of heaps set apart
+/// for them (`VICTORY_HOMES_PINNED_HEAPS=1`, with homes given back,
+/// `super::evict`; off by default), so that the other heaps can empty.
+///
+/// Why (walking, 16 MiB heaps, 2026-12-05): 231 pinned homes lay in 29 of
+/// 99 heaps, and a heap holding one is never released.
+///
+/// How: a home is pinned after it is made (the card is seen to write its
+/// page at a submission, [`pin`]), and a pinned home cannot be moved
+/// safely: the card may be writing it in work already on the queue, and
+/// the title's hooks and DirectStorage write it through its CPU mapping at
+/// any time, so neither a copy by the processor nor one on the queue
+/// carries every byte to a new place. So the place is chosen when the home
+/// is made: a page shown at an arena address the card has written before
+/// (each 64 KiB of the arena the card writes is remembered,
+/// [`note_card_writes`]), or made by the card's own write (`super::mirror`'s
+/// `card_writes` notes before it makes the homes), gets its home in a heap
+/// set apart. A guess: such a home that is never pinned is given back as any
+/// other; a page pinned in an ordinary heap stays there. The census
+/// (`VICTORY_HOMES_CENSUS=1`) counts both.
+pub(crate) fn pinned_heaps_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = super::evict::on() && crate::asked_for!("VICTORY_HOMES_PINNED_HEAPS");
+        if on {
+            tracing::info!("pages on the card: homes of pages the card writes are given out of heaps set apart for them (VICTORY_HOMES_PINNED_HEAPS=1)");
+        }
+        on
+    })
+}
+
+/// Whether sparse heaps of homes are emptied when the card's memory is short
+/// (`VICTORY_HOMES_DRAIN=1`, with `VICTORY_HOMES_EVICT=1`; off by default).
+///
+/// Why (walking, 16 MiB heaps, 2026-12-05): 21 of 99 heaps were under a
+/// quarter full and none ever emptied, 432 MB of their room unused, while
+/// the card sat at its budget: eviction takes only homes idle for its
+/// frames, and a heap with one home still used stays.
+///
+/// How, at eviction's look when it finds the card short
+/// (`super::evict`'s `tick`): the emptiest heaps that hold no pinned home
+/// and are under `VICTORY_HOMES_DRAIN_FILL` percent full (25) are marked
+/// draining, at most `VICTORY_HOMES_DRAIN_MAX_MB` (16) of their homes a
+/// look, and only as many as the other ordinary heaps have room for (no heap
+/// is made to take them): nothing more is given out of them
+/// ([`Homes::take_slot`]), and all their homes are given back by eviction's
+/// own way (out of the mirror's tiles, tiles mapped to nothing in front of
+/// the submission, held until the fence passes, then free), so the heap
+/// empties and is released. A home the card used in the last
+/// `VICTORY_HOMES_DRAIN_FRAMES` (4, at least 2) frames, or found used at the
+/// last check, is moved rather than left out: its tiles get a home again at
+/// once in another heap, filled from title memory (our own view of the
+/// page's section, as a home made again always is), mapped right after
+/// their mapping to nothing, before the submission's lists
+/// (`super::mirror`'s `map_pending`). Nothing is read back from the card:
+/// a home not pinned holds nothing title memory lacks (`super::evict`). The
+/// others get homes again at their next use. A heap is drained no more when
+/// the card is no longer short, when it comes to hold a pinned home, or after
+/// [`DRAIN_GIVE_UP`] frames.
+///
+/// First run with homes only given back once idle 4 frames (walking,
+/// 2026-12-05): 21 heaps marked, 2 released, 682 homes given back and 434 of
+/// them made again within 300 frames: the sparse heaps' homes are hot.
+pub(crate) fn drain_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = super::evict::budget_on() && crate::asked_for!("VICTORY_HOMES_DRAIN");
+        if on {
+            tracing::info!(
+                most_mb = (drain_most() * PAGE) >> 20,
+                fill_percent = drain_fill(),
+                frames = drain_frames(),
+                "pages on the card: sparse heaps of homes are emptied when the card's memory is short (VICTORY_HOMES_DRAIN=1)"
+            );
+        }
+        on
+    })
+}
+
+fn number(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+}
+
+/// Homes of draining heaps a look takes at most (`VICTORY_HOMES_DRAIN_MAX_MB`,
+/// 16: at most that many MB filled from title memory in one submission).
+pub(super) fn drain_most() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| ((number("VICTORY_HOMES_DRAIN_MAX_MB", 16).max(1) << 20) as usize).div_ceil(PAGE))
+}
+
+/// Heaps under this percent full may be drained (`VICTORY_HOMES_DRAIN_FILL`, 25).
+fn drain_fill() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| number("VICTORY_HOMES_DRAIN_FILL", 25).clamp(1, 100) as usize)
+}
+
+/// Frames a home of a draining heap must go unused to be left out rather
+/// than moved (`VICTORY_HOMES_DRAIN_FRAMES`, 4).
+fn drain_frames() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| (number("VICTORY_HOMES_DRAIN_FRAMES", 4).min(u32::MAX as u64 / 2) as u32).max(2))
+}
+
+/// Frames a heap stays draining at most, if it does not empty.
+const DRAIN_GIVE_UP: u32 = 600;
+
+/// Since the start, for the census: heaps made, released; homes made in a
+/// heap set apart for pinned ones; pins of a home in such a heap, of one in
+/// an ordinary heap; heaps marked draining, given up draining; homes given
+/// back by draining; of those, pages made a home again, within
+/// `super::evict::EARLY` frames.
+static HEAPS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+const H_MADE: usize = 0;
+const H_RELEASED: usize = 1;
+const H_PLACED_PINNED: usize = 2;
+const H_PIN_SET_APART: usize = 3;
+const H_PIN_ORDINARY: usize = 4;
+const H_DRAINING: usize = 5;
+const H_DRAIN_GAVE_UP: usize = 6;
+const H_DRAINED: usize = 7;
+const H_DRAIN_MISSES: usize = 8;
+const H_DRAIN_EARLY: usize = 9;
+/// Homes of a draining heap the card used lately, moved to another heap.
+const H_MOVED: usize = 10;
+
+/// The arena's 64 KiB pages the card has written ([`pinned_heaps_on`]), a
+/// bit each from the arena's start.
+struct CardWrote {
+    lo: usize,
+    words: Vec<AtomicU64>,
+}
+
+static CARD_WROTE: OnceLock<CardWrote> = OnceLock::new();
+
+fn card_wrote_bits() -> Option<&'static CardWrote> {
+    if let Some(bits) = CARD_WROTE.get() {
+        return Some(bits);
+    }
+    let (lo, hi) = super::range()?;
+    let pages = (hi.saturating_sub(lo)).div_ceil(PAGE);
+    Some(CARD_WROTE.get_or_init(|| CardWrote { lo, words: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect() }))
+}
+
+/// The card writes `[at, at + len)` of the arena ([`pinned_heaps_on`]): its
+/// pages are remembered, so a home made for a page shown there later is put
+/// in a heap set apart. Before the homes of the range are made
+/// (`super::mirror`'s `card_writes`).
+pub(crate) fn note_card_writes(at: usize, len: usize) {
+    if !pinned_heaps_on() || len == 0 {
+        return;
+    }
+    let Some(bits) = card_wrote_bits() else {
+        return;
+    };
+    let from = at.saturating_sub(bits.lo) / PAGE;
+    let to = at.saturating_add(len).saturating_sub(bits.lo).div_ceil(PAGE);
+    for page in from..to.min(bits.words.len() * 64) {
+        let (word, bit) = (page / 64, 1u64 << (page % 64));
+        if bits.words[word].load(Relaxed) & bit == 0 {
+            bits.words[word].fetch_or(bit, Relaxed);
+        }
+    }
+}
+
+/// Whether the card has written the arena's page at `at` ([`note_card_writes`]).
+fn card_wrote_at(at: usize) -> bool {
+    let Some(bits) = CARD_WROTE.get() else {
+        return false;
+    };
+    let Some(page) = at.checked_sub(bits.lo).map(|o| o / PAGE) else {
+        return false;
+    };
+    bits.words.get(page / 64).is_some_and(|w| w.load(Relaxed) & (1 << (page % 64)) != 0)
 }
 
 /// A page's home: the heap and the page in it; the frame it was last told
@@ -101,6 +390,8 @@ struct Homes {
     /// Pages given back by eviction, and the frame: one made a home again
     /// is a miss.
     evicted: BTreeMap<(usize, u64), u32>,
+    /// Of them, those given back by draining a heap ([`drain_on`]).
+    drained: BTreeMap<(usize, u64), u32>,
 }
 
 impl Homes {
@@ -115,9 +406,14 @@ impl Homes {
 
     /// A home to give out: a free one (with homes given back, in the heap
     /// with the most homes in use, so the others empty), else the next of a
-    /// heap not given out whole, else one of a new heap.
-    fn take_slot(&mut self) -> Option<(u32, u32)> {
-        let mut free = self.heaps.iter().enumerate().filter_map(|(i, h)| h.as_ref().filter(|h| !h.free.is_empty()).map(|h| (i, h.live)));
+    /// heap not given out whole, else one of a new heap. Only of heaps set
+    /// apart for pinned homes if `pinned`, only of the others if not
+    /// ([`pinned_heaps_on`]; else every heap is an ordinary one), and never
+    /// of a heap being drained ([`drain_on`]).
+    fn take_slot(&mut self, pinned: bool) -> Option<(u32, u32)> {
+        let fits = |h: &Heap| h.pinned == pinned && !h.draining;
+        let mut free =
+            self.heaps.iter().enumerate().filter_map(|(i, h)| h.as_ref().filter(|h| fits(h) && !h.free.is_empty()).map(|h| (i, h.live)));
         let pick = if super::evict::on() { free.max_by_key(|&(_, live)| live) } else { free.next_back() };
         if let Some((i, _)) = pick {
             let heap = self.heaps[i].as_mut().expect("picked above");
@@ -126,7 +422,7 @@ impl Homes {
             return Some((i as u32, page));
         }
         let pages = heap_pages();
-        if let Some(i) = self.heaps.iter().rposition(|h| h.as_ref().is_some_and(|h| h.bumped < pages)) {
+        if let Some(i) = self.heaps.iter().rposition(|h| h.as_ref().is_some_and(|h| fits(h) && h.bumped < pages)) {
             let heap = self.heaps[i].as_mut().expect("found above");
             let page = heap.bumped;
             heap.bumped += 1;
@@ -136,6 +432,7 @@ impl Homes {
         let mut heap = make_heap()?;
         heap.bumped = 1;
         heap.live = 1;
+        heap.pinned = pinned;
         let i = match self.heaps.iter().position(Option::is_none) {
             Some(i) => {
                 self.heaps[i] = Some(heap);
@@ -167,7 +464,7 @@ fn index(heap: u32, page: u32) -> u32 {
 unsafe impl Send for Homes {}
 
 static HOMES: Mutex<Homes> =
-    Mutex::new(Homes { heaps: Vec::new(), of: BTreeMap::new(), back: BTreeMap::new(), held: Vec::new(), evicted: BTreeMap::new() });
+    Mutex::new(Homes { heaps: Vec::new(), of: BTreeMap::new(), back: BTreeMap::new(), held: Vec::new(), evicted: BTreeMap::new(), drained: BTreeMap::new() });
 
 /// Counters for the line: homes made, given back, bytes of DirectStorage
 /// copied into homes, tile mappings asked for by remaps, refused (full or no
@@ -189,8 +486,9 @@ pub(crate) const COUNT_REMAPS: usize = REMAPS;
 /// The home of the physical page `(section, offset)`, made now if it has
 /// none (its bytes read from title memory at `from`, where the page is shown
 /// now): its heap and the page in it. `None`: no room (`most` homes at
-/// most), or no heap to be had.
-pub(crate) fn home(section: usize, offset: u64, from: usize, most: u64) -> Option<(ID3D12Heap, u32)> {
+/// most), or no heap to be had. `at` is the arena address it is shown at,
+/// for where a new home goes ([`pinned_heaps_on`]).
+pub(crate) fn home(section: usize, offset: u64, from: usize, at: usize, most: u64) -> Option<(ID3D12Heap, u32)> {
     let mut homes = {
         let _waiting = super::remapcost::timer(super::remapcost::RemapPart::ShownLock);
         HOMES.lock().unwrap_or_else(|e| e.into_inner())
@@ -208,10 +506,14 @@ pub(crate) fn home(section: usize, offset: u64, from: usize, most: u64) -> Optio
         COUNTS[REFUSED].fetch_add(1, Relaxed);
         return None;
     }
-    let Some((h, p)) = homes.take_slot() else {
+    let set_apart = pinned_heaps_on() && card_wrote_at(at);
+    let Some((h, p)) = homes.take_slot(set_apart) else {
         COUNTS[REFUSED].fetch_add(1, Relaxed);
         return None;
     };
+    if set_apart {
+        HEAPS[H_PLACED_PINNED].fetch_add(1, Relaxed);
+    }
     let home = Home { heap: h, page: p, touched: now, pinned: false };
     let to = homes.cpu(&home);
     // The page's bytes as the PC has them now. (A page that cannot be read
@@ -229,6 +531,12 @@ pub(crate) fn home(section: usize, offset: u64, from: usize, most: u64) -> Optio
         super::evict::counted(super::evict::MISSES, 1);
         if now.wrapping_sub(at) < super::evict::EARLY {
             super::evict::counted(super::evict::EARLY_MISSES, 1);
+        }
+    }
+    if let Some(at) = homes.drained.remove(&(section, offset)) {
+        HEAPS[H_DRAIN_MISSES].fetch_add(1, Relaxed);
+        if now.wrapping_sub(at) < super::evict::EARLY {
+            HEAPS[H_DRAIN_EARLY].fetch_add(1, Relaxed);
         }
     }
     COUNTS[MADE].fetch_add(1, Relaxed);
@@ -1424,6 +1732,7 @@ pub(crate) fn section_gone(section: usize) {
     }
     if super::evict::on() {
         homes.evicted.retain(|k, _| k.0 != section);
+        homes.drained.retain(|k, _| k.0 != section);
     }
 }
 
@@ -1450,7 +1759,12 @@ pub(crate) fn pin(at: usize, len: usize) {
             && !home.pinned
         {
             home.pinned = true;
+            let heap = home.heap;
             super::evict::counted(super::evict::PINNED, 1);
+            if pinned_heaps_on() {
+                let set_apart = homes.heaps.get(heap as usize).and_then(Option::as_ref).is_some_and(|h| h.pinned);
+                HEAPS[if set_apart { H_PIN_SET_APART } else { H_PIN_ORDINARY }].fetch_add(1, Relaxed);
+            }
         }
     }
 }
@@ -1508,6 +1822,7 @@ pub(super) fn free_held() {
         if slot.as_ref().is_some_and(|h| h.live == 0 && h.bumped != 0) {
             *slot = None;
             super::evict::counted(super::evict::RELEASED, 1);
+            HEAPS[H_RELEASED].fetch_add(1, Relaxed);
         }
     }
 }
@@ -1521,20 +1836,33 @@ pub(super) fn free_held() {
 /// (these, and those whose section went) has its tiles named, to be mapped
 /// to nothing in front of this submission, and is held until the host
 /// fence passes `fence`, its value signalled last (and one more).
-pub(super) fn give_back(want: usize, frames: u32, fence: u64, unbound: u32) -> Vec<u32> {
+///
+/// `drain` ([`drain_on`], the card short at this look): the homes of heaps
+/// being drained, at most that many, are given back first, the same way
+/// ([`drain_pick`]), and count toward `want`; those the card used lately are
+/// moved ([`GivenBack`]'s `again`).
+pub(super) fn give_back(want: usize, frames: u32, fence: u64, unbound: u32, drain: usize) -> GivenBack {
     let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
-    if want == 0 && unbound == 0 && homes.held.iter().all(|h| h.1 != 0) {
-        return Vec::new();
+    let mut again = Vec::new();
+    if want == 0 && unbound == 0 && drain == 0 && homes.held.iter().all(|h| h.1 != 0) {
+        return GivenBack { nulls: Vec::new(), again };
     }
     let started = std::time::Instant::now();
     let now = super::evict::now();
     let mut tiles = super::mirror::tiles_by_home();
-    if want != 0 || unbound != 0 {
+    if want != 0 || unbound != 0 || drain != 0 {
         let cutoff = now.saturating_sub(frames);
-        // `(heap, last use, page, the cutoff it is judged by, whether unbound)`.
-        // The oldest homes first, from the homes journal's order (not every
-        // home looked at: `super::mirror`'s `HomesTiles::oldest`).
-        let mut idle: Vec<(u32, u32, (usize, u64), u32, bool)> = Vec::new();
+        // `(heap, last use, page, the cutoff it is judged by, why: BUDGET,
+        // UNBOUND or DRAIN)`. The oldest homes first, from the homes
+        // journal's order (not every home looked at: `super::mirror`'s
+        // `HomesTiles::oldest`).
+        let mut idle: Vec<(u32, u32, (usize, u64), u32, u8)> = Vec::new();
+        let mut draining = std::collections::HashSet::new();
+        if drain != 0 {
+            idle = drain_pick(&mut homes, &tiles, drain, now);
+            draining = idle.iter().map(|i| i.2).collect();
+        }
+        let want = want.saturating_sub(idle.len());
         if want != 0 {
             let of_home = |n: u32, used: u32| {
                 let key = homes.back.get(&n)?;
@@ -1542,12 +1870,16 @@ pub(super) fn give_back(want: usize, frames: u32, fence: u64, unbound: u32) -> V
                 (!h.pinned).then_some(used.max(h.touched))
             };
             let most = want.saturating_mul(4).max(1024);
+            let mut looked = 0;
             for (n, at) in tiles.oldest(want, cutoff, most, of_home) {
-                if let Some(&key) = homes.back.get(&n) {
-                    idle.push((n / heap_pages(), at, key, cutoff, false));
+                if let Some(&key) = homes.back.get(&n)
+                    && !draining.contains(&key)
+                {
+                    idle.push((n / heap_pages(), at, key, cutoff, BUDGET));
+                    looked += 1;
                 }
             }
-            super::evict::counted(super::evict::LOOK_LOOKED, idle.len() as u64);
+            super::evict::counted(super::evict::LOOK_LOOKED, looked);
         }
         let picked = std::time::Instant::now();
         // [`super::evict::unbound_on`]: homes whose tiles no title buffer,
@@ -1566,7 +1898,7 @@ pub(super) fn give_back(want: usize, frames: u32, fence: u64, unbound: u32) -> V
                         && last(h) <= ucut
                         && tiles.get(&index(h.heap, h.page)).is_some_and(|t| t.1.iter().all(|&tile| !super::mirror::bound(tile)))
                 })
-                .map(|(k, h)| (h.heap, last(h), *k, ucut, true))
+                .map(|(k, h)| (h.heap, last(h), *k, ucut, UNBOUND))
                 .take(super::evict::UNBOUND_MOST)
                 .collect::<Vec<_>>();
             super::evict::counted(super::evict::UNBOUND_FOUND, free.len() as u64);
@@ -1584,11 +1916,17 @@ pub(super) fn give_back(want: usize, frames: u32, fence: u64, unbound: u32) -> V
             }
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        for (_, _, key, cut, unbound_one) in idle {
+        for (_, last, key, cut, why) in idle {
             let home = homes.of[&key];
             let n = index(home.heap, home.page);
             let t = tiles.get(&n).map_or(&[][..], |t| t.1);
-            if super::mirror::used_since(t, cut) || (unbound_one && t.iter().any(|&tile| super::mirror::bound(tile))) {
+            let used = super::mirror::used_since(t, cut);
+            // A draining heap's home is never kept: one used lately (or
+            // found used now) is moved, its tiles given a home again at once,
+            // filled from title memory, mapped right after their mapping to
+            // nothing and before this submission's lists.
+            let moved = why == DRAIN && (used || last > cut) && !t.is_empty();
+            if why != DRAIN && (used || (why == UNBOUND && t.iter().any(|&tile| super::mirror::bound(tile)))) {
                 super::mirror::recommit(t);
                 super::evict::counted(super::evict::KEPT, 1);
                 tiles.kept(n);
@@ -1599,13 +1937,26 @@ pub(super) fn give_back(want: usize, frames: u32, fence: u64, unbound: u32) -> V
             super::mirror::life_gone(n, 1, t);
             super::hooks::home_gone(n);
             homes.held.push((n, 0, now));
-            homes.evicted.insert(key, now);
             COUNTS[GIVEN_BACK].fetch_add(1, Relaxed);
-            super::evict::counted(if unbound_one { super::evict::UNBOUND } else { super::evict::EVICTED }, 1);
+            if moved {
+                again.extend_from_slice(t);
+                HEAPS[H_MOVED].fetch_add(1, Relaxed);
+                continue;
+            }
+            homes.evicted.insert(key, now);
+            match why {
+                UNBOUND => super::evict::counted(super::evict::UNBOUND, 1),
+                DRAIN => {
+                    homes.drained.insert(key, now);
+                    HEAPS[H_DRAINED].fetch_add(1, Relaxed);
+                }
+                _ => super::evict::counted(super::evict::EVICTED, 1),
+            }
         }
         // Pages given back long ago: their misses are no longer counted.
         let old = super::evict::EARLY.saturating_mul(10);
         homes.evicted.retain(|_, at| now.wrapping_sub(*at) < old);
+        homes.drained.retain(|_, at| now.wrapping_sub(*at) < old);
     }
     let fence = fence.max(1);
     let mut nulls = Vec::new();
@@ -1615,7 +1966,111 @@ pub(super) fn give_back(want: usize, frames: u32, fence: u64, unbound: u32) -> V
         }
         held.1 = fence;
     }
-    nulls
+    GivenBack { nulls, again }
+}
+
+/// Why [`give_back`] gives a home back: eviction's budget, unbound
+/// (`super::evict::unbound_on`), its heap drained ([`drain_on`]).
+const BUDGET: u8 = 0;
+const UNBOUND: u8 = 1;
+const DRAIN: u8 = 2;
+
+/// [`drain_on`], the card short at this look: heaps to drain are marked
+/// (those draining already first, then the emptiest under
+/// [`drain_fill`] percent full that hold no pinned home and are not set apart
+/// for pinned ones, as long as their homes come to at most `most` and fit in
+/// the room the other ordinary heaps have, so that none is made for them),
+/// and all their homes (none is pinned) are given for [`give_back`] (as its
+/// list: heap, last use, page, the cutoff of [`drain_frames`] frames, why).
+/// Those used since the cutoff are moved there, the others given back. A
+/// heap draining that now holds a pinned home, or has drained for
+/// [`DRAIN_GIVE_UP`] frames, is drained no more. One heap not draining is
+/// always left, so that a home has somewhere to go.
+fn drain_pick(homes: &mut Homes, tiles: &super::mirror::HomesTiles, most: usize, now: u32) -> Vec<(u32, u32, (usize, u64), u32, u8)> {
+    let n = homes.heaps.len();
+    let mut of_heap: Vec<Vec<(usize, u64)>> = vec![Vec::new(); n];
+    let mut pinned = vec![false; n];
+    for (key, home) in &homes.of {
+        if let Some(list) = of_heap.get_mut(home.heap as usize) {
+            list.push(*key);
+            pinned[home.heap as usize] |= home.pinned;
+        }
+    }
+    for (i, slot) in homes.heaps.iter_mut().enumerate() {
+        if let Some(h) = slot
+            && h.draining
+            && (pinned[i] || now.wrapping_sub(h.drain_since) > DRAIN_GIVE_UP)
+        {
+            h.draining = false;
+            HEAPS[H_DRAIN_GAVE_UP].fetch_add(1, Relaxed);
+        }
+    }
+    let pages = heap_pages() as usize;
+    let ordinary = homes.heaps.iter().flatten().filter(|h| !h.pinned).count();
+    let mut draining = homes.heaps.iter().flatten().filter(|h| !h.pinned && h.draining).count();
+    // (Draining first, then by homes in use.)
+    let mut candidates: Vec<(bool, u32, usize)> = homes
+        .heaps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, slot)| {
+            let h = slot.as_ref()?;
+            (!h.pinned && !pinned[i] && h.bumped != 0 && (h.draining || (h.live as usize) * 100 < pages * drain_fill())).then_some((!h.draining, h.live, i))
+        })
+        .collect();
+    candidates.sort_unstable();
+    // Homes the ordinary heaps not draining can still give out.
+    let room_of = |h: &Heap| h.free.len() + (pages - h.bumped as usize);
+    let mut room: usize = homes.heaps.iter().flatten().filter(|h| !h.pinned && !h.draining).map(room_of).sum();
+    let cut = now.saturating_sub(drain_frames());
+    let mut left = most;
+    let mut out = Vec::new();
+    for (new, live, i) in candidates {
+        let h = homes.heaps[i].as_ref().expect("a candidate stands");
+        // Its own room is no longer to be had once it drains.
+        let own = if new { room_of(h) } else { 0 };
+        let moving = of_heap[i].len();
+        if live as usize > left || moving > room.saturating_sub(own) {
+            continue;
+        }
+        if new && draining + 1 >= ordinary {
+            break;
+        }
+        left -= live as usize;
+        room = room.saturating_sub(own) - moving;
+        let h = homes.heaps[i].as_mut().expect("a candidate stands");
+        if new {
+            h.draining = true;
+            h.drain_since = now;
+            draining += 1;
+            HEAPS[H_DRAINING].fetch_add(1, Relaxed);
+        }
+        for key in &of_heap[i] {
+            let home = homes.of[key];
+            let last = tiles.get(&index(home.heap, home.page)).map_or(home.touched, |t| t.0.max(home.touched));
+            if !home.pinned {
+                out.push((i as u32, last, *key, cut, DRAIN));
+            }
+        }
+    }
+    out
+}
+
+/// [`give_back`]'s answer: the tiles to map to nothing now, and of them
+/// those to be given a home again at once, after them (homes of a draining
+/// heap the card used lately, moved: [`drain_on`]).
+pub(super) struct GivenBack {
+    pub(super) nulls: Vec<u32>,
+    pub(super) again: Vec<u32>,
+}
+
+/// [`drain_on`]: the card is no longer short, so no heap is drained; their
+/// free homes are given out again.
+pub(super) fn drain_stop() {
+    let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+    for h in homes.heaps.iter_mut().flatten() {
+        h.draining = false;
+    }
 }
 
 /// `super::evict`'s [`super::evict::unshown_on`]: of homes `numbers`, which
@@ -1690,7 +2145,10 @@ fn make_heap() -> Option<Heap> {
     };
     // The card's only copy of what the card writes there: kept as any
     // memory the card reads.
-    crate::cardpool::set_priority(&host.device, &heap, D3D12_RESIDENCY_PRIORITY_NORMAL);
+    // (`VICTORY_RESIDENCY_LADDER=1`: high. The CPU has it mapped, and a
+    // mapped heap the system moves stalls the process.)
+    let priority = if crate::host::residency_ladder() { D3D12_RESIDENCY_PRIORITY_HIGH } else { D3D12_RESIDENCY_PRIORITY_NORMAL };
+    crate::cardpool::set_priority(&host.device, &heap, priority);
     let mut buffer: Option<ID3D12Resource> = None;
     // SAFETY: a buffer over the whole heap; the out pointer is ours.
     let placed = unsafe {
@@ -1707,7 +2165,8 @@ fn make_heap() -> Option<Heap> {
         return None;
     }
     tracing::info!(at = format_args!("{:#x}", at as usize), mb = heap_bytes() >> 20, "pages on the card: a heap of homes made");
-    Some(Heap { heap, _buffer: buffer, cpu: at as usize, bumped: 0, free: Vec::new(), live: 0 })
+    HEAPS[H_MADE].fetch_add(1, Relaxed);
+    Some(Heap { heap, _buffer: buffer, cpu: at as usize, bumped: 0, free: Vec::new(), live: 0, pinned: false, draining: false, drain_since: 0 })
 }
 
 /// A texture's fingerprint (`crate::texture::fingerprint`) in the arena with
@@ -1844,7 +2303,7 @@ pub(crate) fn line(frames: f64) -> String {
         d[FILLED_BYTES] / 1e6,
         d[COPIED_BYTES] / 1e6,
         d[REFUSED],
-    ) + &checked + &in_place_line(frames, &homes) + &by_line(frames) + &crate::bink_planes::line(frames) + &ds_line(frames) + &ds_homes_line(frames) + &sites_line(frames) + &ram_line(frames)
+    ) + &census(&homes) + &checked + &in_place_line(frames, &homes) + &by_line(frames) + &crate::bink_planes::line(frames) + &ds_line(frames) + &ds_homes_line(frames) + &sites_line(frames) + &ram_line(frames)
 }
 
 /// `VICTORY_ARENA_ALIAS_IN_PLACE=1` (with `VICTORY_PAGES_ON_CARD=1`; off by

@@ -75,6 +75,10 @@ struct TableGroup {
     indexed: Vec<RootIndexedView>,
     // Descriptor number -> first declaration, matching the bind-time search.
     by_descriptor: Vec<(u32, usize)>,
+    /// The descriptors its entries read, if each is one shader view
+    /// declared at its own descriptor among the first 256: what a table
+    /// notes as walked ([`Walked`]). `None`: walked as a whole.
+    reads: Option<Slots>,
 }
 
 impl TablePlan {
@@ -96,6 +100,7 @@ impl TablePlan {
                 entries: Vec::new(),
                 by_descriptor: Vec::new(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
+                reads: None,
             })
             .collect();
         let mut direct = Vec::new();
@@ -116,12 +121,58 @@ impl TablePlan {
         for group in &mut groups {
             group.by_descriptor.sort_unstable();
             group.by_descriptor.dedup_by_key(|item| item.0);
+            group.reads = group.slots_read();
         }
         Self { groups, direct }
     }
 }
 
+/// A set of a table's first 256 descriptors, by number.
+type Slots = [u64; 4];
+
+fn slot_in(set: &Slots, k: u32) -> bool {
+    set[(k / 64) as usize] & (1u64 << (k % 64)) != 0
+}
+
+fn slot_put(set: &mut Slots, k: u32, on: bool) {
+    let bit = 1u64 << (k % 64);
+    if on {
+        set[(k / 64) as usize] |= bit;
+    } else {
+        set[(k / 64) as usize] &= !bit;
+    }
+}
+
+/// `a` and `b`, of `a` the ones not in `not` when given.
+fn slots_and(a: &Slots, b: &Slots, not: Option<&Slots>) -> Slots {
+    std::array::from_fn(|i| a[i] & b[i] & !not.map_or(0, |n| n[i]))
+}
+
+fn slots_empty(set: &Slots) -> bool {
+    set.iter().all(|&w| w == 0)
+}
+
 impl TableGroup {
+    /// [`TableGroup::reads`]: of its entries but constant buffers, each a
+    /// shader view at the start of its descriptor (as the table made afresh
+    /// reads it, `State::tables`), and that descriptor's first declaration a
+    /// shader view too (so the entry a new table's walk reads it as).
+    fn slots_read(&self) -> Option<Slots> {
+        let mut reads = Slots::default();
+        for u in self.entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+            let k = u.table_offset_dwords / 8;
+            if u.kind != ResourceType::Srv
+                || u.table_offset_dwords % 8 != 0
+                || k >= 256
+                || self.entry(k).map(|e| e.kind) != Some(ResourceType::Srv)
+            {
+                return None;
+            }
+            slot_put(&mut reads, k, true);
+        }
+        Some(reads)
+    }
+
     fn entry(&self, descriptor: u32) -> Option<&UsedResource> {
         let i = self
             .by_descriptor
@@ -692,6 +743,9 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Of those, with `VICTORY_TABLE_HITS_KEPT`: their descriptors brought up
+    /// to date ([`Walked`]). Apart from [`FreshTable`], which stays 40 bytes.
+    walked: std::collections::HashMap<(u64, u32, u64), Walked, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -788,6 +842,7 @@ impl State {
             SharedTables::let_go(heap, id, first, retire_resources);
         }
         self.fresh_tables.trim();
+        self.walked.trim();
         self.recording = 0;
         self.root_srv_slots.trim();
         self.root_uav_slots.clear();
@@ -2085,6 +2140,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.fresh_tables.trim();
+        self.walked.trim();
         self.root_srv_slots.trim();
         self.root_uav_slots.clear();
         self.root_views.trim();
@@ -6227,17 +6283,92 @@ impl State {
             crate::copystat::stage("tables.key", &mut mark);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
+                // `VICTORY_TABLE_HIT_SKIP`: a measurement, the walk left out.
+                if !group.has_uav && table_hit_skip() {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::stage("tables.hit", &mut mark);
+                    made.push((slot, first * 32));
+                    continue;
+                }
                 // This reader had it brought up to date, and nothing in the
-                // list changed since: nothing to do again.
+                // list changed since: nothing to do again. With
+                // `VICTORY_TABLE_HITS_KEPT`, nothing that its entries read
+                // changed since: no title memory written, and, for a table
+                // of textures, their steps only are gone through again.
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
-                if once && let Some(depth) = known.find_ready(list.epoch(), &reader) {
-                    if depth {
-                        TESTED_DEPTH.set((reader.tested_depth, true));
+                let kept = once && table_hits_kept();
+                let (epoch, title_epoch) = (list.epoch(), list.title_epoch());
+                if kept && let Some(reads) = group.reads.as_ref() {
+                    // By descriptor: those not brought up to date since title
+                    // memory was last written are walked whole; those that
+                    // were, but are of textures and the epoch moved since,
+                    // their textures' steps only; the rest not at all.
+                    let tested = reader.tested_depth;
+                    let w = self.walked.entry(key).or_default();
+                    w.now(epoch, title_epoch, tested);
+                    let whole = slots_and(reads, reads, Some(&w.refreshed));
+                    let textures = slots_and(&slots_and(reads, &w.textures, Some(&w.current)), &w.refreshed, None);
+                    let mut depth_any = !slots_empty(&slots_and(&slots_and(reads, &w.current, None), &w.depth, None));
+                    if !slots_empty(&whole) || !slots_empty(&textures) {
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::table_hit(15);
+                        let depth_before = TESTED_DEPTH.get();
+                        for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                            let k = u.table_offset_dwords / 8;
+                            let buffers = slot_in(&whole, k);
+                            if !buffers && !slot_in(&textures, k) {
+                                continue;
+                            }
+                            #[cfg(feature = "diagnostics")]
+                            crate::copystat::table_hit(if buffers { 16 } else { 17 });
+                            let handle = table + u64::from(u.table_offset_dwords) * 4;
+                            let Some(view) = crate::descriptor::view(handle) else {
+                                w.note(k, false, false, true);
+                                continue;
+                            };
+                            let _ = crate::residency::take_staging_deferred();
+                            TESTED_DEPTH.set((depth_before.0, false));
+                            let more = readable_part(list, u.kind, &view, buffers);
+                            let depth = TESTED_DEPTH.get().1;
+                            depth_any |= depth;
+                            w.note(k, more, depth, !crate::residency::take_staging_deferred());
+                        }
+                        TESTED_DEPTH.set((depth_before.0, depth_before.1));
+                        w.walked(reads, title_epoch, list.epoch(), list.title_epoch());
+                    } else {
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::table_hit(14);
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    if table_hits_check() {
+                        hits_check(list, entries, table, &whole, &textures);
+                    }
+                    if depth_any {
+                        TESTED_DEPTH.set((tested, true));
                     }
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::stage("tables.hit", &mut mark);
                     made.push((slot, first * 32));
                     continue;
+                }
+                #[cfg(feature = "diagnostics")]
+                if kept {
+                    crate::copystat::table_hit(18);
+                }
+                if once && let Some(depth) = known.find_ready(epoch, &reader) {
+                    if depth {
+                        TESTED_DEPTH.set((reader.tested_depth, true));
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::table_hit(0);
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::stage("tables.hit", &mut mark);
+                    made.push((slot, first * 32));
+                    continue;
+                }
+                #[cfg(feature = "diagnostics")]
+                if crate::copystat::table_hits_counted() {
+                    hit_walked(list, known, &reader, group.has_uav, !selected.is_empty());
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
@@ -6353,6 +6484,20 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            // With `VICTORY_TABLE_HITS_KEPT`: what this walk brings up to
+            // date, noted for the list's next readers of the table (some
+            // 4,900 a frame were walked again as their first read in the
+            // list after the one that made it).
+            let reads = group
+                .reads
+                .as_ref()
+                .filter(|_| ready_once() && selected.is_empty() && !group.has_uav && table_hits_kept());
+            let mut noted = reads.map(|_| Walked {
+                epoch: list.epoch(),
+                title_epoch: list.title_epoch(),
+                tested_depth: TESTED_DEPTH.get().0,
+                ..Walked::default()
+            });
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -6370,18 +6515,29 @@ impl State {
                     let was = (listed.ready, listed.tabled);
                     if let Some(kind) = kind {
                         let tested = TESTED_DEPTH.get();
+                        let noting = noted.as_mut().filter(|_| reads.is_some_and(|r| slot_in(r, k)));
                         if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
+                            // (Whether it was a texture's is not known here.)
+                            if let Some(w) = noting {
+                                w.note(k, true, listed.ready.2, true);
+                            }
                         } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
                             let _ = crate::residency::take_staging_deferred();
                             TESTED_DEPTH.set((tested.0, false));
-                            readable(list, kind, &view);
+                            let more = readable_part(list, kind, &view, true);
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
-                            if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
-                                listed.ready = (list.epoch(), tested.0, depth);
+                            if kind == ResourceType::Srv {
+                                let done = !crate::residency::take_staging_deferred();
+                                if done {
+                                    listed.ready = (list.epoch(), tested.0, depth);
+                                }
+                                if let Some(w) = noting {
+                                    w.note(k, more, depth, done);
+                                }
                             }
                         }
                     }
@@ -6448,7 +6604,18 @@ impl State {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
-                            readable(list, kind, &view);
+                            match noted.as_mut().filter(|_| reads.is_some_and(|r| slot_in(r, k))) {
+                                Some(w) => {
+                                    let _ = crate::residency::take_staging_deferred();
+                                    let tested = TESTED_DEPTH.get();
+                                    TESTED_DEPTH.set((tested.0, false));
+                                    let more = readable_part(list, kind, &view, true);
+                                    let depth = TESTED_DEPTH.get().1;
+                                    TESTED_DEPTH.set((tested.0, tested.1 || depth));
+                                    w.note(k, more, depth, !crate::residency::take_staging_deferred());
+                                }
+                                None => readable(list, kind, &view),
+                            }
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -6477,6 +6644,13 @@ impl State {
                 self.shared.push((heap_key.0, host.id(), first));
             } else {
                 self.dynamic.push((heap_key.0, host.id(), first, n));
+            }
+            if let (Some(mut w), Some(reads)) = (noted, reads) {
+                let title_epoch = w.title_epoch;
+                w.walked(reads, title_epoch, list.epoch(), list.title_epoch());
+                self.walked.insert(key, w);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::table_hit(19);
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("tables.new", &mut mark);
@@ -7648,6 +7822,73 @@ struct FreshTable {
     ready: Vec<ReadyReader>,
 }
 
+/// A table's descriptors brought up to date in the list (`State::walked`,
+/// [`table_hits_kept`]): what [`readable_part`] did of each is noted, so a
+/// reader whose descriptors are all noted needs no walk, and one with some
+/// not noted walks those only, whichever reader walked them before.
+#[derive(Default)]
+struct Walked {
+    /// The list's epoch and title epoch they were noted at, and the depth
+    /// target the draws only tested (which a texture's state depends on).
+    epoch: u64,
+    title_epoch: u64,
+    tested_depth: usize,
+    /// Brought up to date at `epoch`, with nothing changed in the list since.
+    current: Slots,
+    /// Their buffer refreshes recorded, with no title memory written since
+    /// `title_epoch`: asking again records nothing (`HostList::defer_refresh`).
+    refreshed: Slots,
+    /// More than a buffer read ([`readable_part`]): a texture's steps,
+    /// gone through again once the epoch moved.
+    textures: Slots,
+    /// Read the tested depth target.
+    depth: Slots,
+}
+
+impl Walked {
+    /// As of list epoch `epoch` and title epoch `title_epoch`, for draws that
+    /// only test `tested_depth`: what is no longer so is forgotten.
+    fn now(&mut self, epoch: u64, title_epoch: u64, tested_depth: usize) {
+        if self.epoch != epoch || self.tested_depth != tested_depth {
+            self.current = Slots::default();
+        }
+        if self.tested_depth != tested_depth {
+            self.depth = Slots::default();
+        }
+        if self.title_epoch != title_epoch {
+            self.current = Slots::default();
+            self.refreshed = Slots::default();
+        }
+        (self.epoch, self.title_epoch, self.tested_depth) = (epoch, title_epoch, tested_depth);
+    }
+
+    /// Descriptor `k` walked: whether its entry was more than a buffer read,
+    /// read the tested depth target, and is up to date (not so if its
+    /// texture's upload was put off, `crate::residency`).
+    fn note(&mut self, k: u32, more: bool, depth: bool, done: bool) {
+        slot_put(&mut self.refreshed, k, true);
+        slot_put(&mut self.current, k, done);
+        slot_put(&mut self.textures, k, more || !done);
+        slot_put(&mut self.depth, k, depth);
+    }
+
+    /// After a walk that began at title epoch `title_epoch`, the list now at
+    /// `epoch_now` and `title_now`, by a reader of `reads`. A walk whose own
+    /// steps moved the epoch leaves current only the reader's descriptors (as
+    /// [`FreshTable::note_ready`] notes the reader alone); one that saw title
+    /// memory written (none does) leaves nothing noted.
+    fn walked(&mut self, reads: &Slots, title_epoch: u64, epoch_now: u64, title_now: u64) {
+        if title_now != title_epoch {
+            *self = Walked::default();
+            return;
+        }
+        if epoch_now != self.epoch {
+            self.current = slots_and(&self.current, reads, None);
+        }
+        self.epoch = epoch_now;
+    }
+}
+
 impl FreshTable {
     fn find_ready(&self, epoch: u64, reader: &ReadyReader) -> Option<bool> {
         (self.epoch == epoch)
@@ -7663,6 +7904,145 @@ impl FreshTable {
         if self.ready.len() < 16 {
             reader.depth = depth;
             self.ready.push(reader);
+        }
+    }
+}
+
+/// `VICTORY_TABLE_HIT_SKIP=1` (off by default; a measurement, and with
+/// `VICTORY_AB` naming it on and off while the title runs): a table the list
+/// made already, with no entry read as unordered access, is used as it is
+/// whatever changed in the list since: its entries are not gone through, so
+/// no refresh of their buffers is recorded and the picture may be stale. To
+/// see what those walks cost the frame.
+fn table_hit_skip() -> bool {
+    crate::asked_for!("VICTORY_TABLE_HIT_SKIP")
+}
+
+/// `VICTORY_TABLE_HITS_KEPT=1` (off by default; with `VICTORY_AB` naming it,
+/// on and off while the title runs): a table the list made already is walked
+/// again only for the descriptors whose entries can have changed since they
+/// were brought up to date, by whichever reader ([`Walked`]), not whenever
+/// the list's epoch moved and the reader is another.
+///
+/// Standing in the city ~7,900 tables a frame were found made already, and
+/// all but ~850 were walked again whole (14 us each, ~95 ms of the
+/// recording threads a frame): ~4,900 as the first read in the list after
+/// the walk that made them (which noted nothing), ~1,400 by a reader not
+/// among those noted (another shader's plan; 16 noted already for ~800),
+/// ~680 with an entry read as unordered access, and only ~40 because the
+/// list's epoch had moved (texture states; none for title memory written).
+///
+/// What a walk does for a descriptor read as a shader view depends on the
+/// view (the table's records are its key), the list, and the depth target
+/// the draw only tests, not on the reader. For a buffer it is a refresh,
+/// and asking for a range's refresh again records nothing until the list
+/// next writes title memory: the list keeps each range once
+/// (`HostList::defer_refresh`) until such a step (`HostList::changed_title`).
+/// For a texture it is its state, upload, twin and alias, which the list's
+/// epoch covers as before. So a descriptor brought up to date at the list's
+/// epoch is left; one brought up to date since title memory was last written,
+/// a buffer's, is left too; a texture's then has its texture's steps gone
+/// through again, not its refresh; any other is walked whole. Only for groups
+/// whose entries are all shader views at their own descriptor
+/// ([`TableGroup::reads`]); others, and tables with an entry read as
+/// unordered access (their shader writes are declared at every walk), are
+/// walked as before.
+fn table_hits_kept() -> bool {
+    crate::asked_for!("VICTORY_TABLE_HITS_KEPT")
+}
+
+/// `VICTORY_TABLE_HITS_CHECK=1` (diagnostics builds, off by default; a
+/// check of [`table_hits_kept`]): one table in 16 that was used as it was or
+/// walked in part is walked whole again after, as before the switch, and
+/// whatever that walk records (a step for the list's submission, or a change
+/// that moves the list's epoch) is counted and the first said: the kept
+/// table had missed it.
+#[cfg(feature = "diagnostics")]
+fn table_hits_check() -> bool {
+    std::thread_local! {
+        static NTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    crate::asked_for!("VICTORY_TABLE_HITS_CHECK") && NTH.with(|n| {
+        n.set(n.get().wrapping_add(1));
+        n.get().is_multiple_of(16)
+    })
+}
+
+/// [`table_hits_check`]'s walk of a table's `entries`, after the walk of
+/// those in `whole` and, for their textures, in `textures`.
+#[cfg(feature = "diagnostics")]
+fn hits_check(list: &HostList, entries: &[UsedResource], table: u64, whole: &Slots, textures: &Slots) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    crate::copystat::table_hit(20);
+    for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+        let handle = table + u64::from(u.table_offset_dwords) * 4;
+        let Some(view) = crate::descriptor::view(handle) else {
+            continue;
+        };
+        let before = (list.steps(), list.epoch());
+        let more = readable_part(list, u.kind, &view, true);
+        let after = (list.steps(), list.epoch());
+        if before != after {
+            crate::copystat::table_hit(if before.0 != after.0 { 21 } else { 22 });
+            if SAID.fetch_add(1, Relaxed) < 12 {
+                let k = u.table_offset_dwords / 8;
+                tracing::info!(
+                    k,
+                    more,
+                    steps = after.0.saturating_sub(before.0),
+                    epoch_moved = before.1 != after.1,
+                    whole = slot_in(whole, k),
+                    textures = slot_in(textures, k),
+                    "VICTORY_TABLE_HITS_CHECK: an entry of a table kept as it was recorded something when walked again"
+                );
+            }
+        }
+    }
+}
+
+/// Why a table found made already in the list is walked again, counted
+/// (`crate::copystat::HIT_NAMES`, `VICTORY_CALL_STATS=1`). Epochs are one
+/// count for all lists, so what moved the list's epoch since the table's is
+/// what was noted at a later one ([`HostList::bumped`]).
+#[cfg(feature = "diagnostics")]
+fn hit_walked(list: &HostList, known: &FreshTable, reader: &ReadyReader, uav: bool, selected: bool) {
+    use crate::copystat::table_hit;
+    if !ready_once() {
+        table_hit(1);
+    } else if uav {
+        table_hit(2);
+    } else if selected {
+        table_hit(3);
+    } else if known.ready.is_empty() {
+        table_hit(4);
+    } else if known.epoch != list.epoch() {
+        let [state, other] = list.bumped();
+        table_hit(if list.title_epoch() > known.epoch {
+            11
+        } else if state > known.epoch {
+            12
+        } else if other > known.epoch {
+            13
+        } else {
+            11
+        });
+    } else {
+        table_hit(5);
+        let first = &known.ready[0];
+        for (n, differs) in [
+            first.plan != reader.plan,
+            first.tested_depth != reader.tested_depth,
+            first.direct_len != reader.direct_len,
+            first.stores != reader.stores,
+            known.ready.len() >= 16,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if differs {
+                table_hit(6 + n);
+            }
         }
     }
 }
@@ -8001,14 +8381,29 @@ impl RecordHash {
 }
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
+    readable_part(list, kind, view, true);
+}
+
+/// [`readable`], with the refresh of a buffer view's range left out when
+/// `buffers` is false (one the list recorded already, with no title memory
+/// written since: `HostList::title_epoch`). Whether the entry is more than
+/// a buffer read: unordered access (shader writes declared, a texture's
+/// state), or a shader view of a texture (its upload, state, twin, alias).
+/// What is left of a read of a buffer that is not a texture is the refresh
+/// alone: the texture steps below find no host texture, twin, alias or seed
+/// for a buffer, and so record and change nothing.
+fn readable_part(list: &HostList, kind: ResourceType, view: &View, buffers: bool) -> bool {
     #[cfg(feature = "diagnostics")]
     let mut mark = crate::copystat::stage_mark();
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
+    let more = kind == ResourceType::Uav
+        || matches!(view, View::Shader(r, _) if kind == ResourceType::Srv
+            && crate::resource::buffer_bytes(*r as This).is_none());
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
-    if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
+    if buffers && let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
         shadow.refresh(list, address, len);
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as
@@ -8104,6 +8499,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
         }
         _ => {}
     }
+    more
 }
 
 /// The pixel shaders whose draws get their slots listed
@@ -9550,6 +9946,60 @@ mod record_hash_tests {
         assert_eq!(super::resolve_bake_ms(None, false), 1500);
         assert_eq!(super::resolve_bake_ms(Some(250), true), 250);
         assert_eq!(super::resolve_bake_ms(Some(0), false), 0);
+    }
+}
+
+#[cfg(test)]
+mod walked_tests {
+    use super::{Slots, Walked, slot_in, slot_put};
+
+    fn set(ks: &[u32]) -> Slots {
+        let mut s = Slots::default();
+        for &k in ks {
+            slot_put(&mut s, k, true);
+        }
+        s
+    }
+
+    #[test]
+    fn buffers_stay_refreshed_until_title_memory_is_written() {
+        let mut w = Walked::default();
+        w.now(10, 5, 0);
+        // A buffer read (3), a texture's (70), one whose upload was put off (200).
+        w.note(3, false, false, true);
+        w.note(70, true, true, true);
+        w.note(200, true, false, false);
+        w.walked(&set(&[3, 70, 200]), 5, 10, 5);
+        assert!(slot_in(&w.current, 3) && slot_in(&w.current, 70) && !slot_in(&w.current, 200));
+        assert!(slot_in(&w.textures, 200) && !slot_in(&w.textures, 3));
+        // A texture's state moved the epoch: nothing current, all still refreshed.
+        w.now(11, 5, 0);
+        assert_eq!(w.current, Slots::default());
+        assert!(slot_in(&w.refreshed, 3) && slot_in(&w.refreshed, 70) && slot_in(&w.refreshed, 200));
+        // Another tested depth target: the depth reads are forgotten.
+        w.now(11, 5, 0x1000);
+        assert!(!slot_in(&w.depth, 70) && slot_in(&w.refreshed, 70));
+        // Title memory written: nothing holds.
+        w.now(12, 12, 0x1000);
+        assert_eq!(w.refreshed, Slots::default());
+    }
+
+    #[test]
+    fn a_walk_that_moves_the_epoch_keeps_only_its_own_reader_current() {
+        let mut w = Walked::default();
+        w.now(10, 5, 0);
+        w.note(1, false, false, true);
+        w.note(2, false, false, true);
+        w.walked(&set(&[1, 2]), 5, 10, 5);
+        // Another reader of 2 and 4 walks 4, and its steps move the epoch.
+        w.note(4, true, false, true);
+        w.walked(&set(&[2, 4]), 5, 11, 5);
+        assert_eq!(w.epoch, 11);
+        assert!(!slot_in(&w.current, 1) && slot_in(&w.current, 2) && slot_in(&w.current, 4));
+        assert!(slot_in(&w.refreshed, 1));
+        // One that saw title memory written leaves nothing.
+        w.walked(&set(&[2, 4]), 5, 12, 12);
+        assert_eq!(w.refreshed, Slots::default());
     }
 }
 

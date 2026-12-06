@@ -650,6 +650,16 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     made
 }
 
+/// `VICTORY_RESIDENCY_LADDER=1` (off by default): what the system moves to
+/// the PC's memory first when the card's runs short. The homes' heaps
+/// (`crate::arena::homes`) are high, as the CPU has them mapped and a mapped
+/// heap that is moved stalls the process (`crate::cardpool`'s front heap);
+/// hardware RT's spare build memory no build took for 2 s is low
+/// (`crate::hwrt`'s leases), and high again when taken.
+pub(crate) fn residency_ladder() -> bool {
+    crate::asked_for!("VICTORY_RESIDENCY_LADDER")
+}
+
 /// Whether memory of the card that shaders use every frame is made with the
 /// highest residency priority (`VICTORY_RESIDENCY_HIGH=1`; off by default):
 /// card buffers (card sides of title buffers and windows, hash buffers) and
@@ -2495,6 +2505,15 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// The [`HostList::epoch`] the list's last step that writes title memory
+    /// was recorded at, or its last reset ([`HostList::title_epoch`]).
+    title_epoch: std::sync::atomic::AtomicU64,
+    /// The [`HostList::epoch`] of the last texture state change
+    /// ([`HostList::transition`]) and of the last other change (twins, the
+    /// mirror's pass): what moved the epoch, for the counts of
+    /// `crate::copystat::table_hit`.
+    #[cfg(feature = "diagnostics")]
+    bumped: [std::sync::atomic::AtomicU64; 2],
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
     /// The run of indirect executions the list's last one belongs to
@@ -8270,6 +8289,7 @@ impl Host {
             let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
             #[cfg(feature = "diagnostics")]
             let indirects = indirects::Shared::default();
+            let first_epoch = next_epoch();
             #[cfg(feature = "diagnostics")]
             if dred_on() || dred_light() {
                 static NUMBER: AtomicU32 = AtomicU32::new(0);
@@ -8313,7 +8333,10 @@ impl Host {
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
-                epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                epoch: std::sync::atomic::AtomicU64::new(first_epoch),
+                title_epoch: std::sync::atomic::AtomicU64::new(first_epoch),
+                #[cfg(feature = "diagnostics")]
+                bumped: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
@@ -11922,7 +11945,7 @@ impl HostList {
     pub(crate) fn reset(&self) {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
-        self.changed_something();
+        self.changed_title();
         self.holding.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
@@ -12033,12 +12056,57 @@ impl HostList {
     /// buffers up to date depends on: a texture's state, a twin, what was
     /// refreshed.
     pub(crate) fn changed_something(&self) {
-        self.epoch.store(next_epoch(), Ordering::Relaxed);
+        let epoch = next_epoch();
+        #[cfg(feature = "diagnostics")]
+        self.bumped[1].store(epoch, Ordering::Relaxed);
+        self.epoch.store(epoch, Ordering::Relaxed);
+    }
+
+    /// As [`HostList::changed_something`], for a step recorded that writes
+    /// title memory (a copy into it, work run at submission, a copy placed on
+    /// the card) or the list's reset: what the list refreshed before is not
+    /// up to date any more (`Deferred::title_written`). Moves
+    /// [`HostList::title_epoch`] too.
+    pub(crate) fn changed_title(&self) {
+        let epoch = next_epoch();
+        self.title_epoch.store(epoch, Ordering::Relaxed);
+        self.epoch.store(epoch, Ordering::Relaxed);
+    }
+
+    /// As [`HostList::changed_something`], for a texture's state in the list.
+    fn changed_state(&self) {
+        let epoch = next_epoch();
+        #[cfg(feature = "diagnostics")]
+        self.bumped[0].store(epoch, Ordering::Relaxed);
+        self.epoch.store(epoch, Ordering::Relaxed);
     }
 
     /// See [`HostList::changed_something`].
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// The epoch of the list's last step that writes title memory, or of its
+    /// reset ([`HostList::changed_title`]); no two lists have the same. Between
+    /// two such steps the buffer refreshes the list records are kept once per
+    /// range (`HostList::defer_refresh`): one asked again is not recorded
+    /// again, whatever else moved [`HostList::epoch`].
+    pub(crate) fn title_epoch(&self) -> u64 {
+        self.title_epoch.load(Ordering::Relaxed)
+    }
+
+    /// The epochs of the list's last texture state change and of its last
+    /// other change that was not a title memory write (twins, the mirror's
+    /// pass); 0 for none.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn bumped(&self) -> [u64; 2] {
+        [self.bumped[0].load(Ordering::Relaxed), self.bumped[1].load(Ordering::Relaxed)]
+    }
+
+    /// The steps recorded so far for the list's submission (diagnostics).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn steps(&self) -> usize {
+        self.deferred().copies.len()
     }
 
     /// A title call that may record into the list (all but indirect
@@ -12153,13 +12221,13 @@ impl HostList {
         let out = match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
-                self.changed_something();
+                self.changed_state();
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
                 if before != wanted {
-                    self.changed_something();
+                    self.changed_state();
                 }
                 (before != wanted).then_some((texture, before))
             }
@@ -12841,7 +12909,7 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.title_written();
-        self.changed_something();
+        self.changed_title();
     }
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
@@ -13548,7 +13616,7 @@ impl HostList {
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.title_written();
         drop(deferred);
-        self.changed_something();
+        self.changed_title();
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.

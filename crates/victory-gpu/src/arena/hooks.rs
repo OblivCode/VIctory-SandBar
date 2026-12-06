@@ -415,7 +415,10 @@ const SWEEP_VIEWS_US: usize = 28;
 const SWEEPS: usize = 29;
 /// Slots told with their home holding their bytes already (`VICTORY_ARENA_HOOK_DIRECT`).
 const DIRECT_SLOTS: usize = 30;
-const N_COUNTS: usize = 31;
+/// Places given an `int3` ([`int3_on`]), and the runs it sent to their stubs.
+const INT3_PLACES: usize = 31;
+const INT3_RUNS: usize = 32;
+const N_COUNTS: usize = 33;
 static COUNTS: [AtomicU64; N_COUNTS] = [const { AtomicU64::new(0) }; N_COUNTS];
 static SPANS_ALL: AtomicU64 = AtomicU64::new(0);
 /// Places patched since the start.
@@ -441,6 +444,14 @@ pub(crate) fn line(frames: f64) {
     }
     let c: [u64; N_COUNTS] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     let per = |n: u64| n as f64 / frames;
+    if int3_on() {
+        tracing::info!(
+            "arena hooks: places too short for a jump given an int3 that sends them to their stubs (VICTORY_ARENA_HOOK_INT3): {} in all, a frame {:.2} given and {:.1} runs sent",
+            INT3_ALL.load(Relaxed),
+            per(c[INT3_PLACES]),
+            per(c[INT3_RUNS])
+        );
+    }
     if direct_on() {
         tracing::info!(
             "arena hooks: stores put into the pages' homes by the stubs (VICTORY_ARENA_HOOK_DIRECT): a frame {:.1} slots told with their home holding their bytes",
@@ -517,11 +528,13 @@ struct Place {
     faults: AtomicU64,
     /// Guard faults once refused, since the start (`super::int3probe`).
     all_faults: AtomicU64,
+    /// The stub an `int3` at the place sends it to ([`int3_on`]; 0: none).
+    int3: AtomicUsize,
 }
 
 const PLACES: usize = 4096;
 static PLACE: [Place; PLACES] = [const {
-    Place { at: AtomicUsize::new(0), count: AtomicU32::new(0), since: AtomicU32::new(0), state: AtomicU8::new(SEEN), tries: AtomicU8::new(0), why: AtomicU8::new(0), span_why: AtomicU8::new(0), faults: AtomicU64::new(0), all_faults: AtomicU64::new(0) }
+    Place { at: AtomicUsize::new(0), count: AtomicU32::new(0), since: AtomicU32::new(0), state: AtomicU8::new(SEEN), tries: AtomicU8::new(0), why: AtomicU8::new(0), span_why: AtomicU8::new(0), faults: AtomicU64::new(0), all_faults: AtomicU64::new(0), int3: AtomicUsize::new(0) }
 }; PLACES];
 /// Places queued and not yet tried.
 static QUEUED_NOW: AtomicU32 = AtomicU32::new(0);
@@ -554,7 +567,7 @@ fn refused_census(frames: f64) {
         all as f64 / frames,
         reasons.join(", ")
     );
-    top.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    top.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
     const SPAN_NAMES: [&str; 6] = ["not decoded", "a target inside", "no function", "an indirect jump", "too long", "a form not taken"];
     for (rank, &(n, at, why, span_why)) in top.iter().take(12).enumerate() {
         let mut code = [0u8; 15];
@@ -587,6 +600,103 @@ pub(crate) fn not_given(ours: bool) {
     if on() && stats_on() {
         count(if ours { F_OURS } else { F_OWN }, 1);
     }
+}
+
+/// The place of instruction `at` if it has one (none taken).
+fn place_of(at: usize) -> Option<&'static Place> {
+    let h = (at.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) % PLACES;
+    for k in 0..32 {
+        let p = &PLACE[(h + k) % PLACES];
+        match p.at.load(Acquire) {
+            0 => return None,
+            had if had == at => return Some(p),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether a store too short for a jump, with no padding in reach and no
+/// span (`super::spans`), gets a one-byte `int3` that our handler turns into
+/// the jump to its stub (`VICTORY_ARENA_HOOK_INT3=1`, off by default):
+/// an exception per run of the instruction, against a guard fault, a block
+/// guarded again and sent whole per write to an aliased arena page.
+///
+/// `VICTORY_ARENA_INT3_PROBE` (City save, spin, Series S, 2026-12-05): of the
+/// busiest refused places, the title's six hit the arena in 55-100% of
+/// their runs, a few hundred runs a second each; the sixteen busiest ran
+/// some 2,700 times a second in all. The C runtime's copy loops run tens of
+/// thousands of times a second: they are no place for it ([`int3_wanted`]).
+pub(crate) fn int3_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    #[cfg(test)]
+    if tests::INT3.get() {
+        return true;
+    }
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ARENA_HOOK_INT3"))
+}
+
+/// Places given an `int3`, since the start.
+static INT3_ALL: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the instruction at `at` may have an `int3`: in the title's own
+/// code, not the C runtime's or a system library's (their copy loops run
+/// for everyone, far too often).
+fn int3_wanted(at: usize) -> bool {
+    #[cfg(test)]
+    if tests::INT3.get() {
+        return true;
+    }
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
+        GetModuleHandleExW,
+    };
+    let mut module = std::ptr::null_mut();
+    // SAFETY: a look-up by address, with no reference taken.
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            at as *const u16,
+            &mut module,
+        )
+    };
+    if ok == 0 {
+        return false;
+    }
+    let mut name = [0u16; 260];
+    // SAFETY: our buffer and its length.
+    let len = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32) } as usize;
+    let path = String::from_utf16_lossy(&name[..len]).to_ascii_lowercase();
+    // The title's image, as the loader names it.
+    path.rsplit(['\\', '/']).next().is_some_and(|f| f.starts_with("victory-image"))
+}
+
+/// Our handler for the `int3`s ([`int3_on`]): first in line, for the process.
+fn int3_handler() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: a handler of our own, kept for the process.
+        unsafe { windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(1, Some(on_int3)) };
+    });
+}
+
+unsafe extern "system" fn on_int3(info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+    use windows_sys::Win32::Foundation::{EXCEPTION_BREAKPOINT, NTSTATUS};
+    use windows_sys::Win32::System::Diagnostics::Debug::{EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH};
+    // SAFETY: the system's pointers for this exception.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    if record.ExceptionCode != EXCEPTION_BREAKPOINT as NTSTATUS {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let at = record.ExceptionAddress as usize;
+    let Some(stub) = place_of(at).map(|p| p.int3.load(Acquire)).filter(|&s| s != 0) else {
+        return EXCEPTION_CONTINUE_SEARCH;
+    };
+    // The stub does the instruction (the store through our view of an
+    // aliased page, its lines noted) and jumps to the one after it.
+    context.Rip = stub as u64;
+    count(INT3_RUNS, 1);
+    EXCEPTION_CONTINUE_EXECUTION
 }
 
 /// The place of instruction `at` (taken now if new; `None`: no room near).
@@ -1235,6 +1345,8 @@ struct Ready {
     cave: Option<usize>,
     /// A span of instructions (`super::spans`): `int3` after the jump.
     span: bool,
+    /// An `int3` in place of the jump ([`int3_on`]): one byte.
+    int3: bool,
 }
 
 /// The stub for the instruction at `at`, written; its jump's way.
@@ -1250,7 +1362,12 @@ fn prepare(at: usize, taken: &[usize]) -> Result<Ready, Refusal> {
     } else if let Some(c) = (len >= 2).then(|| cave(at, len, taken)).flatten() {
         (Some(c), c)
     } else if super::spans::on() {
-        return prepare_span(at, &code[..n]);
+        return match prepare_span(at, &code[..n]) {
+            Err(_) if int3_on() && int3_wanted(at) => prepare_int3(at, &old, &insn),
+            r => r,
+        };
+    } else if int3_on() && int3_wanted(at) {
+        return prepare_int3(at, &old, &insn);
     } else {
         return Err(Refusal::Room);
     };
@@ -1262,7 +1379,24 @@ fn prepare(at: usize, taken: &[usize]) -> Result<Ready, Refusal> {
     }
     // SAFETY: room of ours for this stub, not yet reachable.
     unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), place as *mut u8, code.len()) };
-    Ok(Ready { place: None, at, len, old, stub: place, cave, span: false })
+    Ok(Ready { place: None, at, len, old, stub: place, cave, span: false, int3: false })
+}
+
+/// The stub for the instruction at `at`, written, to be reached by an
+/// `int3` ([`int3_on`]) in place of a jump.
+fn prepare_int3(at: usize, old: &[u8; 16], insn: &Insn) -> Result<Ready, Refusal> {
+    let size = stub(old, insn, 0, 0).ok_or(Refusal::Room)?.len();
+    let place = room(at, size).ok_or(Refusal::Room)?;
+    let code = stub(old, insn, place, at + insn.len).ok_or(Refusal::Room)?;
+    if code.len() != size || i32::try_from(place as i64 - (at + insn.len) as i64).is_err() {
+        return Err(Refusal::Room);
+    }
+    // SAFETY: room of ours for this stub, not yet reachable.
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), place as *mut u8, code.len()) };
+    // (A span refused on the way: the place is taken, nothing to keep.)
+    SPAN_WHY.set(0);
+    int3_handler();
+    Ok(Ready { place: None, at, len: 1, old: *old, stub: place, cave: None, span: false, int3: true })
 }
 
 thread_local! {
@@ -1299,7 +1433,7 @@ fn prepare_span(at: usize, code: &[u8]) -> Result<Ready, Refusal> {
     unsafe { std::ptr::copy_nonoverlapping(stub.as_ptr(), place as *mut u8, stub.len()) };
     let mut old = [0u8; 16];
     old[..span.len].copy_from_slice(&code[..span.len]);
-    Ok(Ready { place: None, at, len: span.len, old, stub: place, cave: None, span: true })
+    Ok(Ready { place: None, at, len: span.len, old, stub: place, cave: None, span: true, int3: false })
 }
 
 /// Whether a place may be patched now: no thread's next instruction inside
@@ -1318,6 +1452,9 @@ pub(crate) fn window_ok(at: usize, len: usize, cave: Option<usize>, rips: &[u64]
 /// The jump's bytes at a place, and at its cave.
 fn jumps(r: &Ready) -> ([u8; 16], Option<[u8; 5]>) {
     let mut at = [if r.span { 0xcc } else { 0x90 }; 16];
+    if r.int3 {
+        return ([0xcc; 16], None);
+    }
     let rel32 = |from: usize| ((r.stub as i64 - (from + 5) as i64) as i32).to_le_bytes();
     match r.cave {
         Some(c) => {
@@ -1478,6 +1615,10 @@ fn patch_queued() {
             Ok(mut r) => {
                 taken.extend(r.cave);
                 r.place = Some(p);
+                // Before the byte is written: a thread may take it at once.
+                if r.int3 {
+                    p.int3.store(r.stub, Release);
+                }
                 ready.push(r);
             }
             Err(why) => {
@@ -1497,11 +1638,19 @@ fn patch_queued() {
         let Some(p) = r.place else {
             continue;
         };
+        // Not written: no thread can take an int3 there.
+        if r.int3 && done.is_err() {
+            p.int3.store(0, Release);
+        }
         match done {
             Ok(()) => {
                 p.state.store(DONE, Release);
                 kept.push((r.at, r.old[..r.len].to_vec()));
                 count(PATCHED, 1);
+                if r.int3 {
+                    count(INT3_PLACES, 1);
+                    INT3_ALL.fetch_add(1, Relaxed);
+                }
                 PATCHED_ALL.fetch_add(1, Relaxed);
                 if r.span {
                     count(SPAN_PATCHED, 1);
@@ -1567,6 +1716,12 @@ pub(crate) fn sweep() {
     let Some(t) = tables() else {
         return;
     };
+    // `VICTORY_ARENA_SYNC_SKIP`: nothing told (lines kept from slots given
+    // away are dropped; the slots' own stay set).
+    if super::sync_skipped() {
+        PENDING.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        return;
+    }
     let began = std::time::Instant::now();
     let (mut lines, mut bytes) = (0u64, 0u64);
     let (mut tell_ns, mut views_ns) = (0u64, 0u64);
@@ -2100,7 +2255,9 @@ mod tests {
         assert!(r1.cave.is_none() && r2.cave.is_some());
         assert_eq!(apply(&[r1, r2]), vec![Ok(()), Ok(())]);
         // SAFETY: the functions above.
-        let (g1, g2): (extern "win64" fn(usize, u64), extern "win64" fn(usize, u32)) = unsafe { (std::mem::transmute(f1), std::mem::transmute(f2)) };
+        let g1 = unsafe { std::mem::transmute::<usize, extern "win64" fn(usize, u64)>(f1) };
+        // SAFETY: as above.
+        let g2 = unsafe { std::mem::transmute::<usize, extern "win64" fn(usize, u32)>(f2) };
         g1(m.title + 0x40, 0x1122_3344_5566_7788);
         g2(m.title + 0x1000, 0xdead_beef);
         // SAFETY: our own view.
@@ -2111,6 +2268,45 @@ mod tests {
             assert_eq!(*(f2 as *const u8), 0xeb);
         }
         assert_eq!(lines_of(&m), vec![0x140, 0x1000]);
+    }
+
+    thread_local! {
+        /// Places given an `int3` ([`int3_on`], [`int3_wanted`]), on this
+        /// test's thread only.
+        pub(super) static INT3: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Live: a store too short for a jump, with no padding near, given an
+    /// `int3`; called, its bytes reach the memory through our view and its
+    /// lines are noted, and a call with memory of no arena's is as before.
+    #[test]
+    fn patched_with_an_int3() {
+        INT3.set(true);
+        let m = mem();
+        let page = exec_page();
+        // mov [rcx], edx; ret; then no padding a short jump could reach.
+        let mut code = vec![0x89, 0x11, 0xc3];
+        code.extend([0x90; 300]);
+        let f = page + 0x300;
+        // SAFETY: our own page.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), f as *mut u8, code.len().min(0x500)) };
+        set_delta(&m, true);
+        let r = prepare(f, &[]).unwrap();
+        assert!(r.int3 && r.cave.is_none() && r.len == 1);
+        place(f).unwrap().int3.store(r.stub, Release);
+        assert_eq!(apply(&[r]), vec![Ok(())]);
+        // SAFETY: the function above.
+        let g: extern "win64" fn(usize, u32) = unsafe { std::mem::transmute(f) };
+        g(m.title + 0x2000, 0xcafe_babe);
+        let mut plain = 0u32;
+        g(&mut plain as *mut u32 as usize, 0x1234_5678);
+        // SAFETY: our own view and the function's first byte.
+        unsafe {
+            assert_eq!(*((m.title + 0x2000) as *const u32), 0xcafe_babe);
+            assert_eq!(*(f as *const u8), 0xcc);
+        }
+        assert_eq!(plain, 0x1234_5678);
+        assert_eq!(lines_of(&m), vec![0x2000]);
     }
 
     /// Where the span tests put their function, its unwind data and a cell

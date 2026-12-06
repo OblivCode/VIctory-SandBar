@@ -981,6 +981,11 @@ pub fn title_memory_section_gone(section: usize) {
     }
 }
 
+/// The title's sections now: handle and bytes (`crate::arena::homes`' census).
+pub(crate) fn section_sizes() -> Vec<(usize, u64)> {
+    views().sections.iter().map(|s| (s.0, s.1)).collect()
+}
+
 /// The physical page title address `at` shows: its section and the byte
 /// offset of its 64 KiB page there (`None`: no view of a section there).
 pub(crate) fn page_at(at: usize) -> Option<(usize, u64)> {

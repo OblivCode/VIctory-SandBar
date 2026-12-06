@@ -160,6 +160,9 @@ const PRESET: &str = "VICTORY_MENU_PRESET";
 /// Ray tracing in one row: off, the game's own in shaders (`VICTORY_BVH_BUILDER`), or the
 /// card's ray tracing cores (`VICTORY_HW_RT`); apps\victory\src\play.rs sets the two.
 const RT: &str = "VICTORY_MENU_RT";
+/// The game's write-combined pools whole in the card's memory, in one row
+/// (Series S sizes); appsictory\src\play.rs sets `VICTORY_CARD_WC_POOL` from it.
+const POOLS: &str = "VICTORY_MENU_CARD_POOLS";
 /// The row under PRESETS that picks the page of rows shown ([`page_of`]). Only the menu
 /// reads it: it is never saved, and every start opens on the first page.
 const PAGE: &str = "VICTORY_MENU_PAGE";
@@ -171,7 +174,7 @@ fn page_of(var: &str) -> &'static str {
         "VICTORY_AMBIENT" | "VICTORY_SHADOW_LIFT" | "VICTORY_PROBE_NEUTRAL" | "VICTORY_AMBIENT_SPECULAR"
         | "VICTORY_AMBIENT_AIR" | "VICTORY_WATER_LIGHT" | "VICTORY_LEAVE_OUT" | "VICTORY_PAINTED_EVERY" => "lighting",
         "VICTORY_INPLACE_VIEW" | "VICTORY_VRAM_BUDGET_MB" | "VICTORY_SOFT_VIEWS" | "VICTORY_TEXTURE_NO_WAIT"
-        | "VICTORY_WC_NO_BACK" => "memory",
+        | "VICTORY_WC_NO_BACK" | POOLS => "memory",
         FRAMEGEN | "VICTORY_MENU_FG_TYPE" | "VICTORY_MOVIE_GATE" | MFG | FORCE_MFG => "framegen",
         "VICTORY_ADVISOR" | "VICTORY_FPS_LINE" | "VICTORY_FULLSCREEN" => "display",
         v if v == "VICTORY_PANEL" || v.starts_with("VICTORY_PANEL_") => "stats",
@@ -359,6 +362,8 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_LEAVE_OUT", label: "DECAL DEFRAG AND HEAT HAZE", values: &[("", "RUN"), ("731a39171b568298", "HEAT HAZE LEFT OUT"), ("02384a60fda6f2d0,731a39171b568298", "BOTH LEFT OUT")], live: false },
     Item { var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST", values: ON_UNSET, live: false },
     Item { var: "VICTORY_WC_NO_BACK", label: "SKIP BIG COPY-BACKS", values: ON_UNSET, live: false },
+    // The game's write-combined pools whole in the card's memory (crate::cardpool, Series S).
+    Item { var: POOLS, label: "GAME POOLS IN VIDEO MEMORY (SERIES S)", values: &[("both", "BOTH (HIGH VRAM COST: +3 GB)"), ("a", "A: 1277 MB (+1 GB VRAM)"), ("b", "B: 1795 MB (+1.8 GB VRAM)"), ("none", "NONE")], live: false },
     // The card reads the game's memory where it is, in place of a copy (crate::inplace).
     Item { var: "VICTORY_INPLACE_VIEW", label: "CARD READS GAME MEMORY", values: &[("", "OFF (COPIES)"), ("1", "PART"), ("2", "PART AND BUFFERS")], live: false },
     Item { var: "VICTORY_VRAM_BUDGET_MB", label: "VIDEO MEMORY LIMIT", values: &[("", "AUTO"), ("4096", "4 GB"), ("6144", "6 GB"), ("8192", "8 GB"), ("10240", "10 GB"), ("12288", "12 GB")], live: false },
@@ -452,6 +457,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "ON: THE CARD READS PARTS OF THE GAME MEMORY WHERE THEY",
             "ARE, NOT A COPY. LESS PC MEMORY. MAY BE SLOWER OR NOT",
             "WORK WITH EVERY CARD. OFF: COPIES, AS BEFORE.",
+        ],
+        POOLS => [
+            "THE GAME'S OWN GPU POOLS KEPT IN VIDEO MEMORY, NOT COPIED",
+            "THERE EVERY FRAME. NEEDS 1, 1.8 OR 3 GB MORE. BOTH HAS A",
+            "HIGH VRAM COST: WITH 12 GB OR LESS PICK A, B OR NONE.",
         ],
         "VICTORY_VRAM_BUDGET_MB" => [
             "THE MOST VIDEO MEMORY THE GAME AIMS TO USE. LOWER LEAVES",

@@ -473,7 +473,8 @@ fn asked_wholes() -> &'static [u64] {
     ASKED.get_or_init(|| {
         std::env::var("VICTORY_CARD_WC_POOL")
             .ok()
-            .map(|v| v.split(',').filter_map(|m| m.trim().parse::<u64>().ok()).map(|m| m << 20).collect())
+            // (0: none, so `=0` turns it off over a launcher's default.)
+            .map(|v| v.split(',').filter_map(|m| m.trim().parse::<u64>().ok()).filter(|m| *m != 0).map(|m| m << 20).collect())
             .unwrap_or_default()
     })
 }

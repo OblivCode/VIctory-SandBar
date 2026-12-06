@@ -504,7 +504,7 @@ pub(crate) fn around(runs: &[(usize, usize)], busy: &[(usize, usize)]) -> (Vec<(
 /// other views made read-only, and noted whole while one stays writable).
 /// The rest of the arena is the old path's askings', as before.
 pub(crate) fn submission_began() {
-    if !on() {
+    if !on() || super::sync_skipped() {
         return;
     }
     let (Some(b), Some((lo, hi))) = (BLOCKS.get().and_then(Option::as_ref), super::range()) else {

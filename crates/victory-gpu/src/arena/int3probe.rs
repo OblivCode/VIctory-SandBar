@@ -139,7 +139,7 @@ fn begin(n: usize, begun: &OnceLock<std::time::Instant>) {
         .map(|(a, f)| (f.load(Relaxed) - before.get(&a).copied().unwrap_or(0).min(f.load(Relaxed)), a, f))
         .filter(|t| t.0 > 0)
         .collect();
-    top.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    top.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
     let top: Vec<(usize, &'static AtomicU64)> = top.into_iter().take(n).map(|(_, a, f)| (a, f)).collect();
     if top.is_empty() {
         STATE.store(2, Relaxed);

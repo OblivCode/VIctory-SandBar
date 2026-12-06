@@ -279,10 +279,9 @@ unsafe extern "system" fn on_exception(info: *mut EXCEPTION_POINTERS) -> i32 {
                 // have opened it.)
                 if let Some(map) = SAMPLED.write().unwrap_or_else(|e| e.into_inner()).as_mut()
                     && let Some(e) = map.get_mut(&p)
+                    && was & WRITABLE != 0
                 {
-                    if was & WRITABLE != 0 {
-                        e.1 = was;
-                    }
+                    e.1 = was;
                 }
             }
         }

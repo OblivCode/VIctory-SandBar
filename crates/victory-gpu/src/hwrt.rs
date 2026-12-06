@@ -427,6 +427,21 @@ fn no_evict() -> bool {
     crate::asked_for!("VICTORY_HWRT_NO_EVICT")
 }
 
+/// `VICTORY_HWRT_MARKS_GATED=1` (off by default): a TLAS build's marks of
+/// the BLASes its instances name are copied back and read only while they
+/// can matter: live BLAS memory at 75% of the budget or more, or a BLAS
+/// evicted, wanted or being built again. Under that, no read-back buffer, no
+/// copy and no ages to update for each TLAS build. Nothing is evicted until
+/// the marks have been read for [`BLAS_KEEP_FRAMES`] frames again, so no age
+/// from before the pause picks a victim.
+fn marks_gated() -> bool {
+    crate::asked_for!("VICTORY_HWRT_MARKS_GATED")
+}
+
+/// The frame the marks have been read since ([`marks_gated`]): `u64::MAX`
+/// while they are not.
+static MARKS_SINCE: AtomicU64 = AtomicU64::new(0);
+
 /// `VICTORY_HWRT_EVENTS=1` (diagnostic, off by default): a log line for every
 /// frame with what changed what RT sees since the last: TLAS lookups that
 /// found no host TLAS (an empty one taken: every ray misses), TLAS builds,
@@ -1735,7 +1750,9 @@ const LEASE_SPARE: u64 = 256 << 20;
 /// scratch buffer and one instance buffer served every list. (Idea from
 /// akimfomin/VIctory-NVIDIA-Lab issue #8 (TuxBox #455).)
 struct LeasePool<T> {
-    free: Vec<(u64, T)>,
+    /// Size, piece, when it was given back (ms), whether it was told to be
+    /// the first to leave the card since ([`LeasePool::stale`]).
+    free: Vec<(u64, T, u64, bool)>,
     free_bytes: u64,
 }
 
@@ -1751,10 +1768,29 @@ impl<T> LeasePool<T> {
 
     /// A free piece of size `bucket`, if one was given back.
     fn take(&mut self, bucket: u64) -> Option<T> {
-        let i = self.free.iter().rposition(|(b, _)| *b == bucket)?;
-        let (b, piece) = self.free.swap_remove(i);
+        self.take_told(bucket).map(|(piece, _)| piece)
+    }
+
+    /// [`Self::take`], and whether the piece was told to be the first to
+    /// leave the card ([`Self::stale`]).
+    fn take_told(&mut self, bucket: u64) -> Option<(T, bool)> {
+        let i = self.free.iter().rposition(|(b, ..)| *b == bucket)?;
+        let (b, piece, _, low) = self.free.swap_remove(i);
         self.free_bytes -= b;
-        Some(piece)
+        Some((piece, low))
+    }
+
+    /// The free pieces given back `age` ms or longer before `now` and not
+    /// yet told of: marked as told.
+    fn stale(&mut self, now: u64, age: u64) -> Vec<&T> {
+        self.free
+            .iter_mut()
+            .filter(|(_, _, since, low)| !*low && now.saturating_sub(*since) >= age)
+            .map(|(_, piece, _, low)| {
+                *low = true;
+                &*piece
+            })
+            .collect()
     }
 
     /// `piece` (of size `bucket`) given back; returned when the spare
@@ -1764,7 +1800,7 @@ impl<T> LeasePool<T> {
             return Some(piece);
         }
         self.free_bytes += bucket;
-        self.free.push((bucket, piece));
+        self.free.push((bucket, piece, crate::host::now_ms(), false));
         None
     }
 }
@@ -1782,7 +1818,17 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let Some(buffer) = self.buffer.take() else { return };
         let over = match manager() {
-            Some(mgr) => mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, buffer),
+            Some(mgr) => {
+                let mut leases = mgr.leases.lock().unwrap_or_else(|e| e.into_inner());
+                // `VICTORY_RESIDENCY_LADDER=1`: spare pieces no build took
+                // for 2 s are the first to leave the card when it runs short.
+                if crate::host::residency_ladder() {
+                    for piece in leases.stale(crate::host::now_ms(), 2000) {
+                        crate::cardpool::set_priority(&mgr.device, piece, D3D12_RESIDENCY_PRIORITY_LOW);
+                    }
+                }
+                leases.give(self.bucket, buffer)
+            }
             None => Some(buffer),
         };
         if let Some(buffer) = over {
@@ -3540,9 +3586,14 @@ impl HwRtManager {
     /// ([`LeasePool`]): its buffer and its GPU address.
     fn lease(&self, list: &HostList, bytes: u64) -> Option<(ID3D12Resource, u64)> {
         let bucket = LeasePool::<ID3D12Resource>::bucket(bytes);
-        let spare = self.leases.lock().unwrap_or_else(|e| e.into_inner()).take(bucket);
+        let spare = self.leases.lock().unwrap_or_else(|e| e.into_inner()).take_told(bucket);
         let buffer = match spare {
-            Some(buffer) => buffer,
+            Some((buffer, low)) => {
+                if low {
+                    crate::cardpool::set_priority(&self.device, &buffer, D3D12_RESIDENCY_PRIORITY_HIGH);
+                }
+                buffer
+            }
             None => {
                 let made = create_default_buffer(
                     &self.device,
@@ -3609,6 +3660,25 @@ impl HwRtManager {
         b.0
     }
 
+    /// Whether this TLAS build's marks are copied back and read
+    /// ([`marks_gated`]): always, unless the switch is on.
+    fn marks_read_now(&self, frame: u64) -> bool {
+        if !marks_gated() {
+            return true;
+        }
+        let budget = self.blas_budget_now(frame);
+        let read = LEDGER.alive.load(Ordering::Relaxed) >= budget / 4 * 3 || {
+            let lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+            !lru.evicted.is_empty() || !lru.wanted.is_empty() || !lru.rebuilding.is_empty()
+        };
+        if read {
+            let _ = MARKS_SINCE.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed);
+        } else {
+            MARKS_SINCE.store(u64::MAX, Ordering::Relaxed);
+        }
+        read
+    }
+
     /// Past the BLAS budget, the least recently named BLASes go from the
     /// lookup table, down to [`BLAS_EVICT_DOWN_TO`] percent of it (#3706).
     /// Their memory stays while a TLAS or a list in flight holds it
@@ -3619,6 +3689,18 @@ impl HwRtManager {
             return;
         }
         let budget = self.blas_budget_now(frame);
+        // Every BLAS of the table is counted in the ledger while its memory
+        // lives (and those evicted but still held are too): at or under the
+        // budget there, the table's own sum is as well, without walking it.
+        if LEDGER.alive.load(Ordering::Relaxed) <= budget {
+            return;
+        }
+        if marks_gated() {
+            let since = MARKS_SINCE.load(Ordering::Relaxed);
+            if since == u64::MAX || frame < since.saturating_add(BLAS_KEEP_FRAMES) {
+                return;
+            }
+        }
         let live: Vec<LiveBlas> = {
             let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
             let mut by_buffer: HashMap<usize, LiveBlas> = HashMap::new();
@@ -5715,8 +5797,13 @@ impl HwRtManager {
                 let Some((used_buf, used_va)) = self.lease(list, u64::from(cap) * 4) else {
                     return;
                 };
-                let Some((readback, rb_bucket)) = self.readback(u64::from(cap) * 4) else {
-                    return;
+                let readback = if self.marks_read_now(crate::frame::current()) {
+                    let Some(rb) = self.readback(u64::from(cap) * 4) else {
+                        return;
+                    };
+                    Some(rb)
+                } else {
+                    None
                 };
                 let given: Arc<Mutex<Option<Arc<BlasRefs>>>> = Arc::new(Mutex::new(None));
                 let given_fill = given.clone();
@@ -5749,9 +5836,22 @@ impl HwRtManager {
                     return;
                 };
                 list.keep(&table_buf);
-                let stamp = self.lru.lock().unwrap_or_else(|e| e.into_inner()).submit(crate::frame::current());
-                list.keep(&readback);
-                list.hold(Box::new(Feedback { stamp, cap, readback: Some(readback.clone()), bucket: rb_bucket, table: given }));
+                // (No marks read: stamp 0, which no read-back ever looks for.)
+                let stamp = match &readback {
+                    Some((readback, rb_bucket)) => {
+                        let stamp = self.lru.lock().unwrap_or_else(|e| e.into_inner()).submit(crate::frame::current());
+                        list.keep(readback);
+                        list.hold(Box::new(Feedback {
+                            stamp,
+                            cap,
+                            readback: Some(readback.clone()),
+                            bucket: *rb_bucket,
+                            table: given,
+                        }));
+                        stamp
+                    }
+                    None => 0,
+                };
 
                 let stats_buf = {
                     let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -5793,20 +5893,24 @@ impl HwRtManager {
                     list4.SetComputeRootUnorderedAccessView(4, stats_buf.GetGPUVirtualAddress());
                     list4.SetComputeRootUnorderedAccessView(5, used_va);
                     list4.Dispatch(n.div_ceil(64), 1, 1);
-                    list4.ResourceBarrier(&[
-                        inst_to_read,
-                        crate::host::transition(
+                    if let Some((readback, _)) = &readback {
+                        list4.ResourceBarrier(&[
+                            inst_to_read,
+                            crate::host::transition(
+                                &used_buf,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            ),
+                        ]);
+                        list4.CopyBufferRegion(readback, 0, &used_buf, 0, u64::from(cap) * 4);
+                        list4.ResourceBarrier(&[crate::host::transition(
                             &used_buf,
-                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        ),
-                    ]);
-                    list4.CopyBufferRegion(&readback, 0, &used_buf, 0, u64::from(cap) * 4);
-                    list4.ResourceBarrier(&[crate::host::transition(
-                        &used_buf,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    )]);
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )]);
+                    } else {
+                        list4.ResourceBarrier(&[inst_to_read]);
+                    }
                     host_inst_va = dst_inst_buf.GetGPUVirtualAddress();
                 }
                 *bound = true;

@@ -92,7 +92,7 @@ pub(crate) fn on() -> bool {
 
 /// Whether homes are given back when the card's memory runs short
 /// (`VICTORY_HOMES_EVICT=1`, with `VICTORY_PAGES_ON_CARD=1`).
-fn budget_on() -> bool {
+pub(super) fn budget_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = super::homes::asked() && crate::asked_for!("VICTORY_HOMES_EVICT");
@@ -276,8 +276,9 @@ fn wanted(budget: u64, in_use: u64, free: u64, margin: u64, most: u64) -> usize 
 /// queue (`super::mirror`'s `map_pending`), `fence` being the host fence's
 /// last value signalled: homes held long enough are free; every [`EVERY`]
 /// frames, homes are given back if the card's memory is short. The tiles to
-/// map to nothing now.
-pub(super) fn tick(fence: u64) -> Vec<u32> {
+/// map to nothing now, and of them those to give a home again at once, after
+/// that (`VICTORY_HOMES_DRAIN`'s moves).
+pub(super) fn tick(fence: u64) -> super::homes::GivenBack {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let frame = crate::frame::current();
     super::homes::free_held();
@@ -288,6 +289,7 @@ pub(super) fn tick(fence: u64) -> Vec<u32> {
         super::mirror::unshown_again(&kept);
     }
     let mut unbound = 0;
+    let mut drain = 0;
     if (budget_on() || unbound_on()) && frame >= NEXT.load(Relaxed) {
         NEXT.store(frame + EVERY, Relaxed);
         if budget_on() {
@@ -295,22 +297,31 @@ pub(super) fn tick(fence: u64) -> Vec<u32> {
             if let Some((budget, in_use)) = memory {
                 want = wanted(budget, in_use, super::homes::spare_bytes(), margin(), most());
             }
+            // `VICTORY_HOMES_DRAIN=1`: sparse heaps emptied while the card
+            // is short, and drained no more once it is not.
+            if super::homes::drain_on() {
+                if want != 0 {
+                    drain = super::homes::drain_most();
+                } else {
+                    super::homes::drain_stop();
+                }
+            }
         }
         if unbound_on() {
             unbound = unbound_frames();
         }
     }
     let started = std::time::Instant::now();
-    let nulls = super::homes::give_back(want, frames(), fence, unbound);
+    let given = super::homes::give_back(want, frames(), fence, unbound, drain);
     if want != 0 || unbound != 0 {
         counted(PASS_US, started.elapsed().as_micros() as u64);
         counted(PASSES, 1);
     }
-    counted(NULLED, nulls.len() as u64);
+    counted(NULLED, given.nulls.len() as u64);
     if stats_on() {
         line(memory);
     }
-    nulls
+    given
 }
 
 /// `VICTORY_HOMES_EVICT_STATS=1`: every 5 s, a frame's worth.
