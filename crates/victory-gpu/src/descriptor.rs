@@ -1000,10 +1000,10 @@ pub(crate) fn sync_line(frames: f64) {
             sync_jobs().0
         );
     }
-    if pages == 0 && looked == 0 {
+    if pages == 0 && looked == 0 && short == 0 {
         return;
     }
-    if sync_in_place() && pages > 0 {
+    if sync_in_place() && (pages > 0 || short > 0) {
         tracing::info!(
             "the heaps' records read where they are (VICTORY_SYNC_IN_PLACE=1): {:.1} pages per frame, {short} of them not all \
              there since the last line",

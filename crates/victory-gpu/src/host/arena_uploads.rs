@@ -158,11 +158,11 @@ pub(super) fn send(host: &Host, first: &HostList, fence: u64) -> Option<ID3D12Co
     let mut copies: Vec<Copy> = Vec::new();
     let mut sent_ranges: Vec<(usize, usize)> = Vec::with_capacity(batch.ranges.len() + batch.direct_scatters.len());
     let mut retry: Vec<(usize, usize)> = Vec::new();
-    let mut per_win_pairs: Vec<Vec<[u32; 2]>> = (0..batch.windows.len()).map(|_| Vec::new()).collect();
+    let mut per_win_direct_pairs: Vec<Vec<[u32; 2]>> = (0..batch.windows.len()).map(|_| Vec::new()).collect();
+    let mut per_win_dirty_pairs: Vec<Vec<[u32; 2]>> = (0..batch.windows.len()).map(|_| Vec::new()).collect();
     let mut per_win_ranges: Vec<Vec<(usize, usize)>> = (0..batch.windows.len()).map(|_| Vec::new()).collect();
     let mut per_win_base: Vec<Option<usize>> = vec![None; batch.windows.len()];
     let mut per_win_direct_blocks: Vec<Vec<(usize, usize)>> = (0..batch.windows.len()).map(|_| Vec::new()).collect();
-    let mut per_win_direct_count: Vec<usize> = vec![0; batch.windows.len()];
     let mut bytes = 0u64;
     let mut tmp = [0u32; SCATTER_MAX_LEN / 4];
 
@@ -170,14 +170,11 @@ pub(super) fn send(host: &Host, first: &HostList, fence: u64) -> Option<ID3D12Co
         for (win_idx, base_addr, mut pairs, blocks) in batch.direct_scatters {
             per_win_base[win_idx] = Some(base_addr);
             per_win_direct_blocks[win_idx].extend(blocks);
-            if per_win_pairs[win_idx].is_empty() {
-                per_win_pairs[win_idx] = pairs;
+            if per_win_direct_pairs[win_idx].is_empty() {
+                per_win_direct_pairs[win_idx] = pairs;
             } else {
-                per_win_pairs[win_idx].append(&mut pairs);
+                per_win_direct_pairs[win_idx].append(&mut pairs);
             }
-        }
-        for (win_idx, pairs) in per_win_pairs.iter().enumerate() {
-            per_win_direct_count[win_idx] = pairs.len();
         }
     } else {
         // Fallback when compute scatter failed to compile: emit CopyBufferRegion runs from pre-read words.
@@ -221,7 +218,7 @@ pub(super) fn send(host: &Host, first: &HostList, fence: u64) -> Option<ID3D12Co
         {
             let words = len / 4;
             crate::host::copy_mapped(tmp.as_mut_ptr().cast(), at as *const u8, len, false);
-            let pairs = &mut per_win_pairs[win_idx];
+            let pairs = &mut per_win_dirty_pairs[win_idx];
             let base_off = offset as u32;
             for (k, &w) in tmp[..words].iter().enumerate() {
                 pairs.push([base_off + (k as u32) * 4, w]);
@@ -249,56 +246,65 @@ pub(super) fn send(host: &Host, first: &HostList, fence: u64) -> Option<ID3D12Co
         }
     }
 
-    let mut scatters: Vec<ScatterJob> = Vec::new();
+    let mut direct_scatters: Vec<ScatterJob> = Vec::new();
+    let mut dirty_scatters: Vec<ScatterJob> = Vec::new();
     let mut sent_direct_wins: Vec<usize> = Vec::new();
     let mut direct_card_blocks: Vec<(usize, usize)> = Vec::new();
-    for win_idx in 0..per_win_pairs.len() {
-        let pairs = &per_win_pairs[win_idx];
-        if pairs.is_empty() {
+    for win_idx in 0..batch.windows.len() {
+        let direct_pairs = &per_win_direct_pairs[win_idx];
+        let dirty_pairs = &per_win_dirty_pairs[win_idx];
+        if direct_pairs.is_empty() && dirty_pairs.is_empty() {
             continue;
         }
-        let mut win_jobs: Vec<ScatterJob> = Vec::new();
+        let mut win_direct: Vec<ScatterJob> = Vec::new();
+        let mut win_dirty: Vec<ScatterJob> = Vec::new();
         let mut ok = true;
-        for chunk in pairs.chunks(SCATTER_MAX_PAIRS) {
-            let pair_bytes = (chunk.len() * 8) as u64;
-            let Some((_, src_gpu, _, data)) = first.scratch_alloc(pair_bytes, false) else {
-                ok = false;
+        for (pairs, out) in [(direct_pairs, &mut win_direct), (dirty_pairs, &mut win_dirty)] {
+            for chunk in pairs.chunks(SCATTER_MAX_PAIRS) {
+                let pair_bytes = (chunk.len() * 8) as u64;
+                let Some((_, src_gpu, _, data)) = first.scratch_alloc(pair_bytes, false) else {
+                    ok = false;
+                    break;
+                };
+                // SAFETY: `data` points to `pair_bytes` bytes of upload scratch memory; `chunk` is `[u32; 2]` (8 bytes each).
+                unsafe { std::ptr::copy_nonoverlapping(chunk.as_ptr().cast::<u8>(), data, pair_bytes as usize) };
+                out.push(ScatterJob { win_idx, src_gpu, count: chunk.len() as u32 });
+            }
+            if !ok {
                 break;
-            };
-            // SAFETY: `data` points to `pair_bytes` bytes of upload scratch memory; `chunk` is `[u32; 2]` (8 bytes each).
-            unsafe { std::ptr::copy_nonoverlapping(chunk.as_ptr().cast::<u8>(), data, pair_bytes as usize) };
-            win_jobs.push(ScatterJob { win_idx, src_gpu, count: chunk.len() as u32 });
+            }
         }
         if !ok {
             retry.extend(&per_win_ranges[win_idx]);
             if let Some(base_addr) = per_win_base[win_idx] {
-                push_pair_ranges(&mut retry, base_addr, &pairs[..per_win_direct_count[win_idx]]);
+                push_pair_ranges(&mut retry, base_addr, direct_pairs);
             }
             continue;
         }
-        bytes += (pairs.len() * 4) as u64;
+        bytes += ((direct_pairs.len() + dirty_pairs.len()) * 4) as u64;
         sent_ranges.extend(&per_win_ranges[win_idx]);
-        if per_win_direct_count[win_idx] != 0 {
+        if !direct_pairs.is_empty() {
             sent_direct_wins.push(win_idx);
             direct_card_blocks.extend(&per_win_direct_blocks[win_idx]);
         }
-        scatters.extend(win_jobs);
+        direct_scatters.extend(win_direct);
+        dirty_scatters.extend(win_dirty);
     }
 
     if !retry.is_empty() {
         crate::arena::mirror::again(&retry);
     }
 
-    let ops = (copies.len() + scatters.len()) as u64;
+    let ops = (copies.len() + direct_scatters.len() + dirty_scatters.len()) as u64;
     crate::arena::mirror::sent(ops, bytes, started.elapsed().as_micros() as u64);
-    if copies.is_empty() && scatters.is_empty() {
+    if copies.is_empty() && direct_scatters.is_empty() && dirty_scatters.is_empty() {
         return None;
     }
-    let Some(list) = record(host, &batch.windows, &copies, &scatters, pass) else {
+    let Some(list) = record(host, &batch.windows, &direct_scatters, &copies, &dirty_scatters, pass) else {
         // Not sent after all: at the next submission (only exact dwords for coherent blocks).
         for win_idx in sent_direct_wins {
             if let Some(base_addr) = per_win_base[win_idx] {
-                push_pair_ranges(&mut sent_ranges, base_addr, &per_win_pairs[win_idx][..per_win_direct_count[win_idx]]);
+                push_pair_ranges(&mut sent_ranges, base_addr, &per_win_direct_pairs[win_idx]);
             }
         }
         crate::arena::mirror::again(&sent_ranges);
@@ -324,11 +330,36 @@ pub(super) fn send(host: &Host, first: &HostList, fence: u64) -> Option<ID3D12Co
 /// Records `copies` and compute `scatters` into a list of ours: each mirror
 /// window buffer starts in `COMMON`, ends in `COMMON`, and is retired behind
 /// the submission now being prepared.
+unsafe fn dispatch_scatters(
+    list: &ID3D12GraphicsCommandList,
+    windows: &[(ID3D12Resource, u64)],
+    pass: &Pass,
+    jobs: &[ScatterJob],
+) {
+    unsafe {
+        list.SetComputeRootSignature(&pass.root);
+        list.SetPipelineState(&pass.pso);
+        for job in jobs {
+            list.SetComputeRootShaderResourceView(1, job.src_gpu);
+            list.SetComputeRootUnorderedAccessView(2, windows[job.win_idx].1);
+            let mut first = 0u32;
+            while first < job.count {
+                let groups = (job.count - first).div_ceil(64).min(65535);
+                let constants = [first, job.count];
+                list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                list.Dispatch(groups, 1, 1);
+                first = first.saturating_add(groups * 64);
+            }
+        }
+    }
+}
+
 fn record(
     host: &Host,
     windows: &[(ID3D12Resource, u64)],
+    direct_scatters: &[ScatterJob],
     copies: &[Copy],
-    scatters: &[ScatterJob],
+    dirty_scatters: &[ScatterJob],
     pass: Option<&Pass>,
 ) -> Option<ID3D12CommandList> {
     let taken = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -362,49 +393,66 @@ fn record(
     let recorded = unsafe {
         copier.allocator.Reset().map_err(|e| ("ID3D12CommandAllocator::Reset", e)).and_then(|()| {
             copier.list.Reset(&copier.allocator, None).map_err(|e| ("ID3D12GraphicsCommandList::Reset", e))?;
-            let mut has_copy = vec![false; windows.len()];
-            let mut has_scatter = vec![false; windows.len()];
-            for (from, at, win_idx, to, len) in copies {
-                copier.list.CopyBufferRegion(&windows[*win_idx].0, *to, from, *at, *len);
-                has_copy[*win_idx] = true;
-            }
-            if !scatters.is_empty()
+            // Apply sweep-time direct scatters before send-time copies and dirty scatters
+            // so a newer write in the same submission always wins.
+            let mut state = vec![D3D12_RESOURCE_STATE_COMMON; windows.len()];
+            if !direct_scatters.is_empty()
                 && let Some(pass) = pass
             {
-                let mut to_uav: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(scatters.len());
-                for job in scatters {
-                    if !has_scatter[job.win_idx] {
-                        has_scatter[job.win_idx] = true;
-                        let before = if has_copy[job.win_idx] {
-                            D3D12_RESOURCE_STATE_COPY_DEST
+                let mut to_uav: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(direct_scatters.len());
+                for job in direct_scatters {
+                    if state[job.win_idx] != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+                        to_uav.push(transition(&windows[job.win_idx].0, state[job.win_idx], D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                        state[job.win_idx] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                    }
+                }
+                if !to_uav.is_empty() {
+                    crate::barstat::rb(&copier.list, &to_uav);
+                }
+                dispatch_scatters(&copier.list, windows, pass, direct_scatters);
+            }
+            if !copies.is_empty() {
+                let mut to_copy: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+                for &(_, _, win_idx, _, _) in copies {
+                    if state[win_idx] == D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+                        to_copy.push(transition(&windows[win_idx].0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST));
+                        state[win_idx] = D3D12_RESOURCE_STATE_COPY_DEST;
+                    } else if state[win_idx] == D3D12_RESOURCE_STATE_COMMON {
+                        state[win_idx] = D3D12_RESOURCE_STATE_COPY_DEST;
+                    }
+                }
+                if !to_copy.is_empty() {
+                    crate::barstat::rb(&copier.list, &to_copy);
+                }
+                for (from, at, win_idx, to, len) in copies {
+                    copier.list.CopyBufferRegion(&windows[*win_idx].0, *to, from, *at, *len);
+                }
+            }
+            if !dirty_scatters.is_empty()
+                && let Some(pass) = pass
+            {
+                let mut synced = vec![false; windows.len()];
+                let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(dirty_scatters.len());
+                for job in dirty_scatters {
+                    if !synced[job.win_idx] {
+                        synced[job.win_idx] = true;
+                        if state[job.win_idx] == D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+                            barriers.push(uav_barrier(&windows[job.win_idx].0));
                         } else {
-                            D3D12_RESOURCE_STATE_COMMON
-                        };
-                        to_uav.push(transition(&windows[job.win_idx].0, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                            barriers.push(transition(&windows[job.win_idx].0, state[job.win_idx], D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                            state[job.win_idx] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                        }
                     }
                 }
-                crate::barstat::rb(&copier.list, &to_uav);
-                copier.list.SetComputeRootSignature(&pass.root);
-                copier.list.SetPipelineState(&pass.pso);
-                for job in scatters {
-                    copier.list.SetComputeRootShaderResourceView(1, job.src_gpu);
-                    copier.list.SetComputeRootUnorderedAccessView(2, windows[job.win_idx].1);
-                    let mut first = 0u32;
-                    while first < job.count {
-                        let groups = (job.count - first).div_ceil(64).min(65535);
-                        let constants = [first, job.count];
-                        copier.list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
-                        copier.list.Dispatch(groups, 1, 1);
-                        first = first.saturating_add(groups * 64);
-                    }
+                if !barriers.is_empty() {
+                    crate::barstat::rb(&copier.list, &barriers);
                 }
+                dispatch_scatters(&copier.list, windows, pass, dirty_scatters);
             }
             let mut back: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(windows.len());
             for (i, (win, _)) in windows.iter().enumerate() {
-                if has_scatter[i] {
-                    back.push(transition(win, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON));
-                } else if has_copy[i] {
-                    back.push(transition(win, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON));
+                if state[i] != D3D12_RESOURCE_STATE_COMMON {
+                    back.push(transition(win, state[i], D3D12_RESOURCE_STATE_COMMON));
                 }
             }
             if !back.is_empty() {
@@ -414,7 +462,7 @@ fn record(
         })
     };
     if let Err((call, e)) = recorded {
-        tracing::error!(%e, call, copies = copies.len(), scatters = scatters.len(), "arena mirror: its copies' list did not record; they wait for the next submission");
+        tracing::error!(%e, call, copies = copies.len(), scatters = direct_scatters.len() + dirty_scatters.len(), "arena mirror: its copies' list did not record; they wait for the next submission");
         // (Not given back: it may be left open.)
         return None;
     }
