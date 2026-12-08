@@ -30,7 +30,19 @@
 //! noted them ([`check`]).
 #![cfg(windows)]
 
+pub(crate) mod evict;
+pub(crate) mod homes;
+pub(crate) mod hooks;
+pub(crate) mod int3probe;
+pub(crate) mod lines;
 pub(crate) mod mirror;
+pub(crate) mod pagecensus;
+pub(crate) mod probe;
+pub(crate) mod remapcost;
+pub(crate) mod remaps;
+pub(crate) mod sitecache;
+pub(crate) mod spans;
+pub(crate) mod titleviews;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -50,13 +62,14 @@ static END: AtomicUsize = AtomicUsize::new(0);
 static NOTED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the arena is uploaded on write (`VICTORY_ARENA_UPLOAD=1`, or
-/// the check below, or the mirror, which is driven by the same notices).
+/// the check below, or the mirror, which is driven by the same notices, or
+/// the no-access probe, which needs the arena out of the guards: `probe`).
 /// Read once: the arena is taken from the guards when it is reserved, for
 /// the rest of the run.
 pub(crate) fn upload_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        ["VICTORY_ARENA_UPLOAD", "VICTORY_ARENA_UPLOAD_CHECK", "VICTORY_ARENA_MIRROR"]
+        ["VICTORY_ARENA_UPLOAD", "VICTORY_ARENA_UPLOAD_CHECK", "VICTORY_ARENA_MIRROR", "VICTORY_ARENA_NOACCESS_PROBE"]
             .iter()
             .any(|name| std::env::var_os(name).is_some_and(|v| v == "1"))
     })
@@ -74,6 +87,8 @@ pub(crate) fn check_on() -> bool {
 /// here on.
 pub fn arena_reserved(at: usize, len: usize, protect: u32) {
     crate::rtcard::stale::placeholder(at, len, protect);
+    remaps::reserved(at, len, protect);
+    probe::placeholder(at, len);
     if !upload_on() || len < SMALLEST || at == 0 {
         return;
     }
@@ -122,6 +137,10 @@ pub fn arena_reserved(at: usize, len: usize, protect: u32) {
         check = check_on(),
         "arena upload-on-write: the arena is neither guarded nor write-watched; the copies over it take what its writers tell (VICTORY_ARENA_UPLOAD=1)"
     );
+    // `VICTORY_ARENA_NOACCESS_PROBE=1`: its pages no-access from now on.
+    if !probe::page_pool_asked() {
+        probe::start(at, len);
+    }
 }
 
 /// Whether the arena upload-on-write took (from the guards, `watch::own`)
@@ -193,14 +212,141 @@ pub(crate) fn wrote(at: usize, len: usize) {
     wrote_by(at, len, std::panic::Location::caller());
 }
 
+/// [`wrote`] of the arena hooks' runs in one 64 KiB page at `page` (byte
+/// offsets `[a, b)` in it, in order; `VICTORY_ARENA_HOOK_BATCH=1`): the
+/// runs go into the page's home exactly ([`homes::copy_runs_in`]), and the
+/// notices that follow (the mirror's marks, the card pools', the journal's)
+/// once, for the range from the first run's start to the last one's end. The
+/// same as a [`wrote`] a run, but one look and one lock a page instead of a
+/// pass through every notice a run; a notice wider than the bytes written
+/// (within the page) at most.
+#[track_caller]
+pub(crate) fn wrote_runs(page: usize, runs: &[(usize, usize)]) {
+    let (Some(&(first, _)), Some(&(_, end))) = (runs.first(), runs.last()) else {
+        return;
+    };
+    let mut t = std::time::Instant::now();
+    let mut lap = |i: usize| {
+        let now = std::time::Instant::now();
+        RUNS_NS[i].fetch_add((now - t).as_nanos() as u64, Ordering::Relaxed);
+        t = now;
+    };
+    if mirror::pages() && !REMAP.get() && !homes::homes_have_it() {
+        homes::copy_runs_in(page, runs);
+    }
+    lap(0);
+    let (at, len) = (page + first, end - first);
+    mirror::wrote(at, len);
+    lap(1);
+    crate::cardpool::card_written(at as u64, len as u64);
+    lap(2);
+    crate::heapclass::written(at as u64, len as u64);
+    lap(3);
+    let Some((at, len)) = part(at, len) else {
+        return;
+    };
+    NOTED.fetch_add(len as u64, Ordering::Relaxed);
+    if check_on() {
+        last_noted(at, len, std::panic::Location::caller());
+    }
+    let deferred = OWNER_LATER.with_borrow_mut(|later| later.as_mut().map(|l| l.push((at, len))).is_some());
+    if !deferred {
+        crate::watch::owner_wrote(at, len);
+    }
+    lap(4);
+}
+
+thread_local! {
+    /// [`owner_later`]: the journal's notices of [`wrote_runs`] kept, to be
+    /// made under one hold of it.
+    static OWNER_LATER: std::cell::RefCell<Option<Vec<(usize, usize)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f`, with the journal's notices of [`wrote_runs`] on this thread
+/// made after it at once (`crate::watch::owner_wrote_many`).
+pub(crate) fn owner_later(f: impl FnOnce()) {
+    OWNER_LATER.with_borrow_mut(|later| *later = Some(Vec::new()));
+    f();
+    let ranges = OWNER_LATER.with_borrow_mut(Option::take).unwrap_or_default();
+    crate::watch::owner_wrote_many(&ranges);
+}
+
+/// [`wrote_runs`]' time by part (ns): the homes' copies, the mirror's marks,
+/// the card pools', the heap classes', the journal's.
+pub(crate) static RUNS_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Whether the hooks' runs are told a page at a time ([`wrote_runs`];
+/// `VICTORY_ARENA_HOOK_BATCH=1`, off by default).
+pub(crate) fn hook_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ARENA_HOOK_BATCH") || crate::switch::on("VICTORY_ARENA_HOOK_WIDE"))
+}
+
+/// [`wrote`] for a remap: the title shows other pages at `[at, at + len)`.
+/// Nothing was written to those pages; with the pages at home on the card
+/// (`homes`) their homes keep what they hold (what the card wrote there
+/// included), and only the copies by address take the remap as written.
+#[track_caller]
+pub(crate) fn remapped(at: usize, len: usize) {
+    wrote_not_homes(at, len);
+}
+
+/// [`wrote`] of bytes the pages' homes on the card have already (`homes`):
+/// a remap, which writes nothing, or a write told again at another view of
+/// the same pages, or DirectStorage's page writes, which `xmem` copies into
+/// the homes by page.
+#[track_caller]
+pub(crate) fn wrote_not_homes(at: usize, len: usize) {
+    REMAP.set(true);
+    wrote_by(at, len, std::panic::Location::caller());
+    REMAP.set(false);
+}
+
+/// `VICTORY_ARENA_SYNC_SKIP=1` (off by default; a measurement, and with
+/// `VICTORY_AB` naming it on and off while the title runs): the arena's
+/// synchronizing at a submission is left out, to see what all of it costs
+/// the frame. The hooks' lines are not told ([`hooks::sweep`]), the title's
+/// other views are not made read-only again and no due block is noted
+/// (`mirror::sweep`, `lines::submission_began`), so their guard faults end
+/// too. What the title stores through those views then reaches the card only
+/// where a stub puts it there itself (`VICTORY_ARENA_HOOK_DIRECT`): the
+/// picture may be stale. The writers' own notices, the tile mappings and the
+/// pool's part go on as before.
+pub(crate) fn sync_skipped() -> bool {
+    crate::asked_for!("VICTORY_ARENA_SYNC_SKIP")
+}
+
+/// Runs `f` with the homes left out of this thread's [`wrote`]s and
+/// [`wrote_runs`]: the hooks' stubs put those bytes there already
+/// (`VICTORY_ARENA_HOOK_DIRECT`).
+pub(crate) fn homes_had_it(f: impl FnOnce()) {
+    let was = REMAP.replace(true);
+    f();
+    REMAP.set(was);
+}
+
+thread_local! {
+    /// Whether this thread's [`wrote_by`] is for a remap ([`remapped`]).
+    static REMAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// [`wrote`], told by the code at `by` (for the check's notes, [`Last`]).
 fn wrote_by(at: usize, len: usize, by: &'static std::panic::Location<'static>) {
+    // With the pages at home on the card: what a writer wrote goes into the
+    // homes of the pages there too (a remap writes nothing; a DirectStorage
+    // write with `VICTORY_ARENA_DIRECT_WRITES=1` puts its bytes there
+    // itself, `homes::direct_plain`).
+    if mirror::pages() && !REMAP.get() && !homes::homes_have_it() {
+        homes::copy_in(at, len, by);
+    }
     // The mirror's bytes to send, first: a texture that sees the count
     // raised below then finds them among the ones its submission sends
     // (`mirror`'s notes).
     mirror::wrote(at, len);
     // (Every channel comes through here: the card's memory's notices too.)
     crate::cardpool::card_written(at as u64, len as u64);
+    // And the copies armed for what the title declared GPU-only there.
+    crate::heapclass::written(at as u64, len as u64);
     let Some((at, len)) = part(at, len) else {
         return;
     };

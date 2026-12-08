@@ -160,6 +160,9 @@ const PRESET: &str = "VICTORY_MENU_PRESET";
 /// Ray tracing in one row: off, the game's own in shaders (`VICTORY_BVH_BUILDER`), or the
 /// card's ray tracing cores (`VICTORY_HW_RT`); apps\victory\src\play.rs sets the two.
 const RT: &str = "VICTORY_MENU_RT";
+/// The game's write-combined pools whole in the card's memory, in one row
+/// (Series S sizes); appsictory\src\play.rs sets `VICTORY_CARD_WC_POOL` from it.
+const POOLS: &str = "VICTORY_MENU_CARD_POOLS";
 /// The row under PRESETS that picks the page of rows shown ([`page_of`]). Only the menu
 /// reads it: it is never saved, and every start opens on the first page.
 const PAGE: &str = "VICTORY_MENU_PAGE";
@@ -171,7 +174,7 @@ fn page_of(var: &str) -> &'static str {
         "VICTORY_AMBIENT" | "VICTORY_SHADOW_LIFT" | "VICTORY_PROBE_NEUTRAL" | "VICTORY_AMBIENT_SPECULAR"
         | "VICTORY_AMBIENT_AIR" | "VICTORY_WATER_LIGHT" | "VICTORY_LEAVE_OUT" | "VICTORY_PAINTED_EVERY" => "lighting",
         "VICTORY_INPLACE_VIEW" | "VICTORY_VRAM_BUDGET_MB" | "VICTORY_SOFT_VIEWS" | "VICTORY_TEXTURE_NO_WAIT"
-        | "VICTORY_WC_NO_BACK" => "memory",
+        | "VICTORY_WC_NO_BACK" | POOLS => "memory",
         FRAMEGEN | "VICTORY_MENU_FG_TYPE" | "VICTORY_MOVIE_GATE" | MFG | FORCE_MFG => "framegen",
         "VICTORY_ADVISOR" | "VICTORY_FPS_LINE" | "VICTORY_FULLSCREEN" => "display",
         v if v == "VICTORY_PANEL" || v.starts_with("VICTORY_PANEL_") => "stats",
@@ -359,6 +362,8 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_LEAVE_OUT", label: "DECAL DEFRAG AND HEAT HAZE", values: &[("", "RUN"), ("731a39171b568298", "HEAT HAZE LEFT OUT"), ("02384a60fda6f2d0,731a39171b568298", "BOTH LEFT OUT")], live: false },
     Item { var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST", values: ON_UNSET, live: false },
     Item { var: "VICTORY_WC_NO_BACK", label: "SKIP BIG COPY-BACKS", values: ON_UNSET, live: false },
+    // The game's write-combined pools whole in the card's memory (crate::cardpool, Series S).
+    Item { var: POOLS, label: "GAME POOLS IN VIDEO MEMORY (SERIES S)", values: &[("both", "BOTH (HIGH VRAM COST: +3 GB)"), ("a", "A: 1277 MB (+1 GB VRAM)"), ("b", "B: 1795 MB (+1.8 GB VRAM)"), ("none", "NONE")], live: false },
     // The card reads the game's memory where it is, in place of a copy (crate::inplace).
     Item { var: "VICTORY_INPLACE_VIEW", label: "CARD READS GAME MEMORY", values: &[("", "OFF (COPIES)"), ("1", "PART"), ("2", "PART AND BUFFERS")], live: false },
     Item { var: "VICTORY_VRAM_BUDGET_MB", label: "VIDEO MEMORY LIMIT", values: &[("", "AUTO"), ("4096", "4 GB"), ("6144", "6 GB"), ("8192", "8 GB"), ("10240", "10 GB"), ("12288", "12 GB")], live: false },
@@ -380,6 +385,13 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_THIN", label: "THIN LISTS", values: ON_UNSET, live: false },
     Item { var: "VICTORY_JOIN_PARTS", label: "JOIN PARTS", values: &[("8", "8"), ("", "1 (OFF)")], live: false },
     Item { var: "VICTORY_ASYNC_SUBMIT", label: "ASYNC SUBMIT (FRAME GEN WITHOUT THIN)", values: UNSET_ON, live: false },
+    // The ray-tracing experiments, flipped while looking at a reflection (`VICTORY_HWRT_LIVE=1`,
+    // crate::rtlive): the shaders read them each frame.
+    Item { var: "VICTORY_RTLIVE_MIN_T", label: "RT MIN T", values: UNSET_ON, live: true },
+    Item { var: "VICTORY_RTLIVE_SYNTH_UP", label: "RT SYNTH UP", values: UNSET_ON, live: true },
+    Item { var: "VICTORY_RTLIVE_SCRUB_IMAGES", label: "SCRUB IMAGES", values: UNSET_ON, live: true },
+    Item { var: "VICTORY_RTLIVE_SCRUB_BUFFERS", label: "SCRUB BUFFERS", values: UNSET_ON, live: true },
+    Item { var: "VICTORY_RTLIVE_INF_CLAMP", label: "INF CLAMP", values: UNSET_ON, live: true },
 ];
 /// What the highlighted line does, in the three lines under the list (the more particular
 /// notes, such as [`ABOUT_NO_DLSS`], go first). Every setting has one
@@ -445,6 +457,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "ON: THE CARD READS PARTS OF THE GAME MEMORY WHERE THEY",
             "ARE, NOT A COPY. LESS PC MEMORY. MAY BE SLOWER OR NOT",
             "WORK WITH EVERY CARD. OFF: COPIES, AS BEFORE.",
+        ],
+        POOLS => [
+            "THE GAME'S OWN GPU POOLS KEPT IN VIDEO MEMORY, NOT COPIED",
+            "THERE EVERY FRAME. NEEDS 1, 1.8 OR 3 GB MORE. BOTH HAS A",
+            "HIGH VRAM COST: WITH 12 GB OR LESS PICK A, B OR NONE.",
         ],
         "VICTORY_VRAM_BUDGET_MB" => [
             "THE MOST VIDEO MEMORY THE GAME AIMS TO USE. LOWER LEAVES",
@@ -520,6 +537,31 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "ENTER OPENS THE LIST OF ACTIONS AND THEIR KEYS, TO PUT",
             "ANOTHER KEY OR MOUSE BUTTON ON ONE. NEEDS MOUSE AND",
             "KEYBOARD ON.",
+        ],
+        "VICTORY_RTLIVE_MIN_T" => [
+            "HARDWARE RT: A RAY'S NEAREST-HIT DISTANCE KEPT ONLY IF",
+            "NEARER THAN ITS FINAL HIT (DARNER). NEEDS",
+            "VICTORY_HWRT_LIVE=1 AT THE START; CHANGES AT ONCE.",
+        ],
+        "VICTORY_RTLIVE_SYNTH_UP" => [
+            "HARDWARE RT: A HIT TRIANGLE'S MADE-UP NORMAL POINTS UP",
+            "INSTEAD OF AT THE RAY (A TEST). NEEDS",
+            "VICTORY_HWRT_LIVE=1 AT THE START; CHANGES AT ONCE.",
+        ],
+        "VICTORY_RTLIVE_SCRUB_IMAGES" => [
+            "NAN AND INFINITE COLOURS AND IMAGE WRITES BECOME 0",
+            "(AS VICTORY_NAN_SCRUB). NEEDS VICTORY_HWRT_LIVE=1",
+            "AT THE START; CHANGES AT ONCE.",
+        ],
+        "VICTORY_RTLIVE_SCRUB_BUFFERS" => [
+            "NAN AND INFINITE FLOATS WRITTEN TO BUFFERS BECOME 0.",
+            "NEEDS VICTORY_HWRT_LIVE=1 AT THE START; CHANGES AT",
+            "ONCE.",
+        ],
+        "VICTORY_RTLIVE_INF_CLAMP" => [
+            "WITH A SCRUB ON: INFINITE VALUES BECOME THE BRIGHTEST",
+            "A HALF FLOAT HOLDS (65504) INSTEAD OF 0. NEEDS",
+            "VICTORY_HWRT_LIVE=1 AT THE START; CHANGES AT ONCE.",
         ],
         "VICTORY_VEHICLE_AUTO_CENTER" => [
             "ON: THE GAME SWINGS THE CAMERA BACK BEHIND A VEHICLE",
@@ -1507,6 +1549,9 @@ impl Menu {
                 let v = get(i.var);
                 if i.var == "VICTORY_VEHICLE_AUTO_CENTER" && v != "1" {
                     String::new()
+                } else if let Some(on) = crate::rtlive::row_on(i.var) {
+                    // As the flags are (`VICTORY_HWRT_LIVE_FLAGS` may have set them).
+                    if on { "1".to_owned() } else { String::new() }
                 } else if i.var == PAGE && v.is_empty() {
                     // Never saved: every start opens on the first page, shown by its name.
                     "picture".to_owned()
@@ -1863,6 +1908,7 @@ impl Menu {
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
             "VICTORY_ADVISOR" => super::panel::advisor_shown().store(value == "1", Ordering::Relaxed),
+            v if v.starts_with("VICTORY_RTLIVE_") => crate::rtlive::set(v, value == "1"),
             _ => {}
         }
     }

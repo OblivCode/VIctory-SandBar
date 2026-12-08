@@ -89,6 +89,13 @@ into parts with different memory kinds. Card pools split it the same way:
   to back: RT off 20.8 -> 21.8 fps and 161 MB less VRAM; hardware RT on
   19.0 -> 20.8 fps, preparing 6 ms shorter, 264 MB less VRAM.
 
+A buffer of the title's that lies in the card's memory (the front, or a whole
+allocation with `VICTORY_CARD_WC_POOL`) is no copy, so it has nothing to
+refresh. With `VICTORY_PLACED_NO_REFRESH=1` (on in `victory play`), a list
+that uses one only holds it until it is reset, instead of recording a refresh
+step that the submission then finds has nothing to copy: about 2,000 such
+steps a frame fewer (prison save, RTX 3080, Series S).
+
 The driver gives each heap its address range when it is made, from the bottom
 up; the layer makes the heap and reserves the PC parts right before and behind
 it. This only works with high-entropy address randomisation off: `victory.exe`
@@ -147,6 +154,58 @@ changed before that.
 
 The heap's own addresses stay guarded: a write no hook took is caught there
 and traced (`heap-writers.tsv`).
+
+### Arena hooks: writers of the arena's pages found while the title runs
+
+`VICTORY_ARENA_HOOKS=1` (off; `crates/victory-gpu/src/arena/hooks.rs`).
+
+The title shows some of the arena's pages at other addresses too. Those
+views are guarded, and a write through one makes the arena's whole 64 KiB
+block due. With the hooks on, an instruction that makes such a fault is
+patched while the title runs, from its first fault (those found since the
+last submission together: a few short stalls while loading, when most are
+first seen). Nothing about the title is known in advance, and nothing is
+written to disk.
+
+- **Forms taken:** `mov` from a register or a constant, `add`/`sub`/`and`/
+  `or`/`xor`/`inc`/`dec`/`xadd` (locked or not), and 16-byte vector stores.
+- **Left to the guards:** string stores, RIP-relative destinations, EVEX,
+  32-byte stores, and any other form.
+- **The stub:** it stores through our own view of the page, exactly as the
+  instruction would, and sets a bit per 64-byte line it wrote. At the next
+  submission, those lines go to the arena's addresses as written bytes. The
+  other views' copies get the 4 KiB parts that hold them. No block is made
+  due whole by them.
+- **Patch sizes:** an instruction of 5 bytes or more gets a `jmp`. One of
+  2–4 bytes gets a 2-byte `jmp` to `int3` padding nearby that is in no
+  function.
+
+`VICTORY_ARENA_HOOKS_STATS=1` (or `VICTORY_ARENA_COVER_STATS=1`) logs a line
+a frame: places queued, patched and refused, deltas set, and lines and bytes
+told.
+
+### Arena line refresh: copies over the arena take the lines written
+
+`VICTORY_ARENA_LINE_REFRESH=1` (off; `crates/victory-gpu/src/arena/lines.rs`;
+with `VICTORY_ARENA_UPLOAD=1`, best with the hooks).
+
+The journal keeps a write by its 4 KiB part, so a 64-byte line the hooks
+told was copied as 4 KiB into every copy over it, and a block made due by a
+fault as 64 KiB. With the switch, a copy wholly in the arena (16 MiB or
+less, not in place) is registered by block at its first use, and refreshed
+whole once. From then on every line noted in its blocks (the writers' own
+bytes, else the journal's parts or whole blocks) is written into it where
+the steps would refresh it: title memory read once per block, nothing read
+back from the copy or compared. A list's use of such a copy is a mark, not
+a refresh step, so the flushes do not walk it. After a step that may write
+the arena in the same submission (a buffer copy into it, our own work), the
+marks behind it are refreshed as before. Copies shaders write, across the
+arena's edge or bigger stay on the old path. It goes with
+`VICTORY_HWRT_CARD_INPUTS`: the drains keep what shaders wrote lately for
+RT out of a copy as its refresh does, and the copies that holds for are
+counted apart among the fallbacks. A line at each frame-rate line
+counts the drains, lines and MB put, the marks, why uses fell back, and the
+old path's refreshes in the arena.
 
 ### Pool mirror: the 1277 MiB pool in reserved card buffers
 

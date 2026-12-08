@@ -33,6 +33,7 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
 
 use victory_formats::bcpack::{self, Tables};
+use victory_formats::bcpack_fast;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
@@ -2457,23 +2458,26 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
-    let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    let fast_bc = bc != 0 && bcpack_fast_on();
+    let fast_tables = if fast_bc { Some(bcpack_fast_tables()?) } else { None };
+    let tables = if bc != 0 && !fast_bc { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     landed();
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = Scratch::zeroed(request.intermediate_size as usize);
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+        let n = decoded(false, || inflate(&source, &mut packed)).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         Held::Scratch(packed)
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
+    into_destination(request, size, |out| match (fast_tables, tables) {
+        (Some(ft), _) => decoded(true, || bcpack_fast::decode(bc, &source, out, ft).map(|()| out.len()))
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        (_, Some(tables)) => decoded(true, || bcpack::decode(bc, &source, out, tables).map(|()| out.len()))
+            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+        (None, None) => decoded(false, || inflate(&source, out)).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -2482,6 +2486,24 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
         "dstorage: request done"
     );
     Ok(())
+}
+
+/// Runs a decoder (`bcpack`, else zlib), which returns the bytes it put out;
+/// with `VICTORY_DSTORAGE_HOMES_STATS=1` its time and bytes are counted for
+/// the homes' line (whether the CPU's decoding is the next wall).
+fn decoded<E>(bcpack: bool, decode: impl FnOnce() -> Result<usize, E>) -> Result<usize, E> {
+    #[cfg(windows)]
+    if victory_gpu::dstorage_stats() {
+        let started = std::time::Instant::now();
+        let got = decode();
+        if let Ok(n) = &got {
+            victory_gpu::dstorage_decoded(bcpack, *n, started.elapsed().as_nanos() as u64);
+        }
+        return got;
+    }
+    #[cfg(not(windows))]
+    let _ = bcpack;
+    decode()
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -2529,6 +2551,45 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
             }
         }
     })
+}
+
+fn bcpack_fast_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_BCPACK_FAST").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("dstorage: fast BCPack decoder on (VICTORY_BCPACK_FAST=1)");
+        }
+        on
+    })
+}
+
+fn bcpack_fast_tables() -> Result<&'static bcpack_fast::Tables, HRESULT> {
+    static TABLES: OnceLock<Result<bcpack_fast::Tables, String>> = OnceLock::new();
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    match TABLES.get_or_init(load_bcpack_fast_tables) {
+        Ok(tables) => Ok(tables),
+        Err(why) if !WARNED.swap(true, Ordering::Relaxed) => {
+            tracing::warn!("dstorage: fast BCPack requests fail: {why} (more at debug)");
+            Err(E_NOTIMPL)
+        }
+        Err(_) => {
+            tracing::debug!("dstorage: fast BCPack request failed: no tables");
+            Err(E_NOTIMPL)
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn load_bcpack_fast_tables() -> Result<bcpack_fast::Tables, String> {
+    bcpack_fast::Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+}
+
+#[cfg(test)]
+fn load_bcpack_fast_tables() -> Result<bcpack_fast::Tables, String> {
+    let dir = BCPACK_DIR.get().ok_or("no folder set for the test tables")?;
+    let bytes = std::fs::read(dir.join("tables.bin")).map_err(|e| e.to_string())?;
+    bcpack_fast::Tables::parse(&bytes).map_err(|e| e.to_string())
 }
 
 /// The BCPack format's constant tables, parsed once for the process. If
@@ -2855,6 +2916,12 @@ fn into_destination(
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
+        // A plain write, for the pages' homes on the card: what this
+        // thread's notices copy there is counted as its; with
+        // `VICTORY_ARENA_DIRECT_WRITES=1` they copy nothing, the bytes are
+        // put there below (every notice is given all the same).
+        #[cfg(windows)]
+        let _plain = victory_gpu::DsScope::plain();
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
@@ -2871,17 +2938,53 @@ fn into_destination(
         let in_card = victory_gpu::cardpool::in_front(request.destination as u64, len as u64);
         #[cfg(not(windows))]
         let in_card = false;
-        let filled = if in_card {
-            let mut between = vec![0u8; len];
+        // `VICTORY_DSTORAGE_HOMES=1`: a destination on a page with a home on
+        // the card is decoded into a scratch of ours (never into the homes:
+        // decoders read back what they wrote, and the homes are
+        // write-combined memory over the bus), then put into title memory
+        // and into the homes from the scratch, a page at a time, title memory
+        // first (`put_both`). Title memory is still written: it has readers
+        // (`victory_gpu`'s `arena::homes::ds_homes_on`). A destination with
+        // no page at home when the request starts goes the old way.
+        #[cfg(windows)]
+        let homes = victory_gpu::dstorage_homes();
+        #[cfg(not(windows))]
+        let homes = false;
+        #[cfg(windows)]
+        let scratch = homes && !in_card && victory_gpu::homes_under(request.destination as usize, len);
+        #[cfg(not(windows))]
+        let scratch = false;
+        let filled = if in_card || scratch {
+            let mut between = Scratch::zeroed(len);
             let got = fill(&mut between);
             if let Ok(n) = got {
                 let n = n.min(len);
-                out[..n].copy_from_slice(&between[..n]);
+                // (Never read back from the card's memory.)
+                put_both(request.destination as usize, &mut out[..n], &between[..n]);
             }
             got.map(drop)
         } else {
-            fill(out).map(drop)
+            let filled = fill(out);
+            // `VICTORY_ARENA_DIRECT_WRITES=1`: into the homes from what was
+            // just written, once, fenced, before the notice of the bytes
+            // (`writing`'s end) and while the range is still held open.
+            // (`VICTORY_DSTORAGE_HOMES=1`: only a home made since the look
+            // above takes anything here, counted as via title memory.)
+            #[cfg(windows)]
+            if let Ok(n) = filled {
+                victory_gpu::dstorage_plain_written(request.destination as usize, &out[..n.min(len)], !homes);
+            }
+            filled.map(drop)
         };
+        #[cfg(windows)]
+        if homes {
+            victory_gpu::dstorage_homes_counted(victory_gpu::DS_PLAIN, scratch, len);
+        }
+        #[cfg(windows)]
+        if victory_gpu::dstorage_stats() {
+            victory_gpu::dstorage_request(len, request.options & BCPACK != 0);
+            victory_gpu::dstorage_wrote(request.destination as usize, len);
+        }
         drop(writing);
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
@@ -2899,6 +3002,12 @@ fn into_destination(
     // it names others by the time the data is written, they get it as well.
     // (Said aloud: by the title's protocol a submitted request's list stays
     // as it is.)
+    // (`VICTORY_DSTORAGE_HOMES_STATS=1`: its pages counted as they are
+    // written, `xmem::pages_written_from`.)
+    #[cfg(windows)]
+    if victory_gpu::dstorage_stats() {
+        victory_gpu::dstorage_request(len, request.options & BCPACK != 0);
+    }
     for _ in 0..3 {
         into_pages(&pages, offset, len, &mut fill)?;
         let now = read_list(list, offset, len);
@@ -2918,6 +3027,29 @@ fn into_destination(
     Ok(())
 }
 
+/// A plain write's bytes, decoded into a scratch of ours (`src`), into title
+/// memory at `out` (title address `at`) and into the homes on the card of
+/// the pages there (`VICTORY_DSTORAGE_HOMES=1` or
+/// `VICTORY_ARENA_DIRECT_WRITES=1`; else title memory alone), a page at a
+/// time: each piece goes into title memory first (a home made in between is
+/// filled from it), then into its home from the scratch while it is still
+/// in the cache, in one sequential pass, fenced before the notice.
+fn put_both(at: usize, out: &mut [u8], src: &[u8]) {
+    #[cfg(not(windows))]
+    let _ = at;
+    let mut done = 0;
+    while done < src.len() {
+        #[cfg(windows)]
+        let n = (PAGE - (at + done) % PAGE).min(src.len() - done);
+        #[cfg(not(windows))]
+        let n = src.len();
+        out[done..done + n].copy_from_slice(&src[done..done + n]);
+        #[cfg(windows)]
+        victory_gpu::dstorage_plain_written(at + done, &src[done..done + n], true);
+        done += n;
+    }
+}
+
 /// Runs `fill` on `len` bytes of `pages`, from `offset` into the first.
 fn into_pages(
     pages: &[usize],
@@ -2928,9 +3060,36 @@ fn into_pages(
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
+        // `VICTORY_DSTORAGE_HOMES=1`, a page with a home among them: decoded
+        // into a scratch, put into the pages through the view, then into
+        // the homes from the scratch (not read back from the view).
+        #[cfg(windows)]
+        if victory_gpu::dstorage_homes() {
+            let scratch = super::xmem::pages_have_home(pages, offset, len);
+            victory_gpu::dstorage_homes_counted(victory_gpu::DS_WINDOW, scratch, len);
+            if scratch {
+                let mut data = Scratch::zeroed(len);
+                let filled = fill(&mut data);
+                if let Ok(n) = filled {
+                    let n = n.min(len);
+                    // Into the view and the homes, a page at a time.
+                    super::xmem::pages_written_into(pages, offset, &data[..n], &mut window.bytes()[..n], victory_gpu::DS_WINDOW);
+                }
+                return filled.map(drop);
+            }
+        }
         let filled = fill(window.bytes()).map(drop);
+        #[cfg(windows)]
+        super::xmem::pages_written_from(pages, offset, len, None, victory_gpu::DS_WINDOW);
+        #[cfg(not(windows))]
         super::xmem::pages_written(pages, offset, len);
         return filled;
+    }
+    #[cfg(windows)]
+    if victory_gpu::dstorage_homes() {
+        // (Through a scratch as ever: counted by whether a page has a home.)
+        let homes = super::xmem::pages_have_home(pages, offset, len);
+        victory_gpu::dstorage_homes_counted(victory_gpu::DS_SCATTERED, homes, len);
     }
     let mut data = Scratch::zeroed(len);
     let n = fill(&mut data)?;
@@ -2950,6 +3109,11 @@ fn into_pages(
         written = super::xmem::write_physical(pages, offset, &data[..n]);
     }
     if written {
+        // (`VICTORY_ARENA_DIRECT_WRITES=1`: the homes from `data`, not again
+        // from title memory.)
+        #[cfg(windows)]
+        super::xmem::pages_written_from(pages, offset, n, Some(&data[..n]), victory_gpu::DS_SCATTERED);
+        #[cfg(not(windows))]
         super::xmem::pages_written(pages, offset, n);
         if tries > 0 {
             tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
@@ -4491,6 +4655,19 @@ mod tests {
         }
         assert_eq!(xmem::XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(xmem::XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    /// A plain write's scratch goes into title memory whole, in pieces cut
+    /// at the destination's 64 KiB pages (one off a page's start, across
+    /// several, ending partway into one).
+    #[test]
+    fn plain_writes_from_a_scratch_reach_title_memory_whole() {
+        let src = pattern(3 * PAGE + 123);
+        let mut out = vec![0u8; src.len()];
+        put_both(0x1000_0000 + PAGE - 77, &mut out, &src);
+        assert_eq!(out, src);
+        let mut none: Vec<u8> = Vec::new();
+        put_both(0x1000_0000, &mut none, &[]);
     }
 
     #[test]

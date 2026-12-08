@@ -85,7 +85,9 @@ const SETTINGS: &[(&str, &str)] = &[
     // Shader writes into big write-combined copies stay on the card
     ("VICTORY_WC_NO_BACK", "1"),
     ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
-    // The title's page-mapping copies kept without Windows views
+    // The title's page-mapping copies kept without Windows views (copies only: with the pool
+    // too, `1`, Series S city RT ran 11.4 fps against 12.3 and its worst hitches twice as long,
+    // 2026-12-04)
     ("VICTORY_SOFT_VIEWS", "copies"),
     // Textures
     ("VICTORY_TEXTURE_POOL", "1"),
@@ -93,6 +95,11 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
     ("VICTORY_TEXTURE_CATCHUP", "1"),
     ("VICTORY_TEXTURE_STAGE_MS", "24"),
+    // Whether a texture's host copy is current is told by the writers' notices, not by hashing its
+    // memory, and uploaded slots are not looked at again on a timer. City save, RTX 3080, hardware RT,
+    // the camera turning (2026-12-04): uploads 2,300-5,000 -> 5,200-7,300 every 5 s, the oldest due
+    // slot 17-6,983 -> 22-31 frames old, 77 % of the checks answered unread; 11.65 -> 11.35 fps.
+    ("VICTORY_TEXTURE_WRITTEN_SINCE", "1"),
     // Off again (2026-11-28) while foliage flickers in play: was "auto".
     ("VICTORY_LEVELS_ON_DEMAND", "0"),
     // Off while foliage flickers in the combined build (#1006 with wave 1, 2026-11-28).
@@ -130,6 +137,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // raised to below normal): 15.3 fps against 15.0 raised (city save, RTX 3080, Series S, ray
     // tracing on, 2026-12-05), within noise either way.
     ("VICTORY_TITLE_PRIORITIES", "0"),
+    // Hardware RT: shader writes stay on the card, as without RT (no 16-18 ms copy-back a frame).
+    // The first thing to set to 0 if the device is lost with RT on (1 in 6 runs on an RTX 3080
+    // with hwrt-direct, 2026-12-03; none in 3 city runs on the arena branch, 2026-12-04).
+    ("VICTORY_HWRT_CARD_WRITES", "1"),
     // NaN and infinity in written colours become 0 (no black blobs spread
     // by blur and the temporal upscaler)
     ("VICTORY_NAN_SCRUB", "1"),
@@ -209,6 +220,49 @@ const SETTINGS: &[(&str, &str)] = &[
     // back -2.5 ms, VRAM -161 MB; hardware RT on 19.0 -> 20.8 fps,
     // preparing -6 ms, VRAM -264 MB; the picture as before.
     ("VICTORY_POOL_BACK_IN_PLACE", "1"),
+    // Copies placed in the card's memory (the card pools' front and whole
+    // allocations) are held by their lists without a refresh step each: their
+    // refresh never copies. ~2,000 steps a frame fewer through the flushes
+    // (2026-12-05, RTX 3080, Series S, prison save); the picture as before.
+    ("VICTORY_PLACED_NO_REFRESH", "1"),
+    // The lead of the 185 MiB reservation (before the front) read by the card
+    // in place, from a cached heap of ours at the title's address, as the back
+    // is: CPU copies out of it 10,996 to 32 a frame (2.25 to 0.22 ms; city
+    // save, RTX 3080, Series S, RT on, 2026-12-05); the picture as before.
+    // The reservation is the same size on both profiles.
+    ("VICTORY_POOL_LEAD_IN_PLACE", "1"),
+    // The arena's pages at home on the card (arena/homes.rs): a page the card
+    // reads gets a 64 KiB home in the card's memory mapped for the CPU, the
+    // arena's tiles show the homes as the title maps the pages (remaps are
+    // tile mappings, no bytes), DirectStorage writes into the homes, and a
+    // home goes back 4 frames after the title shows its page nowhere, or
+    // when the card runs short and it went unused for 60 frames. No arena
+    // copies, ~2.6 GB less private memory, the card within its budget (city
+    // save, RTX 3080, RT on, 2026-12-03 to 2026-12-05).
+    ("VICTORY_PAGES_ON_CARD", "1"),
+    ("VICTORY_DSTORAGE_HOMES", "1"),
+    ("VICTORY_HOMES_UNSHOWN", "1"),
+    ("VICTORY_HOMES_EVICT", "1"),
+    ("VICTORY_HOMES_EVICT_FRAMES", "60"),
+    // The title's stores through its other views of arena pages: the storing
+    // code is patched to write beside into our own view and note 64-byte
+    // lines (arena/hooks.rs; ~96% of the faulting places, guard faults
+    // 15,500 to ~900 a frame), the stubs write the page's home too, copies
+    // over the arena take the lines written with no compare, and pages
+    // written in most frames stay writable.
+    ("VICTORY_STORE_BESIDE", "1"),
+    ("VICTORY_ARENA_HOOKS", "1"),
+    ("VICTORY_ARENA_HOOK_DIRECT", "1"),
+    ("VICTORY_ARENA_LINE_NOTES", "1"),
+    ("VICTORY_ARENA_LINE_REFRESH", "1"),
+    ("VICTORY_ARENA_HOT", "1"),
+    // Texture read-backs into the card's memory tiled straight into it:
+    // 14.4 to 15.7 fps, p99 138 to 120 ms (Series S), 13.8 to 14.5 (Series X).
+    ("VICTORY_TEXBACK_CARD_DIRECT", "1"),
+    // A descriptor table bound again with nothing changed since its last
+    // walk keeps that walk's steps: a frame 59.4 to 49.4 ms standing in the
+    // city (RTX 3080, Series S, RT on, 2026-12-05), no step missed in the check.
+    ("VICTORY_TABLE_HITS_KEPT", "1"),
     // The title's 1277 MiB pool mirrored on the card: one sweep and upload a
     // submission, shader writes landed by a compare on the card
     // (arena/mirror.rs). Some faces still load gray with it.
@@ -667,6 +721,11 @@ const PRESETS: [&str; 7] = ["custom", "ultra", "low", "medium", "high", "veryhig
 /// (`VICTORY_HW_RT=1`; the two never run together, crate `victory-gpu`, hwrt.rs). Not saved,
 /// those two lines of an older file stand.
 const RT: &str = "VICTORY_MENU_RT";
+/// The F1 menu's row for the title's write-combined pools whole in the
+/// card's memory: none, a (the 1277 MiB pool), b (the 1795 MiB one), both.
+const POOLS: &str = "VICTORY_MENU_CARD_POOLS";
+/// The same pick for the Series X profile (the start screen's): none unless picked.
+const X_POOLS: &str = "VICTORY_MENU_X_CARD_POOLS";
 /// What ULTRA PERFORMANCE turns off: ray tracing (both kinds), the water light, the light,
 /// reflection and fog estimates, repainted textures, the gray shadow lift.
 const ULTRA_OFF: &[&str] = &[
@@ -785,6 +844,51 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         // reservation (VICTORY_CARD_POOLS) is the same size on both.
         set("VICTORY_POOL_MIRROR", "2199");
     }
+    // The Series S profile's write-combined pools whole in the card's memory
+    // (the F1 menu's and the start screen's GAME POOLS IN VIDEO MEMORY). A:
+    // its 1277 MiB GPU pool, 23.3 fps standing in the city against 21.9 with
+    // B alone, the card at 8.2 of 8.9 GB (RTX 3080, 2026-12-06). B:
+    // its 1795 MiB pool (asked for as 0x703b0000; Series X asks for 2414 MiB,
+    // 3679 at 4K), its stores the upload: no watch, guards or refreshes (~420
+    // refreshes, 14.5 ms a frame gone; city save, RTX 3080, RT on,
+    // 2026-12-05). Both, the default: the two, neither with a copy stage
+    // (+3 GB of the card's memory against none; a high cost: a 10 GB card
+    // went 870 MB over its budget with both and ran at 6.8 fps, RTX 3080,
+    // 2026-12-06, so the menu and the start screen say so). With B a 10 GB card went
+    // 0.2-0.7 GB over its budget while the camera turned in the city and lost
+    // the device once (2026-12-05): A or none there. Not on the
+    // Series X profile, whose pools would add 2.4-3.7 GB to a card that
+    // profile already fills. `--set VICTORY_CARD_WC_POOL=<MiB>[,<MiB>]` sets
+    // the sizes on either profile.
+    // Unless one was picked: both from 12 GB of card memory, A alone below
+    // (a 10 GB card with A and hardware RT was at or over its budget in
+    // four runs of 2026-12-06, 8.5-9.5 of 8.8-8.9 GB; with both it does not fit).
+    #[cfg(not(test))]
+    let card_gb = card_memory_gb();
+    #[cfg(test)]
+    let card_gb = None;
+    let pools = saved(POOLS).filter(|p| ["none", "a", "b", "both"].contains(p)).unwrap_or(pools_for(card_gb));
+    if series_s {
+        match pools {
+            "a" => set("VICTORY_CARD_WC_POOL", "1277"),
+            "b" => set("VICTORY_CARD_WC_POOL", "1795"),
+            "both" => set("VICTORY_CARD_WC_POOL", "1795,1277"),
+            _ => {}
+        }
+    } else {
+        // The Series X profile's own pick (its pools are larger: A 2199 MiB,
+        // B 2414, 3679 at 4K): none unless picked. Not run on a card yet.
+        let pools = saved(X_POOLS).filter(|p| ["none", "a", "b", "both"].contains(p)).unwrap_or("none");
+        let b = if res == "4k" { "3679" } else { "2414" };
+        match pools {
+            "a" => set("VICTORY_CARD_WC_POOL", "2199"),
+            "b" => set("VICTORY_CARD_WC_POOL", b),
+            "both" => set("VICTORY_CARD_WC_POOL", &format!("{b},2199")),
+            _ => {}
+        }
+        set(X_POOLS, pools);
+    }
+    set(POOLS, pools);
     let (mut dlss_on, mut framegen_x) = (false, None);
     if pc_fsr {
         set("VICTORY_PC_FSR", "1");
@@ -1644,6 +1748,15 @@ fn needs_pipelines(pipelines: &Path) -> bool {
 /// targets and textures, more than a smaller card has to spare.
 const SERIES_X_CARD_GB: u64 = 12;
 
+/// GAME POOLS IN VIDEO MEMORY where none was picked, on a card with `gb` of
+/// its own memory (`None`: not known): both from 12 GB, A alone below.
+fn pools_for(gb: Option<u64>) -> &'static str {
+    match gb {
+        Some(gb) if gb < SERIES_X_CARD_GB => "a",
+        _ => "both",
+    }
+}
+
 /// Whether a card with `gb` of its own memory starts as Series S.
 fn series_s_for(gb: u64) -> bool {
     gb < SERIES_X_CARD_GB
@@ -1832,6 +1945,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
             std::env::set_var(k, v);
         }
     }
+    crate::nvprofile::apply();
     keep_ram();
     Ok(Ready { exe, series_s, warmup_mark, preload_mark })
 }
@@ -2474,6 +2588,23 @@ VICTORY_MENU_ULTRA=1
         assert_eq!((get(&s, "VICTORY_VRAM_BUDGET_MB"), get(&s, "VICTORY_MENU_PRESET").as_deref()), (None, Some("max")));
         assert_eq!(get(&run("VICTORY_MENU_ULTRA=1\r\n"), "VICTORY_MENU_PRESET").as_deref(), Some("ultra"));
         assert_eq!(get(&run(""), "VICTORY_MENU_PRESET").as_deref(), Some("custom"));
+        // GAME POOLS IN VIDEO MEMORY: sizes on the Series S profile only, off unless picked.
+        for (pick, sizes) in [("a", "1277"), ("b", "1795"), ("both", "1795,1277")] {
+            let s = run(&format!("VICTORY_MENU_CONSOLE=series-s\r\nVICTORY_MENU_CARD_POOLS={pick}\r\n"));
+            assert_eq!(get(&s, "VICTORY_CARD_WC_POOL").as_deref(), Some(sizes), "{pick}");
+        }
+        let s = run("VICTORY_MENU_CONSOLE=series-s\r\n");
+        assert_eq!((get(&s, "VICTORY_CARD_WC_POOL").as_deref(), get(&s, "VICTORY_MENU_CARD_POOLS").as_deref()), (Some("1795,1277"), Some("both")));
+        let s = run("VICTORY_MENU_CONSOLE=series-s\r\nVICTORY_MENU_CARD_POOLS=none\r\n");
+        assert_eq!(get(&s, "VICTORY_CARD_WC_POOL"), None);
+        assert_eq!(get(&run("VICTORY_MENU_CARD_POOLS=both\r\n"), "VICTORY_CARD_WC_POOL"), None);
+        // The Series X profile: its own pick and sizes, none unless picked.
+        let s = run("VICTORY_MENU_X_CARD_POOLS=both\r\nVICTORY_MENU_RES=4k\r\n");
+        assert_eq!(get(&s, "VICTORY_CARD_WC_POOL").as_deref(), Some("3679,2199"));
+        assert_eq!(get(&run("VICTORY_MENU_X_CARD_POOLS=b\r\n"), "VICTORY_CARD_WC_POOL").as_deref(), Some("2414"));
+        assert_eq!(get(&run(""), "VICTORY_MENU_X_CARD_POOLS").as_deref(), Some("none"));
+        // Unpicked: A alone on a card under 12 GB, both from there and where the card is not known.
+        assert_eq!([Some(8), Some(10), Some(11), Some(12), Some(24), None].map(pools_for), ["a", "a", "a", "both", "both", "both"]);
         // RAY TRACING: one of the two switches, never both, over the older lines.
         let s = run("VICTORY_HW_RT=1\r\nVICTORY_MENU_RT=software\r\n");
         assert_eq!((get(&s, "VICTORY_BVH_BUILDER").as_deref(), get(&s, "VICTORY_HW_RT")), (Some("1"), None));
@@ -2611,6 +2742,8 @@ VICTORY_MENU_ULTRA=1
                 ("VICTORY_ARENA_UPLOAD", "1"),
                 ("VICTORY_LAND_IN_PLACE", "2"),
                 ("VICTORY_POOL_BACK_IN_PLACE", "1"),
+                ("VICTORY_PLACED_NO_REFRESH", "1"),
+                ("VICTORY_POOL_LEAD_IN_PLACE", "1"),
                 ("VICTORY_POOL_MIRROR_TEXTURES", "1"),
                 ("VICTORY_POOL_BACK", "0"),
                 ("VICTORY_POOL_COHERENT", "1"),
@@ -2628,6 +2761,9 @@ VICTORY_MENU_ULTRA=1
                 assert_eq!(s.get(k).map(String::as_str), Some(v), "{profile}: {k}");
             }
             assert!(s.contains_key("VICTORY_POOL_MIRROR"), "{profile}");
+            // (The second write-combined pool whole on the card: Series S's size only.)
+            let wc_pool = s.get("VICTORY_CARD_WC_POOL").map(String::as_str);
+            assert_eq!(wc_pool, (profile == "Series S").then_some("1795,1277"), "{profile}");
         }
     }
 

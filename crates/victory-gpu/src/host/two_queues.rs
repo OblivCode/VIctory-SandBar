@@ -378,6 +378,20 @@ pub(crate) fn probe(runs: &[&super::HostList]) -> Probe {
 
 static PLAN: Mutex<Option<Plan>> = Mutex::new(None);
 
+thread_local! {
+    /// What [`place`] made of the submission this thread sends now, for the
+    /// timeline ([`planned`]).
+    static LAST: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Where the plan put the submission this thread placed last, taken: planned
+/// at all (1), on the compute queue (2), behind a wait for the other queue
+/// (4); 0 without a plan.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn planned() -> u8 {
+    LAST.take()
+}
+
 /// Since the last frame line: submissions by the title queue's type (direct,
 /// compute, copy, ours or not known); lists of the compute queues'; of
 /// those submissions, the ones with [`READ`], [`STATE`], [`TWINS`], [`NOW`],
@@ -409,6 +423,7 @@ pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: u
         let mut plan = PLAN.lock().unwrap_or_else(|e| e.into_inner());
         plan.get_or_insert_with(Plan::default).place(&ask, finished)
     };
+    LAST.set(1 | (u8::from(placed.engine == Engine::Compute) << 1) | (u8::from(placed.wait.is_some()) << 2));
     let by = match title {
         Some(0) => 0,
         Some(COMPUTE) => 1,

@@ -383,7 +383,7 @@ pub(crate) fn trim_idle(now: u64) {
     };
     TRIMMED_LISTS.fetch_add(retired.len() as u64, std::sync::atomic::Ordering::Relaxed);
     // Releasing D3D12 objects and returning scratch must not hold the pool lock.
-    drop(retired);
+    crate::host::release_aside(retired);
 }
 
 // Idle-list trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
@@ -2685,8 +2685,12 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             if crate::texture::committed(src as *const u8, len)
                 && crate::texture::committed(dst as *const u8, len)
             {
+                // A step of ours: where it reads and writes is told to
+                // `crate::heapclass` (nothing else learns where it wrote).
+                crate::heapclass::read_by(src, len as u64, 0);
                 // SAFETY: both ranges are committed title memory.
                 unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
+                crate::heapclass::written(dst, len as u64);
             }
         });
     }

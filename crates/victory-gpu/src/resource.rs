@@ -1474,9 +1474,10 @@ pub(crate) struct HostTexture {
 }
 
 /// What a host copy was filled with last: the first level of it and the
-/// hash of the title memory it was read from.
+/// hash of the title memory it was read from, and the count of write notices
+/// taken before that read (`crate::descriptor::host::written_now`; 0: none).
 #[cfg(windows)]
-pub(crate) type Holds = std::sync::Mutex<Option<(u32, crate::texture::Digest)>>;
+pub(crate) type Holds = std::sync::Mutex<Option<(u32, crate::texture::Digest, u64)>>;
 
 /// [`HostTexture::serial`] of the last one made.
 #[cfg(windows)]
@@ -4206,7 +4207,6 @@ fn reclaim_dead_render_targets_with(
 fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     let forced = flush != 0;
-    static NEXT_SLOT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now_ms = crate::host::now_ms();
     let frame = crate::frame::current();
     let over_budget = video.is_some_and(|[budget, used, ..]| used >= budget);
@@ -4267,7 +4267,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let job = SlotJob { need, evict_idle_ms, frames, frame, cutoff, protect_ms, flush };
     // A flush (F7, F8) says at once what it let go, so it looks here.
     if !forced && slot_evict_aside() {
-        slot_look_aside(job);
+        slot_look_aside(job, over_budget);
         return (0, 0);
     }
     let all = textures();
@@ -4284,6 +4284,11 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     }
     (n, bytes)
 }
+
+/// When [`slot_evict`] may look again (`crate::host::now_ms`), set after a
+/// pass, on the submitting thread or aside ([`slot_evict_backoff_ms`]).
+#[cfg(windows)]
+static NEXT_SLOT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// What a [`slot_evict`] pass asks for: the bytes to let go, how long and
 /// for how many frames a copy must have been unused, the frame of the pass
@@ -4428,7 +4433,7 @@ fn table_part(all: &std::collections::BTreeSet<usize>, from: usize, most: usize)
 
 /// Begins [`slot_evict`]'s look on a thread of its own, unless one runs.
 #[cfg(windows)]
-fn slot_look_aside(job: SlotJob) {
+fn slot_look_aside(job: SlotJob, over_budget: bool) {
     use std::sync::atomic::Ordering::{AcqRel, Relaxed, Release};
     if SLOT_LOOKING.swap(true, AcqRel) {
         return;
@@ -4461,6 +4466,19 @@ fn slot_look_aside(job: SlotJob) {
         // (The slots after the table: a thread making a slot takes the
         // table under the slot's lock.)
         let victims = slot_choose(look, &job);
+        // A look aside backs off as one on the submitting thread does
+        // (VICTORY_SLOT_ASIDE_BACKOFF, on unless 0): before, only that one
+        // set the next pass's time, so a look aside ran at every pass, about
+        // one a second. City save, RTX 3080, Series S: 64 looks of 35 ms in
+        // 70 s let 5 textures go, and each held the table 4,096 entries at a
+        // time against the views threads taking it (2026-12-04 timeline).
+        // The victims stand for what the next sweep lets go.
+        if crate::toggled!("VICTORY_SLOT_ASIDE_BACKOFF") {
+            NEXT_SLOT_MS.store(
+                crate::host::now_ms().saturating_add(slot_evict_backoff_ms(victims.len() as u64, over_budget)),
+                Relaxed,
+            );
+        }
         let us = began.elapsed().as_micros() as u64;
         SLOT_ASIDE[0].fetch_add(1, Relaxed);
         SLOT_ASIDE[1].fetch_add(us, Relaxed);
@@ -5846,7 +5864,7 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
 /// which bytes (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Digest)> {
-    *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
+    made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner()).map(|(first, hash, _)| (first, hash))
 }
 
 /// Whether views placed over a title texture the host copied into read

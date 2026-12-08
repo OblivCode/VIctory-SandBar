@@ -467,6 +467,7 @@ impl Module {
                     changed |= self.merge(passes);
                 }
                 if passes & FOLD != 0 {
+                    changed |= self.collapse_pure_waterfalls();
                     changed |= self.simplify_guarded_uses();
                     changed |= self.prune();
                     if passes & DEAD != 0 {
@@ -705,13 +706,7 @@ impl Module {
         let held = |b: f32| (b < 126.0).then_some(b);
         match &self.insts[i as usize].op {
             Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => Some(32.0),
-            Op::Cast(Cast::Bitcast, x) => match *x {
-                V::Inst(j) => match self.insts[j as usize].op {
-                    Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => of(y),
-                    _ => None,
-                },
-                _ => None,
-            },
+            Op::Cast(Cast::Bitcast, x) => self.bounded_bits(*x, self.type_of(v), depth),
             Op::Bin(Bin::Mul, a, b) => held(of(*a)? + of(*b)?),
             Op::Bin(Bin::Add | Bin::Sub, a, b) => held(of(*a)?.max(of(*b)?) + 1.0),
             Op::Select(_, a, b) => Some(of(*a)?.max(of(*b)?)),
@@ -721,6 +716,7 @@ impl Module {
                     // Saturated, a fraction, a cosine or sine (of a number).
                     (7, [_]) => Some(0.0),
                     (6, [x]) => of(*x),
+                    (21, [x]) => of(*x).filter(|&b| b <= 6.0).map(|b| 2.0f32.powf(b)),
                     (22 | 12 | 13, [x]) => of(*x).map(|_| 0.0),
                     (26..=29, [x]) => held(of(*x)? + 1.0),
                     // Of two numbers; or one of them the other way round: the
@@ -745,6 +741,53 @@ impl Module {
             }
             _ => None,
         }
+    }
+
+    /// Like [`Module::bounded`], for an `i32` register value holding `float_ty`
+    /// bits (through `bitcast`, `select`, or `i32` bit-pattern constants).
+    fn bounded_bits(&self, v: V, float_ty: Ty, depth: u32) -> Option<f32> {
+        if let Some((32, bits)) = self.int_k(v) {
+            let k = f32::from_bits(bits as u32);
+            return k.is_finite().then(|| k.abs().max(1e-30).log2().ceil());
+        }
+        let V::Inst(j) = v else { return None };
+        let depth = depth.checked_sub(1)?;
+        match &self.insts[j as usize].op {
+            Op::Cast(Cast::Bitcast, y) if self.type_of(*y) == float_ty => self.bounded(*y, depth),
+            Op::Select(_, a, b) => Some(
+                self.bounded_bits(*a, float_ty, depth)?.max(self.bounded_bits(*b, float_ty, depth)?),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Whether `a` and `b` denote values with identical magnitude (and therefore
+    /// identical zero / Inf / NaN status), unwrapping bitcasts, float negation
+    /// (`fsub -0.0, x`), and `FAbs` emitted before CSE runs.
+    pub(crate) fn same_magnitude_source(&self, a: V, b: V) -> bool {
+        fn peel(m: &Module, mut v: V) -> V {
+            for _ in 0..8 {
+                let V::Inst(i) = v else { break };
+                match &m.insts[i as usize].op {
+                    Op::Cast(Cast::Bitcast, inner) => v = *inner,
+                    Op::Bin(Bin::Sub, lhs, rhs)
+                        if m.float_k(*lhs).is_some_and(|k| k.to_bits() == 0x8000_0000) =>
+                    {
+                        v = *rhs;
+                    }
+                    Op::Call(func, args)
+                        if m.funcs[*func as usize].name == "dx.op.unary.f32"
+                            && args.len() == 2
+                            && m.int_k(args[0]).is_some_and(|(_, code)| code == 6) =>
+                    {
+                        v = args[1];
+                    }
+                    _ => break,
+                }
+            }
+            v
+        }
+        peel(self, a) == peel(self, b)
     }
 
     /// The constant `x` of the integer type `ty`, kept sign-extended as
@@ -3232,6 +3275,315 @@ impl Module {
 
     /// [`FOLD`]: a branch on a constant goes one way. The side not taken
     /// loses the branching block's values at its joins, and so do the joins
+    /// [`FOLD`]: collapses pure single-block `WaveReadLaneFirst` waterfall self-loops
+    /// (emitted for RDNA2 `v_movrel*` VGPR indexing) into single-pass lane-parallel code.
+    ///
+    /// A block `b` qualifies only when:
+    /// - `b` has exactly two reachable predecessors: one external `entry != b` and `b` itself;
+    /// - `b.body` contains only pure lane-local ALU (`Bin`/`Cast`/`Cmp`/`Select`/`Extract`)
+    ///   plus one `dx.op.waveReadLaneFirst.i32(118, key)` call (never handles, memory, LDS,
+    ///   barriers, or other wave ops);
+    /// - `b` exits when `waveReadLaneFirst(key) == key` (optionally OR-ed with an unused
+    ///   iteration counter whose limit is >= 128, unreachable for <= 64-lane waves);
+    /// - every non-counter phi keeps its entry value whenever `match_cond` is false.
+    fn collapse_pure_waterfalls(&mut self) -> bool {
+        let reached = self.reached();
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); self.blocks.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &s in successors(blk.term).iter() {
+                preds[s].push(b);
+            }
+        }
+
+        let mut changed = false;
+        for b in 1..self.blocks.len() {
+            if !reached[b] {
+                continue;
+            }
+            let Some(Term::CondBr(cond, t, f)) = self.blocks[b].term else {
+                continue;
+            };
+            let (exit_on_true, exit_blk) = if f == b && t != b {
+                (true, t)
+            } else if t == b && f != b {
+                (false, f)
+            } else {
+                continue;
+            };
+            let entry = match *preds[b].as_slice() {
+                [p0, p1] if p0 == b && p1 != b => p1,
+                [p0, p1] if p1 == b && p0 != b => p0,
+                _ => continue,
+            };
+
+            let mut wrlf: Option<(u32, V)> = None;
+            let mut pure_body = true;
+            for &id in &self.blocks[b].body {
+                match &self.insts[id as usize].op {
+                    Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => {}
+                    Op::Call(func, args)
+                        if wrlf.is_none()
+                            && self.funcs[*func as usize].name == "dx.op.waveReadLaneFirst.i32"
+                            && args.len() == 2
+                            && self.int_k(args[0]).is_some_and(|(_, code)| code == 118) =>
+                    {
+                        wrlf = Some((id, args[1]));
+                    }
+                    _ => {
+                        pure_body = false;
+                        break;
+                    }
+                }
+            }
+            let Some((w_id, key)) = wrlf else {
+                continue;
+            };
+            if !pure_body {
+                continue;
+            }
+
+            let is_match_eq = |v: V| -> bool {
+                let V::Inst(id) = v else { return false };
+                matches!(
+                    self.insts[id as usize].op,
+                    Op::Cmp(pred::EQ, x, y)
+                        if (x == V::Inst(w_id) && y == key) || (y == V::Inst(w_id) && x == key)
+                )
+            };
+            let is_match_ne = |v: V| -> bool {
+                let V::Inst(id) = v else { return false };
+                match self.insts[id as usize].op {
+                    Op::Cmp(pred::NE, x, y) => {
+                        (x == V::Inst(w_id) && y == key) || (y == V::Inst(w_id) && x == key)
+                    }
+                    Op::Bin(Bin::Xor, x, y) => {
+                        (self.int_k(y).is_some_and(|(bits, k)| bits == 1 && k == 1) && is_match_eq(x))
+                            || (self.int_k(x).is_some_and(|(bits, k)| bits == 1 && k == 1) && is_match_eq(y))
+                    }
+                    _ => false,
+                }
+            };
+
+            let (match_cond, limit_cmp): (V, Option<V>) = if exit_on_true {
+                if is_match_eq(cond) {
+                    (cond, None)
+                } else if let V::Inst(cid) = cond
+                    && let Op::Bin(Bin::Or, x, y) = self.insts[cid as usize].op
+                {
+                    if is_match_eq(x) {
+                        (x, Some(y))
+                    } else if is_match_eq(y) {
+                        (y, Some(x))
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            } else if is_match_ne(cond) {
+                (cond, None)
+            } else if let V::Inst(cid) = cond
+                && let Op::Bin(Bin::And, x, y) = self.insts[cid as usize].op
+            {
+                if is_match_ne(x) {
+                    (x, Some(y))
+                } else if is_match_ne(y) {
+                    (y, Some(x))
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+
+            // Validate optional loop-limit counter (must be unreachable for <= 64-lane waves
+            // and completely unused outside its own increment + exit compare).
+            let mut counter_phi: Option<u32> = None;
+            if let Some(lc_v) = limit_cmp {
+                let V::Inst(lc_id) = lc_v else { continue };
+                let Op::Cmp(p, lhs, rhs) = self.insts[lc_id as usize].op else { continue };
+                let next_v = if exit_on_true {
+                    match p {
+                        pred::IUGE | pred::IUGT | pred::SGE | pred::SGT
+                            if self.int_k(rhs).is_some_and(|(_, k)| k >= 128) =>
+                        {
+                            lhs
+                        }
+                        pred::IULE | pred::IULT | pred::SLE | pred::SLT
+                            if self.int_k(lhs).is_some_and(|(_, k)| k >= 128) =>
+                        {
+                            rhs
+                        }
+                        _ => continue,
+                    }
+                } else {
+                    match p {
+                        pred::IULT | pred::IULE | pred::SLT | pred::SLE
+                            if self.int_k(rhs).is_some_and(|(_, k)| k >= 128) =>
+                        {
+                            lhs
+                        }
+                        pred::IUGT | pred::IUGE | pred::SGT | pred::SGE
+                            if self.int_k(lhs).is_some_and(|(_, k)| k >= 128) =>
+                        {
+                            rhs
+                        }
+                        _ => continue,
+                    }
+                };
+                let V::Inst(next_id) = next_v else { continue };
+                let Op::Bin(Bin::Add, a0, a1) = self.insts[next_id as usize].op else { continue };
+                let cp_v = if self.int_k(a1).is_some_and(|(_, k)| k == 1) {
+                    a0
+                } else if self.int_k(a0).is_some_and(|(_, k)| k == 1) {
+                    a1
+                } else {
+                    continue;
+                };
+                let V::Inst(cp) = cp_v else { continue };
+                if !self.blocks[b].phis.contains(&cp) {
+                    continue;
+                }
+                let Op::Phi(ref inc) = self.insts[cp as usize].op else { continue };
+                let cp_edges_ok = inc.len() == 2
+                    && inc.iter().any(|&(v, from)| from == entry && self.int_k(v).is_some_and(|(_, k)| k == 0))
+                    && inc.iter().any(|&(v, from)| from == b && v == V::Inst(next_id));
+                if !cp_edges_ok {
+                    continue;
+                }
+                let mut counter_ok = true;
+                for (blk_idx, blk) in self.blocks.iter().enumerate() {
+                    if !reached[blk_idx] {
+                        continue;
+                    }
+                    for &id in blk.phis.iter().chain(&blk.body) {
+                        if id == cp || id == next_id || id == lc_id {
+                            continue;
+                        }
+                        for_each_operand(&self.insts[id as usize].op, |v| {
+                            if v == V::Inst(cp) || v == V::Inst(next_id) {
+                                counter_ok = false;
+                            }
+                        });
+                        if !counter_ok {
+                            break;
+                        }
+                    }
+                    if blk_idx != b
+                        && let Some(Term::CondBr(c, _, _)) = blk.term
+                        && (c == V::Inst(cp) || c == V::Inst(next_id))
+                    {
+                        counter_ok = false;
+                    }
+                    if !counter_ok {
+                        break;
+                    }
+                }
+                if !counter_ok {
+                    continue;
+                }
+                counter_phi = Some(cp);
+            }
+
+            // Every non-counter phi must preserve its entry value on non-matching iterations.
+            let mut non_counter_phis: Vec<(u32, V)> = Vec::with_capacity(self.blocks[b].phis.len());
+            let mut phis_ok = true;
+            for &p_id in &self.blocks[b].phis {
+                if Some(p_id) == counter_phi {
+                    continue;
+                }
+                let Op::Phi(ref inc) = self.insts[p_id as usize].op else {
+                    phis_ok = false;
+                    break;
+                };
+                if inc.len() != 2 {
+                    phis_ok = false;
+                    break;
+                }
+                let (init_v, back_v) = match (inc[0], inc[1]) {
+                    ((iv, f0), (bv, f1)) if f0 == entry && f1 == b => (iv, bv),
+                    ((bv, f0), (iv, f1)) if f0 == b && f1 == entry => (iv, bv),
+                    _ => {
+                        phis_ok = false;
+                        break;
+                    }
+                };
+                if init_v == V::Inst(p_id) {
+                    phis_ok = false;
+                    break;
+                }
+                let preserved = if back_v == V::Inst(p_id) {
+                    true
+                } else if let V::Inst(s_id) = back_v
+                    && self.blocks[b].body.contains(&s_id)
+                    && let Op::Select(sel_c, vt, vf) = self.insts[s_id as usize].op
+                {
+                    if exit_on_true {
+                        vf == V::Inst(p_id)
+                            && (sel_c == match_cond
+                                || matches!(
+                                    sel_c,
+                                    V::Inst(and_id)
+                                        if matches!(
+                                            self.insts[and_id as usize].op,
+                                            Op::Bin(Bin::And, x, y) if x == match_cond || y == match_cond
+                                        )
+                                ))
+                    } else {
+                        vt == V::Inst(p_id)
+                            && (sel_c == match_cond
+                                || matches!(
+                                    sel_c,
+                                    V::Inst(or_id)
+                                        if matches!(
+                                            self.insts[or_id as usize].op,
+                                            Op::Bin(Bin::Or, x, y) if x == match_cond || y == match_cond
+                                        )
+                                ))
+                    }
+                } else {
+                    false
+                };
+                if !preserved {
+                    phis_ok = false;
+                    break;
+                }
+                non_counter_phis.push((p_id, init_v));
+            }
+            if !phis_ok {
+                continue;
+            }
+
+            let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+            for &(p_id, init_v) in &non_counter_phis {
+                repl[p_id as usize] = Some(init_v);
+            }
+            if let Some(cp) = counter_phi {
+                repl[cp as usize] = Some(self.i32(0));
+            }
+            let resolved_key = resolve(&repl, key);
+            repl[w_id as usize] = Some(resolved_key);
+
+            self.blocks[b].phis.clear();
+            self.blocks[b].body.retain(|&id| id != w_id);
+            self.blocks[b].term = Some(Term::Br(exit_blk));
+
+            for inst in &mut self.insts {
+                map_operands(&mut inst.op, |v| resolve(&repl, v));
+            }
+            for blk in &mut self.blocks {
+                if let Some(Term::CondBr(c, _, _)) = &mut blk.term {
+                    *c = resolve(&repl, *c);
+                }
+            }
+            changed = true;
+        }
+        changed
+    }
+
     /// of blocks that nothing reaches any more. Returns whether a branch
     /// changed.
     fn prune(&mut self) -> bool {

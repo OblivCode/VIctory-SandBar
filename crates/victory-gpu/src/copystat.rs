@@ -1326,6 +1326,7 @@ fn log_memory() {
         made[4],
         mb(made[5]),
     );
+    crate::cardcensus::line();
     tracing::info!(
         "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VICTORY_PLACED_FILLER=1 keeps it)",
         crate::resource::placed_filler_twins()
@@ -1611,6 +1612,68 @@ pub(crate) fn by_method(method: &'static str, started: std::time::Instant) {
             }
         }
     });
+}
+
+/// What came of the tables `State::tables` found made already in the list
+/// (`crate::draw`), by [`HIT_NAMES`]: used as they were, walked again and
+/// why. Counted with [`call_stats_on`] only.
+static TABLE_HITS: [AtomicU64; HIT_NAMES.len()] = [const { AtomicU64::new(0) }; HIT_NAMES.len()];
+
+/// The names of [`TABLE_HITS`]' counts, in the line [`log`] writes.
+pub(crate) const HIT_NAMES: [&str; 23] = [
+    // Used as they were: this reader's walk was at the list's epoch.
+    "kept",
+    // Walked: `VICTORY_READY_ONCE=0`.
+    "walk.once_off",
+    // Walked: an entry is read as unordered access.
+    "walk.uav",
+    // Walked: the shader picks entries by index.
+    "walk.selected",
+    // Walked: no reader's walk noted yet (made in this list, or another's).
+    "walk.unnoted",
+    // Walked: readers noted at the list's epoch, none this one; then which
+    // field of the first noted one differs (each counted), and whether 16
+    // are noted.
+    "walk.reader",
+    "reader.plan",
+    "reader.tested_depth",
+    "reader.direct_len",
+    "reader.stores",
+    "reader.full",
+    // Walked: the list's epoch moved since the table's: title memory written
+    // (or the list reset) since; else a texture's state in the list; else
+    // something else (twins, the mirror's pass).
+    "epoch.title",
+    "epoch.state",
+    "epoch.other",
+    // `VICTORY_TABLE_HITS_KEPT`, by descriptor (`crate::draw`'s `Walked`):
+    // used as they were; walked in part; of the entries walked, whole and
+    // for their textures only; tables whose entries are not noted so (walked
+    // by reader as above); tables made with what their walk did noted.
+    "slots.kept",
+    "slots.walked",
+    "slots.entries_whole",
+    "slots.entries_textures",
+    "slots.not_noted",
+    "slots.made_noted",
+    // `VICTORY_TABLE_HITS_CHECK`: tables walked whole again after; of their
+    // entries, those that recorded a step, and those that only moved the
+    // list's epoch.
+    "check.walks",
+    "check.new_steps",
+    "check.epoch_moved",
+];
+
+/// A table hit counted as `HIT_NAMES[why]` ([`call_stats_on`]).
+pub(crate) fn table_hit(why: usize) {
+    if call_stats_on() {
+        TABLE_HITS[why].fetch_add(1, Relaxed);
+    }
+}
+
+/// Whether [`table_hit`] counts.
+pub(crate) fn table_hits_counted() -> bool {
+    call_stats_on()
 }
 
 /// With [`call_stats_on`]: now, the start of a call's first stage
@@ -2100,6 +2163,12 @@ pub(crate) fn log(frames: f64) {
             })
             .collect();
         tracing::info!("  list calls by method, all threads (VICTORY_CALL_STATS=1): {}", top.join(", "));
+        let hits: Vec<String> = HIT_NAMES
+            .iter()
+            .zip(&TABLE_HITS)
+            .map(|(name, n)| format!("{name} {:.0}", n.swap(0, Relaxed) as f64 / frames))
+            .collect();
+        tracing::info!("  table hits a frame (VICTORY_CALL_STATS=1): {}", hits.join(", "));
     }
     log_memory();
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();

@@ -251,6 +251,8 @@ fn release_title_spare() -> bool {
         if *spare != 0 {
             // SAFETY: our own reservation, nothing in it.
             freed |= unsafe { VirtualFree(*spare as *mut c_void, 0, MEM_RELEASE) } != 0;
+            #[cfg(windows)]
+            victory_gpu::window::released(*spare);
             *spare = 0;
         }
     }
@@ -348,6 +350,11 @@ pub extern "system" fn XMemVirtualAlloc(
     protect: u32,
 ) -> *mut c_void {
     let got = virtual_alloc_traced(base, size, kind, flags, protect);
+    // Where the title's stores land, by reservation (`VICTORY_TITLE_WRITE_PLACES`).
+    #[cfg(windows)]
+    if !got.is_null() {
+        victory_gpu::title_reserved(got as usize, size, kind, flags, protect);
+    }
     #[cfg(windows)]
     if !got.is_null() && victory_gpu::copycount::copies_on() {
         victory_gpu::copycount::noted_alloc(got as u64, size as u64, kind, protect);
@@ -404,8 +411,12 @@ fn virtual_alloc_traced(
             break;
         };
         // The PC part before the card's (if any) and the part behind it.
+        // (With VICTORY_POOL_LEAD_IN_PLACE=1 the lead is a heap of the GPU
+        // side's whose mapping lies at its address: nothing to reserve. It
+        // lets go of the room before itself.)
+        let lead_placed = lead != 0 && victory_gpu::cardpool::lead_in_place();
         victory_gpu::cardpool::let_go_of_the_room_before();
-        let before = lead == 0 || XMemVirtualAlloc(at as *mut c_void, lead as usize, kind, flags, protect) as u64 == at;
+        let before = lead == 0 || lead_placed || XMemVirtualAlloc(at as *mut c_void, lead as usize, kind, flags, protect) as u64 == at;
         let back_at = at + lead + front;
         // (Nothing behind when the card part runs to the end. The room behind
         // held, if it was, let go just before.)
@@ -434,12 +445,24 @@ fn virtual_alloc_traced(
     // A committed write-combined allocation asked for whole in the card's
     // memory mapped for the CPU (`victory_gpu::cardpool::allocate`,
     // `VICTORY_CARD_WC_POOL`).
+    // (A reservation of 64 KiB pages the title fills later, too: its 1795
+    // MiB one, asked with the console's page bits and no commit. Its later calls there leave the heap as it is, below.)
     #[cfg(windows)]
     if base.is_null()
-        && kind & MEM_COMMIT != 0
+        && (kind & (MEM_COMMIT | MEM_RESERVE_PLACEHOLDER) != 0 || kind & PAGES_64K == PAGES_64K)
         && let Some(at) = victory_gpu::cardpool::allocate(size as u64, protect)
     {
         return at as *mut c_void;
+    }
+    // Into a title allocation made whole in the card's memory: committed
+    // already, the driver's mapping; the GPU protection noted, done.
+    #[cfg(windows)]
+    if !base.is_null()
+        && (victory_gpu::cardpool::whole_holds(base as u64, size.max(1) as u64)
+            || victory_gpu::cardpool::in_lead_in_place(base as u64, size.max(1) as u64))
+    {
+        note_gpu_protection(base as usize, size, protect);
+        return base;
     }
     // Asked of addresses a lazy view shows: as if the view were mapped.
     if !base.is_null() {
@@ -703,6 +726,10 @@ fn virtual_query_traced(
     let size = size_of::<MEMORY_BASIC_INFORMATION>();
     // A lazy view is committed memory to the title.
     materialize_for(address as usize, 1, Touch::TitleCall);
+    // A page of the arena the no-access probe shut is read-write to the
+    // title (`VICTORY_ARENA_NOACCESS_PROBE=1`).
+    #[cfg(windows)]
+    victory_gpu::arena_probe_title_call(address as usize, 1);
     // SAFETY: the title passes room for the whole structure; the host
     // fails on a null one.
     unsafe {
@@ -1017,6 +1044,49 @@ fn page_file(dir: &Path) -> io::Result<File> {
     ))
 }
 
+/// `VICTORY_WC_SECTIONS_COMMIT=1` (off by default): the pagefile sections
+/// of physical pages are made with `SEC_COMMIT` on Windows too, so that
+/// Direct3D can open one whole as a heap (`OpenExistingHeapFromFileMapping`
+/// refuses `SEC_RESERVE` with `E_INVALIDARG`) and the card read the pages
+/// the title maps at its write-combined addresses in place, with no CPU
+/// read of them (`victory_gpu::inplace`'s adapter test
+/// `a_committed_section_is_the_cards_memory_for_views_at_several_addresses`).
+/// Off: `SEC_RESERVE`, each view committed as it is mapped, as before.
+///
+/// Every such section, not only the write-combined ones: write-combining is
+/// the protection of the address a page is mapped at, not of the page, and
+/// the same pages are shown both ways (the title's 3977 MB section is one
+/// cached view of itself and the pages behind single 64 KiB views
+/// elsewhere). The price is the commit charge of the pages the title never
+/// maps, taken when the section is made rather than at the first mapping;
+/// a run of the city save (2026-12-03) made 4 sections of 4679 MB, the
+/// biggest mapped whole at once. A section the system refuses so (commit
+/// limit) is made reserved, as before. Not under Wine (its sections are
+/// committed already) nor for file-backed sections.
+fn wc_sections_commit() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = std::env::var_os("VICTORY_WC_SECTIONS_COMMIT").is_some_and(|v| v == "1");
+        if on && !on_wine() {
+            tracing::info!("physical pages: sections made committed whole (VICTORY_WC_SECTIONS_COMMIT=1)");
+        }
+        on
+    });
+    *ON
+}
+
+/// The kind of section [`Section::new`] makes: none for a file's mapping;
+/// committed under Wine (where it is a sparse file already) or when asked
+/// ([`wc_sections_commit`]); else reserved, committed view by view.
+fn section_kind(file_backed: bool, wine: bool, commit_whole: bool) -> u32 {
+    if file_backed {
+        0
+    } else if wine || commit_whole {
+        SEC_COMMIT
+    } else {
+        SEC_RESERVE
+    }
+}
+
 /// Trace backing-section lifetimes without logging individual page mappings.
 fn trace_sections() -> bool {
     static ON: LazyLock<bool> =
@@ -1042,6 +1112,12 @@ struct Section {
 
 impl Section {
     fn new(size: usize, pages: usize, dir: Option<&Path>) -> io::Result<Self> {
+        Self::made(size, pages, dir, wc_sections_commit())
+    }
+
+    /// [`Section::new`]; `commit_whole`: a pagefile section is asked for
+    /// committed on Windows too ([`wc_sections_commit`]).
+    fn made(size: usize, pages: usize, dir: Option<&Path>, commit_whole: bool) -> io::Result<Self> {
         let backing = if let Some(dir) = dir {
             let file = page_file(dir)?;
             let mut returned = 0;
@@ -1069,27 +1145,31 @@ impl Section {
         // Wine already implements a committed pagefile section as a sparse
         // file. On Windows, reserve pagefile-backed sections until mapped.
         // A real file mapping takes neither SEC_COMMIT nor SEC_RESERVE.
-        let flags = if backing.is_some() {
-            0
-        } else if on_wine() {
-            SEC_COMMIT
-        } else {
-            SEC_RESERVE
+        let mut flags = section_kind(backing.is_some(), on_wine(), commit_whole);
+        let make = |flags: u32| {
+            // SAFETY: an unnamed section of our file, or the system pagefile
+            // as before. The File remains owned by this Section on success.
+            unsafe {
+                CreateFileMappingW(
+                    backing
+                        .as_ref()
+                        .map_or(INVALID_HANDLE_VALUE, AsRawHandle::as_raw_handle),
+                    std::ptr::null(),
+                    PAGE_READWRITE | flags,
+                    (size as u64 >> 32) as u32,
+                    size as u32,
+                    std::ptr::null(),
+                )
+            }
         };
-        // SAFETY: an unnamed section of our file, or the system pagefile as
-        // before. The File remains owned by this Section on success.
-        let handle = unsafe {
-            CreateFileMappingW(
-                backing
-                    .as_ref()
-                    .map_or(INVALID_HANDLE_VALUE, AsRawHandle::as_raw_handle),
-                std::ptr::null(),
-                PAGE_READWRITE | flags,
-                (size as u64 >> 32) as u32,
-                size as u32,
-                std::ptr::null(),
-            )
-        };
+        let mut handle = make(flags);
+        // Asked for committed and refused (the commit limit): reserved, as
+        // without the switch.
+        if handle.is_null() && commit_whole && flags == SEC_COMMIT && backing.is_none() && !on_wine() {
+            tracing::warn!(bytes = size, error = %io::Error::last_os_error(), "a committed section of physical pages refused: made reserved (VICTORY_WC_SECTIONS_COMMIT)");
+            flags = SEC_RESERVE;
+            handle = make(flags);
+        }
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -1557,7 +1637,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // a mapping call, which takes them.
     drop(table);
     if trace_sections() {
-        tracing::info!(section = section.handle as usize, first_page = first, pages = n, "xmem physical pages allocated");
+        tracing::info!(section = section.handle as usize, first_page = first, pages = n, committed_whole = !section.reserved, "xmem physical pages allocated");
     }
     for index in 0..n {
         // SAFETY: the title passes room for `n` page numbers.
@@ -1876,7 +1956,7 @@ fn back_pages_said(address: usize, n: usize, pages: *const usize) {
 /// Of `pages`, those mapped into a front: told as `what` (at most 64 lines).
 #[cfg(windows)]
 fn front_pages_touched(what: &str, pages: &[usize], bytes: usize, at: usize) {
-    if victory_gpu::cardpool::front().is_none() {
+    if !victory_gpu::cardpool::any() {
         return;
     }
     let front = FRONT_PAGES.lock().unwrap_or_else(|e| e.into_inner());
@@ -1905,12 +1985,123 @@ fn front_pages_touched(what: &str, pages: &[usize], bytes: usize, at: usize) {
 /// is copied again. Call when the bytes are there.
 /// `VICTORY_STREAM_NOTICE=0`: not told; what is then done is
 /// `VICTORY_PAGE_WRITES`' to say (`victory_gpu::title_memory_written`).
+///
+/// `source`: the writer's own copy of the bytes (`len` of them, from
+/// `offset`), which the pages' homes on the card are written from instead
+/// of our view of the section (`VICTORY_ARENA_DIRECT_WRITES=1`); `None`, or
+/// the switch off, from the view. `path`: DirectStorage's way, for the
+/// homes' counts (`victory_gpu::DS_WINDOW`, `DS_SCATTERED`).
+#[cfg(any(test, not(windows)))]
 pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
+    pages_written_from(pages, offset, len, None, 1);
+}
+
+/// The pieces of bytes `[offset, offset + len)` of a page list, a page
+/// each: the page's place in the list from `offset / PAGE` on, the bytes
+/// `[lo, hi)` of it, and where they start among the `len` bytes written.
+fn page_pieces(offset: usize, len: usize) -> Vec<(usize, usize, usize, usize)> {
+    let (first, end) = (offset / PAGE, offset.saturating_add(len));
+    (first..end.div_ceil(PAGE))
+        .map(|page| {
+            let lo = offset.max(page * PAGE) - page * PAGE;
+            let hi = (end - page * PAGE).min(PAGE);
+            (page - first, lo, hi, page * PAGE + lo - offset)
+        })
+        .collect()
+}
+
+/// Whether any page of bytes `[offset, offset + len)` of a page list has a
+/// home on the card now (`VICTORY_PAGES_ON_CARD=1`).
+#[cfg(windows)]
+pub(crate) fn pages_have_home(pages: &[usize], offset: usize, len: usize) -> bool {
+    let end = offset.saturating_add(len);
+    let keys: Vec<(usize, u64)> = {
+        let table = page_table();
+        pages
+            .get(offset / PAGE..end.div_ceil(PAGE))
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|page| table.pages.get(page).map(|slice| (slice.section.handle as usize, (slice.index * PAGE) as u64)))
+            .collect()
+    };
+    keys.into_iter().any(|(section, offset)| victory_gpu::physical_page_has_home(section, offset))
+}
+
+/// [`pages_written`], with the writer's own bytes and its way.
+pub(crate) fn pages_written_from(pages: &[usize], offset: usize, len: usize, source: Option<&[u8]>, path: usize) {
+    pages_written_with(pages, offset, len, source, None, path);
+}
+
+/// [`pages_written_from`] for bytes still to be put into the pages: `into`
+/// is our view of bytes `[offset, offset + len)` of them (a
+/// [`PageWindow`]'s), `source` the writer's `len` bytes. Each page's piece
+/// goes into the view, then into the page's home on the card from `source`
+/// while it is still in the cache (`VICTORY_DSTORAGE_HOMES=1`): the view
+/// first, so a home made in between is filled with it.
+#[cfg(windows)]
+pub(crate) fn pages_written_into(pages: &[usize], offset: usize, source: &[u8], into: &mut [u8], path: usize) {
+    pages_written_with(pages, offset, source.len(), Some(source), Some(into), path);
+}
+
+fn pages_written_with(pages: &[usize], offset: usize, len: usize, source: Option<&[u8]>, mut into: Option<&mut [u8]>, path: usize) {
+    #[cfg(not(windows))]
+    let _ = path;
     #[cfg(windows)]
     front_pages_touched("a DirectStorage write", pages, len, offset);
     if len == 0 {
         return;
     }
+    // The bytes of piece `[at, at + n)` of the write into the view, if they
+    // are still to go there.
+    let mut put = |at: usize, n: usize| {
+        if let (Some(into), Some(source)) = (into.as_deref_mut(), source) {
+            into[at..at + n].copy_from_slice(&source[at..at + n]);
+        }
+    };
+    // `VICTORY_PAGES_ON_CARD=1`: what was written goes into the pages' homes
+    // on the card too, from the writer's bytes or read through our view of
+    // their section.
+    #[cfg(windows)]
+    if victory_gpu::pages_on_card() {
+        let end = offset.saturating_add(len);
+        let first = offset / PAGE;
+        let slices: Vec<Option<Slice>> = {
+            let table = page_table();
+            pages.get(first..end.div_ceil(PAGE)).unwrap_or(&[]).iter().map(|page| table.pages.get(page).cloned()).collect()
+        };
+        let stats = victory_gpu::dstorage_stats();
+        let source = source.filter(|s| s.len() >= len && victory_gpu::direct_writes());
+        for (i, lo, hi, at) in page_pieces(offset, len) {
+            put(at, hi - lo);
+            let Some(Some(slice)) = slices.get(i) else { continue };
+            if stats {
+                victory_gpu::dstorage_wrote_page(slice.section.handle as usize, (slice.index * PAGE) as u64, hi - lo);
+            }
+            let view = slice.section.window(slice.index, 1);
+            // The writer's bytes for this page, from where they start in
+            // `source`; else our view of the page.
+            let from = match (source, view) {
+                (Some(source), _) => source[at..].as_ptr(),
+                (None, Some(view)) => (view + lo) as *const u8,
+                (None, None) => continue,
+            };
+            victory_gpu::physical_page_written(
+                slice.section.handle as usize,
+                (slice.index * PAGE) as u64,
+                lo,
+                from,
+                hi - lo,
+                path,
+                source.is_some(),
+                view.map_or(std::ptr::null(), |view| view as *const u8),
+            );
+        }
+        victory_gpu::direct_fence();
+    } else {
+        put(0, len);
+    }
+    #[cfg(not(windows))]
+    put(0, len);
     for (at, bytes) in shown_at(pages, offset, len) {
         if stream_notice() {
             victory_gpu::stream_memory_written(at, bytes, true);
@@ -1974,6 +2165,17 @@ enum Call {
 
 /// Runs `f`, a system call, and counts it while the streaming log is on.
 fn counted<T>(call: Call, f: impl FnOnce() -> T) -> T {
+    // The title's `XMemMapPhysicalPages`, by part (`VICTORY_REMAP_STATS=1`,
+    // and the timeline's spans; diagnostics builds).
+    #[cfg(windows)]
+    let _span = victory_gpu::timeline::span(match call {
+        Call::Unmap => "mapping: the system's unmap",
+        Call::Split => "mapping: the system's split",
+        Call::Map => "mapping: the system's map",
+        Call::Commit => "mapping: the system's commit",
+    });
+    #[cfg(windows)]
+    let _timer = victory_gpu::remap_timer(victory_gpu::RemapPart::System);
     if !super::dstorage::stream_log::on() {
         return f();
     }
@@ -2261,7 +2463,11 @@ pub extern "system" fn XMemMapPhysicalPages(
     // (`victory_gpu::cardpool`): that is its memory already.
     #[cfg(windows)]
     if victory_gpu::cardpool::in_front(address as u64, (n * PAGE) as u64) {
-        tracing::info!(address = format_args!("{address:p}"), size = format_args!("{:#x}", n * PAGE), "card pools: the title's XMemMapPhysicalPages into the front, left out");
+        // (Said for the first 16: the title maps thousands into a whole pool.)
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            tracing::info!(address = format_args!("{address:p}"), size = format_args!("{:#x}", n * PAGE), "card pools: the title's XMemMapPhysicalPages into the front, left out");
+        }
         front_pages_noted(address as usize, n, pages);
         return address;
     }
@@ -2269,6 +2475,11 @@ pub extern "system" fn XMemMapPhysicalPages(
     // memory is a heap of the GPU side's. What the pages held is said
     // (the heap's memory starts zeroed), and where else they are shown.
     #[cfg(windows)]
+    if victory_gpu::cardpool::in_lead_in_place(address as u64, (n * PAGE) as u64) {
+        back_pages_said(address as usize, n, pages);
+        front_pages_noted(address as usize, n, pages);
+        return address;
+    }
     if victory_gpu::cardpool::in_back_in_place(address as u64, (n * PAGE) as u64) {
         back_pages_said(address as usize, n, pages);
         front_pages_noted(address as usize, n, pages);
@@ -2276,7 +2487,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     }
     // The same pages mapped elsewhere too: told.
     #[cfg(windows)]
-    if !pages.is_null() && victory_gpu::cardpool::front().is_some() {
+    if !pages.is_null() && victory_gpu::cardpool::any() {
         // SAFETY: the title passes `n` pages.
         let all = unsafe { std::slice::from_raw_parts(pages, n) };
         front_pages_touched("XMemMapPhysicalPages (another mapping of them)", all, n * PAGE, address as usize);
@@ -2304,7 +2515,18 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     }
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
+    // Its parts (`VICTORY_REMAP_STATS=1`, diagnostics builds): the GPU
+    // side's notices count theirs inside the scope.
+    #[cfg(windows)]
+    let (_scope, _timed) = (victory_gpu::remap_scope(), victory_gpu::remap_timer(victory_gpu::RemapPart::Call));
+    #[cfg(windows)]
+    {
+        victory_gpu::remap_pages(n);
+        victory_gpu::remap_tick();
+    }
     let _busy = Busy::begin();
+    #[cfg(windows)]
+    let waiting = (victory_gpu::timeline::span("remap: waiting for the change of mapping and the views"), victory_gpu::remap_timer(victory_gpu::RemapPart::MappingLock));
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
@@ -2312,6 +2534,8 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     // the views, as everywhere: a reader that holds it may fault into a
     // lazy view and need the views to make it real ([`materialize`]).
     let (_changing, mut physical) = remapping_and_views(&[(base, n * PAGE)]);
+    #[cfg(windows)]
+    drop(waiting);
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
@@ -2329,6 +2553,7 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
         return address;
     }
     let Some(pages) = pages else {
+        let _unmapping = victory_gpu::timeline::span("remap: unmapping");
         unmap(&mut physical, base, n * PAGE);
         return address;
     };
@@ -2345,7 +2570,9 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
         tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page, nothing changed");
         return std::ptr::null_mut();
     }
+    let mut part = victory_gpu::timeline::span("remap: unmapping");
     unmap(&mut physical, base, n * PAGE);
+    part.next("remap: mapping");
     let mut i = 0;
     while i < n {
         let Some(first) = slices[i].clone() else {
@@ -2383,11 +2610,12 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     // Pages into the front of a reservation in the card's memory
     // (`victory_gpu::cardpool`) are left out: it has its memory already.
     #[cfg(windows)]
-    if victory_gpu::cardpool::front().is_some() {
+    if victory_gpu::cardpool::any() {
         // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
         let all: Vec<(*mut c_void, usize)> =
             (0..n).map(|i| unsafe { (*addresses.add(i), if pages.is_null() { 0 } else { *pages.add(i) }) }).collect();
-        let left_out = |a: *mut c_void| victory_gpu::cardpool::in_front(a as u64, PAGE as u64) || victory_gpu::cardpool::in_back_in_place(a as u64, PAGE as u64);
+        let left_out = |a: *mut c_void| victory_gpu::cardpool::in_front(a as u64, PAGE as u64) || victory_gpu::cardpool::in_back_in_place(a as u64, PAGE as u64)
+            || victory_gpu::cardpool::in_lead_in_place(a as u64, PAGE as u64);
         for &(a, p) in all.iter().filter(|&&(a, _)| left_out(a)) {
             FRONT_PAGES.lock().unwrap_or_else(|e| e.into_inner()).insert(p, a as usize);
         }
@@ -4273,6 +4501,14 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
     }
+    // A title allocation made whole in the card's memory: splits, joins,
+    // decommits and releases leave the heap's mapping as it is.
+    #[cfg(windows)]
+    if victory_gpu::cardpool::whole_holds(address as u64, size.max(1) as u64)
+        || victory_gpu::cardpool::in_lead_in_place(address as u64, size.max(1) as u64)
+    {
+        return 1;
+    }
     // A reservation whose front is the card's memory (`victory_gpu::cardpool`):
     // the title splits its placeholder into its parts (and might join them).
     // The front is no placeholder (the driver's mapping): nothing to split,
@@ -4329,6 +4565,19 @@ extern "system" fn title_virtual_protect(address: *const c_void, size: usize, pr
     // only (Windows refuses a value with them, and then the GPU change was
     // never noted). A change with GPU bits alone leaves the CPU's as it is.
     let cpu = protect & HOST_PROTECTION;
+    // A title allocation made whole in the card's memory: the driver's
+    // mapping keeps its protection (none is guarded there); the GPU part noted.
+    #[cfg(windows)]
+    if victory_gpu::cardpool::whole_holds(address as u64, size.max(1) as u64)
+        || victory_gpu::cardpool::in_lead_in_place(address as u64, size.max(1) as u64)
+    {
+        if !old.is_null() {
+            // SAFETY: checked non-null.
+            unsafe { *old = 0x04 };
+        }
+        note_gpu_protection(address as usize, size, protect);
+        return 1;
+    }
     #[cfg(windows)]
     let traced = victory_gpu::cardpool::in_reservation(address as u64, size as u64);
     #[cfg(windows)]
@@ -4591,6 +4840,27 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+    /// A write from partway into its first page across two more: each page
+    /// gets its own bytes, from the right place among the written ones
+    /// (`pages_written_from` copying a scattered write into the homes).
+    #[test]
+    fn page_pieces_cover_the_write_once_in_order() {
+        for (offset, len) in [(0x3000, 2 * PAGE + 5), (0, PAGE), (PAGE - 1, 2), (0x1234, 0x100), (PAGE + 0x10, PAGE)] {
+            let pieces = page_pieces(offset, len);
+            let mut next = 0;
+            for &(i, lo, hi, at) in &pieces {
+                assert!(lo < hi && hi <= PAGE, "{offset:#x} {len:#x}: {lo:#x}..{hi:#x}");
+                assert_eq!(at, next, "{offset:#x} {len:#x}: page {i}");
+                // The page's bytes are the write's bytes `at..`.
+                assert_eq!((offset / PAGE + i) * PAGE + lo, offset + at);
+                next += hi - lo;
+            }
+            assert_eq!(next, len);
+            assert_eq!(pieces.first().map(|p| p.1), Some(offset % PAGE));
+            assert!(pieces[1..].iter().all(|p| p.1 == 0));
+        }
+    }
+
     use super::*;
 
     /// Held by the tests that make page-mapping copies (which hold the whole
@@ -5037,6 +5307,57 @@ mod tests {
         assert_eq!(free_run([], PAGE_LIMIT - FIRST_PAGE + FRAMES), None);
         let p = free_run([PAGE_LIMIT - FRAMES], FRAMES).unwrap();
         assert_eq!((p >> 4 & 0x1f_ffff) << 4, p);
+    }
+
+    #[test]
+    fn sections_are_committed_whole_only_when_asked_or_under_wine() {
+        assert_eq!(section_kind(true, false, true), 0);
+        assert_eq!(section_kind(true, true, false), 0);
+        assert_eq!(section_kind(false, true, false), SEC_COMMIT);
+        assert_eq!(section_kind(false, false, true), SEC_COMMIT);
+        assert_eq!(section_kind(false, false, false), SEC_RESERVE);
+    }
+
+    /// A section asked for committed (`VICTORY_WC_SECTIONS_COMMIT`) needs no
+    /// commit of its views: a view of ours is committed as it is mapped, and
+    /// a second view shows what the first wrote. One made as before is not.
+    #[test]
+    fn a_section_made_committed_has_its_views_committed_from_the_start() {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile, VirtualQuery};
+        let state = |at: *const c_void| {
+            // SAFETY: plain data; zero is a valid value.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: our own process and a sized structure.
+            unsafe { VirtualQuery(at, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            info.State
+        };
+        for commit_whole in [true, false] {
+            let section = Section::made(2 * PAGE, 2, None, commit_whole).unwrap();
+            assert_eq!(section.reserved, !(commit_whole || on_wine()));
+            // SAFETY: views of our own section, unmapped below.
+            let (one, two) = unsafe {
+                (
+                    MapViewOfFile(section.handle, FILE_MAP_WRITE, 0, 0, 2 * PAGE),
+                    MapViewOfFile(section.handle, FILE_MAP_WRITE, 0, PAGE as u32, PAGE),
+                )
+            };
+            assert!(!one.Value.is_null() && !two.Value.is_null());
+            let committed = state(one.Value) == MEM_COMMIT;
+            assert_eq!(committed, commit_whole || on_wine());
+            if committed {
+                // SAFETY: committed bytes of our views; the second shows the
+                // first's second page.
+                unsafe {
+                    one.Value.cast::<u8>().add(PAGE + 5).write(0x5a);
+                    assert_eq!(two.Value.cast::<u8>().add(5).read(), 0x5a);
+                }
+            }
+            // SAFETY: our views.
+            unsafe {
+                UnmapViewOfFile(two);
+                UnmapViewOfFile(one);
+            }
+        }
     }
 
     fn files_in(dir: &Path) -> usize {

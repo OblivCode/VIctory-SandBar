@@ -596,6 +596,7 @@ impl HostPipeline {
                         slot == victory_shader::emit::SLOT_FAULTS || slot == victory_shader::emit::SLOT_SAMPLED
                             || slot == victory_shader::emit::SLOT_MEET
                             || slot == victory_shader::emit::SLOT_PAIR_MISSES
+                            || slot == victory_shader::emit::SLOT_LIVE
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
@@ -821,7 +822,17 @@ impl HostPipeline {
                     return None;
                 }
             };
-            tracing::info!(?shaders, "host mesh pipeline");
+            tracing::info!(
+                ?shaders,
+                targets = g.targets.NumRenderTargets,
+                depth_format = g.depth_format.0,
+                depth_test = g.depth.DepthEnable.as_bool(),
+                depth_write = g.depth.DepthWriteMask.0 != 0,
+                bias = g.rasterizer.DepthBias,
+                slope = g.rasterizer.SlopeScaledDepthBias,
+                cull = g.rasterizer.CullMode.0,
+                "host mesh pipeline"
+            );
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: false,

@@ -34,6 +34,8 @@ pub use hooks::import;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use record::{Span, span};
 #[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) use report::Names;
+#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) use record::{called, card_wait, on, polled, presented, sent, ticks, title_thread, told};
 
 /// A dependency observed at this instant. The id is process-local.
@@ -49,6 +51,13 @@ pub(crate) fn point(_name: &'static str, _id: u64) {
 /// A span of ours: from where it is made until it is dropped.
 #[cfg(not(all(windows, feature = "diagnostics")))]
 pub struct Span;
+
+// (Dropped by name where a span ends before its scope does.)
+#[cfg(not(all(windows, feature = "diagnostics")))]
+impl Drop for Span {
+    #[inline(always)]
+    fn drop(&mut self) {}
+}
 
 #[cfg(not(all(windows, feature = "diagnostics")))]
 impl Span {

@@ -41,6 +41,7 @@ pub(super) mod ray_flag {
     pub const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
     pub const CULL_OPAQUE: u32 = 0x40;
     pub const CULL_NON_OPAQUE: u32 = 0x80;
+    pub const SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
 }
 
 /// Whether diagnostic lifting logs are enabled (`VICTORY_HW_RT_WHY=1`).
@@ -119,6 +120,10 @@ pub(super) struct Accumulator {
     /// Additional SSA values inside `L` (e.g. post-`tri_commit_merge` copies)
     /// that resolve to this accumulator outside `L`.
     pub out_vals: Vec<Value>,
+    /// A running minimum of candidate distances (`acc = min(acc, t)`, or
+    /// `acc = t` under `t < acc`): see [`accumulator_is_min_t`]. After
+    /// `Proceed()` such a value is kept only if it is below `CommittedRayT`.
+    pub min_t: bool,
 }
 
 /// An inlined non-opaque candidate callback subgraph inside a lifted BVH loop.
@@ -1121,7 +1126,23 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
         .map(|((table_slot, table_dword), tlas_slot)| (tlas_slot, table_slot, table_dword))
         .collect();
     plan.tlas_bindings.sort_unstable();
+    #[cfg(test)]
+    TEST_MIN_T.with_borrow_mut(|m| {
+        *m = plan
+            .query_list
+            .iter()
+            .map(|q| q.accumulators.iter().map(|a| a.min_t).collect())
+            .collect();
+    });
     plan
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Per lifted query of this thread's last [`analyze`]: which callback
+    /// accumulators are running minima of `t` ([`Accumulator::min_t`]).
+    pub(in crate::emit) static TEST_MIN_T: std::cell::RefCell<Vec<Vec<bool>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 struct SurvivingMeta {
@@ -4655,11 +4676,13 @@ fn classify_live_outs(
                     let in_loop_vals: Vec<Value> = expand_forward_in_loop(ir, hp, header, loop_blocks)
                         .into_iter()
                         .collect();
+                    let min_t = accumulator_is_min_t(ir, hp, &in_loop_vals, next_val, cb, loop_blocks);
                     accumulators.push(Accumulator {
                         header_phi: hp,
                         in_loop_vals,
                         next_val,
                         out_vals: vec![v],
+                        min_t,
                     });
                     idx
                 };
@@ -4749,11 +4772,14 @@ fn classify_live_outs(
                         let idx = accumulators.len();
                         acc_by_phi.insert(hp, idx);
                         let in_loop_vals: Vec<Value> = expanded.into_iter().collect();
+                        let min_t =
+                            accumulator_is_min_t(ir, hp, &in_loop_vals, next_val, cb, loop_blocks);
                         accumulators.push(Accumulator {
                             header_phi: hp,
                             in_loop_vals,
                             next_val,
                             out_vals: Vec::new(),
+                            min_t,
                         });
                         break;
                     }
@@ -4917,6 +4943,108 @@ fn find_callback_accumulator_next(
         }
     }
     found
+}
+
+/// Whether the callback accumulator `hp` (copies `old`, next value `next_val`)
+/// is a running minimum of candidate distances: every value it can take is
+/// its old value, the candidate's `t` or `v_min_f32` of those (through
+/// `v_mov_b32`, `v_cndmask_b32` without modifiers and PHIs inside the loop),
+/// and it is either a `v_min_f32` or a `t` taken under a `t < acc` compare
+/// in the callback.
+///
+/// The console walks the structure nearest box first and stops looking past
+/// a committed hit, so such a minimum ends up holding the candidates nearer
+/// than the final hit and nothing behind it. DXR presents every candidate
+/// nearer than the current committed `t`, but in an order of its own: one
+/// behind the final hit can be seen before the hit is committed, and the
+/// minimum then depends on the host's order (`f22a76fcb967ee59`'s interior
+/// tests compare it with tolerances from its constants: interiors flicker).
+/// Keeping it only when it is below the final `CommittedRayT` gives, in any
+/// order, the minimum over the candidates nearer than the final hit, the
+/// value the console's order gives.
+fn accumulator_is_min_t(
+    ir: &IrIndex<'_>,
+    hp: Value,
+    old: &[Value],
+    next_val: Value,
+    cb: &Callback,
+    loop_blocks: &HashSet<usize>,
+) -> bool {
+    let is_old = |v: Value| v == hp || old.contains(&v);
+    let mut t_vals: HashSet<Value> = HashSet::from([cb.cand_t]);
+    let (mut saw_t, mut saw_min) = (false, false);
+    let mut seen = HashSet::new();
+    let mut work = vec![next_val];
+    while let Some(v) = work.pop() {
+        if !seen.insert(v) || is_old(v) {
+            continue;
+        }
+        if v == cb.cand_t {
+            saw_t = true;
+            continue;
+        }
+        if let Some(&site) = ir.def_inst.get(&v) {
+            let inst = ir.inst(site);
+            let Fields::Valu(val) = &inst.fields else { return false };
+            if !loop_blocks.contains(&site.0)
+                || val.neg != 0
+                || val.abs != 0
+                || val.clamp
+                || val.omod != 0
+                || val.sdwa.is_some()
+                || val.dpp.is_some()
+            {
+                return false;
+            }
+            let n = match inst.name() {
+                "v_mov_b32" => 1,
+                "v_cndmask_b32" => 2,
+                "v_min_f32" => {
+                    saw_min = true;
+                    2
+                }
+                _ => return false,
+            };
+            if val.src.len() < n {
+                return false;
+            }
+            for op in &val.src[..n] {
+                let Some(x) = read_op(inst, op) else { return false };
+                if inst.name() == "v_mov_b32" && x == cb.cand_t {
+                    t_vals.insert(v);
+                }
+                work.push(x);
+            }
+        } else if let Some(&(pb, pi)) = ir.def_phi.get(&v) {
+            if !loop_blocks.contains(&pb) {
+                return false;
+            }
+            work.extend(ir.p.blocks[pb].phis[pi].args.iter().copied());
+        } else {
+            return false;
+        }
+    }
+    if !saw_t {
+        return false;
+    }
+    if saw_min {
+        return true;
+    }
+    // `acc = t` only under `t < acc` (`v_cmp[x]_lt_f32 t, acc` / `_gt_f32 acc, t`).
+    callback_sites(ir.p, cb).into_iter().any(|site| {
+        let inst = ir.inst(site);
+        let Fields::Valu(val) = &inst.fields else { return false };
+        if val.neg != 0 || val.abs != 0 || val.src.len() < 2 {
+            return false;
+        }
+        let (a, b) = (read_op(inst, &val.src[0]), read_op(inst, &val.src[1]));
+        let (Some(a), Some(b)) = (a, b) else { return false };
+        match inst.name() {
+            "v_cmp_lt_f32" | "v_cmpx_lt_f32" => t_vals.contains(&a) && is_old(b),
+            "v_cmp_gt_f32" | "v_cmpx_gt_f32" => is_old(a) && t_vals.contains(&b),
+            _ => false,
+        }
+    })
 }
 
 /// Returns true if every reachable use of `start` outside `loop_blocks ∪ other_skipped`
@@ -6794,7 +6922,10 @@ impl<'a> Lower<'a> {
 
         // 2. Allocate `RayQuery` handle in entry block (dominates all post-loop uses!)
         //    and obtain the TLAS SRV handle (either root TLAS SRV or `ResourceDescriptorHeap`).
-        let rq = self.s.allocate_ray_query(self.s.entry, q.const_ray_flags);
+        //    Procedural primitives are skipped by the card: the lifted loop
+        //    only ever takes triangle candidates (`CandidateType == 0`), as
+        //    the title's own instruction misses procedural nodes.
+        let rq = self.s.allocate_ray_query(self.s.entry, q.const_ray_flags | ray_flag::SKIP_PROCEDURAL_PRIMITIVES);
         self.rq_handles.insert(qidx, rq);
         let tlas_handle = match q.tlas {
             TlasSource::RootTable { tlas_slot, .. } => self.s.root_tlas_handle(tlas_slot),
@@ -7249,6 +7380,37 @@ impl<'a> Lower<'a> {
         let mut cached_v: Option<V> = None;
         let mut cached_ff: Option<V> = None;
 
+        // A running minimum of candidate distances keeps only what is nearer
+        // than the final hit (`accumulator_is_min_t`): the same in any order.
+        let mut acc_outs = acc_phis.clone();
+        // `VICTORY_HWRT_MIN_T=1` (off, under test; Darner 33ceb0a, Darner #214): a running minimum
+        // of hit distances keeps only those nearer than the committed hit, as the console's
+        // pruned walk gives it.
+        // `VICTORY_HWRT_LIVE=1`: translated in, kept below the hit only while
+        // the flags say so (`LIVE_MIN_T`).
+        let live = super::super::hw_rt_live();
+        if (live || min_t_clamp()) && q.accumulators.iter().any(|a| a.min_t) {
+            let t_f = self.s.ray_query_state_f32(done_blk, rq, rq_op::COMMITTED_RAY_T);
+            cached_t = Some(self.as_int(t_f));
+            let off = live.then(|| {
+                let flags = self.live_flags();
+                let k = self.s.m.i32(super::super::shader::LIVE_MIN_T);
+                let set = self.s.m.bin(done_blk, Bin::And, flags, k);
+                let zero = self.s.m.i32(0);
+                self.s.m.cmp(done_blk, pred::EQ, set, zero)
+            });
+            for (i, a) in q.accumulators.iter().enumerate() {
+                if a.min_t {
+                    let acc_f = self.as_float(acc_phis[i]);
+                    let mut keep = self.s.m.cmp(done_blk, pred::OLT, acc_f, t_f);
+                    if let Some(off) = off {
+                        keep = self.s.m.bin(done_blk, Bin::Or, keep, off);
+                    }
+                    acc_outs[i] = self.s.m.select(done_blk, keep, acc_phis[i], acc_inits[i]);
+                }
+            }
+        }
+
         let mut rq_live_vals = Vec::with_capacity(q.live_outs.len());
         for &(_, kind, _) in &q.live_outs {
             let v = match kind {
@@ -7294,7 +7456,7 @@ impl<'a> Lower<'a> {
                     self.s.m.select(done_blk, ff, k_fe, k_ff)
                 }),
                 LiveOutKind::IterOverflowZero | LiveOutKind::DeadZero => zero,
-                LiveOutKind::Accumulator(idx) => acc_phis[idx],
+                LiveOutKind::Accumulator(idx) => acc_outs[idx],
             };
             rq_live_vals.push(v);
         }
@@ -7409,9 +7571,31 @@ impl<'a> Lower<'a> {
                 } else {
                     (rq_op::COMMITTED_OBJECT_RAY_DIR, rq_op::COMMITTED_TRIANGLE_FRONT_FACE)
                 };
-                let dx = self.s.ray_query_state_vec_f32(c, rq, dir_op, 0);
-                let dy = self.s.ray_query_state_vec_f32(c, rq, dir_op, 1);
-                let dz = self.s.ray_query_state_vec_f32(c, rq, dir_op, 2);
+                // `VICTORY_HWRT_SYNTH_UP=1` (diagnostic): the normal is the
+                // instance's +Y whatever the ray, instead of facing the ray.
+                // With `VICTORY_HWRT_LIVE=1`, while the flags say so (`LIVE_SYNTH_UP`).
+                let live = super::super::hw_rt_live();
+                let (dx, dy, dz) = if synth_up() && !live {
+                    let (z, m1) = (self.s.m.f32(0), self.s.m.f32((-1.0f32).to_bits()));
+                    (z, m1, z)
+                } else {
+                    let d = (
+                        self.s.ray_query_state_vec_f32(c, rq, dir_op, 0),
+                        self.s.ray_query_state_vec_f32(c, rq, dir_op, 1),
+                        self.s.ray_query_state_vec_f32(c, rq, dir_op, 2),
+                    );
+                    if live {
+                        let up = self.live_on(super::super::shader::LIVE_SYNTH_UP);
+                        let (z, m1) = (self.s.m.f32(0), self.s.m.f32((-1.0f32).to_bits()));
+                        (
+                            self.s.m.select(c, up, z, d.0),
+                            self.s.m.select(c, up, m1, d.1),
+                            self.s.m.select(c, up, z, d.2),
+                        )
+                    } else {
+                        d
+                    }
+                };
                 let ff = self.s.ray_query_state_i1(c, rq, ff_op);
 
                 let xx = self.s.m.bin(c, Bin::Mul, dx, dx);
@@ -7588,3 +7772,25 @@ impl<'a> Lower<'a> {
     }
 }
 
+/// `VICTORY_HWRT_SYNTH_UP=1` (diagnostic, off by default): the triangle a
+/// lifted query gives a program that fetches its vertices
+/// ([`AttrKind::SynthTriVertex`]) has the instance's +Y as its normal instead
+/// of one facing the ray. The console gives the triangle's own normal; ours
+/// faces the ray, so whatever a program lights by it (`N.L`, `N.V`) follows
+/// the ray's direction, which a camera turning sweeps through: with this the
+/// normal stays put, wrong but steady, to tell whether reflections that
+/// "loop over the brightness range" come from here. In the shader cache key
+/// while on (`victory-gpu`'s `shader_cache`).
+pub(crate) fn synth_up() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_HWRT_SYNTH_UP").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `VICTORY_HWRT_MIN_T=1` (off by default, under test): [`Accumulator::min_t`]
+/// live-outs are kept only below the committed hit. Ported from Darner 33ceb0a
+/// (Darner #214: interior flicker with hardware RT). In the shader cache key
+/// while on (`victory-gpu`'s `shader_cache`).
+pub(crate) fn min_t_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_HWRT_MIN_T").is_ok_and(|v| v.trim() == "1"))
+}

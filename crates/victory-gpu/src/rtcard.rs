@@ -51,8 +51,10 @@ const KEEP_FRAMES: u64 = 2;
 /// `VICTORY_HWRT_CARD_INPUTS`: RT inputs a shader wrote are not refreshed
 /// from title memory. On by default with hardware RT (`VICTORY_HW_RT=1`;
 /// `=0`: off), off without.
+/// Read once: it is asked at every shader write a list records.
 pub(crate) fn on() -> bool {
-    if std::env::var_os("VICTORY_HWRT_CARD_INPUTS").is_some() {
+    static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SET.get_or_init(|| std::env::var_os("VICTORY_HWRT_CARD_INPUTS").is_some()) {
         return crate::asked_for!("VICTORY_HWRT_CARD_INPUTS");
     }
     crate::hwrt::requested()
@@ -82,8 +84,10 @@ pub(crate) fn stats() -> bool {
 /// the city save's RT went wrong over a few seconds and came back with
 /// `VICTORY_HWRT_CARD_INPUTS` alone, and was clean with both, spinning
 /// (RTX 3080, 2026-12-03); copies a frame 44 -> 15 MB, fps level.
+/// Read once, as [`on`].
 pub(crate) fn all() -> bool {
-    if std::env::var_os("VICTORY_CARD_INPUTS_ALL").is_some() {
+    static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SET.get_or_init(|| std::env::var_os("VICTORY_CARD_INPUTS_ALL").is_some()) {
         return crate::asked_for!("VICTORY_CARD_INPUTS_ALL");
     }
     crate::hwrt::requested()
@@ -199,6 +203,11 @@ impl Sets {
 }
 
 impl Marks {
+    /// Whether either set may hold anything (no lock).
+    pub(crate) fn any(&self) -> bool {
+        self.any.load(Ordering::Acquire)
+    }
+
     /// Shaders of `list` write `[from, to)` (recorded now).
     pub(crate) fn shader_wrote(&self, list: usize, from: usize, to: usize) {
         if from >= to {

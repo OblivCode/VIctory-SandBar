@@ -301,10 +301,12 @@ pub(super) fn kernel(name: &'static str, bytes: u64, t0: u64) {
 
 /// Lists went to the card between `t0` ([`ticks`]) and now, the value
 /// `fence` signalled behind them, with the timestamps at `stamp`;
-/// `compute`: a submission of a compute queue of the title's ([`COMPUTE`]).
-pub(crate) fn sent(t0: u64, fence: u64, stamp: Option<usize>, compute: bool) {
+/// `compute`: a submission of a compute queue of the title's ([`COMPUTE`]);
+/// `plan`: where the two queues' plan put it (`crate::host::two_queues`'s
+/// `planned`; 0: not planned).
+pub(crate) fn sent(t0: u64, fence: u64, stamp: Option<usize>, compute: bool, plan: u8) {
     if on() {
-        let b = stamp.map_or(0, |s| s as u64 + 1) | if compute { COMPUTE } else { 0 };
+        let b = stamp.map_or(0, |s| s as u64 + 1) | if compute { COMPUTE } else { 0 } | (u64::from(plan & 7) << PLAN);
         put(Kind::Sent, "ExecuteCommandLists", (t0, ticks()), fence, b, 0);
     }
 }
@@ -312,6 +314,9 @@ pub(crate) fn sent(t0: u64, fence: u64, stamp: Option<usize>, compute: bool) {
 /// The bit of a sent event's second word (the timestamps' place plus one)
 /// that says it was a submission of a compute queue of the title's.
 pub(super) const COMPUTE: u64 = 1 << 63;
+/// Where the plan's three bits are in that word: planned at all, on the
+/// compute queue, behind a wait for the other queue.
+pub(super) const PLAN: u32 = 60;
 
 /// `value` is being stored at `at`, where the title looks for it.
 #[inline(always)]
@@ -347,7 +352,7 @@ pub(crate) fn polled(at: usize, value: u64) {
 }
 
 /// Threads of the title's that submit or present.
-static TITLES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+static TITLES: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 
 /// This thread is one of the title's that submit: what it does is sampled.
 #[inline(always)]
@@ -461,6 +466,12 @@ struct Asked {
     /// all the same (0: never).
     stall: f64,
     started: std::time::Instant,
+    /// `VICTORY_TIMELINE_HITCH=<ms>`: recordings one after the other from the
+    /// first time on, each kept only if one of its frames took that long or
+    /// longer, until `VICTORY_TIMELINE_HITCH_KEEP` (3) are kept: the frames
+    /// around a rare long one, which a recording at a set time misses.
+    hitch: Option<f64>,
+    keep: usize,
 }
 
 /// `<from s>[+<from s>..],<frames>,<file>`, or a file alone.
@@ -498,6 +509,8 @@ fn asked() -> Option<&'static Asked> {
                 frames: frames.clamp(1, 60),
                 stall: number("VICTORY_TIMELINE_STALL").unwrap_or(10.0).max(0.0),
                 started: std::time::Instant::now(),
+                hitch: number("VICTORY_TIMELINE_HITCH").filter(|&ms| ms > 0.0),
+                keep: number("VICTORY_TIMELINE_HITCH_KEEP").map_or(3, |n| n.max(1.0) as usize),
             })
         })
         .as_ref()
@@ -517,6 +530,10 @@ struct Stage {
     made: usize,
     writing: bool,
     before: Option<super::report::Threads>,
+    /// The longest time between presents in this recording ([`ticks`]), and
+    /// the recordings kept for a long frame (`VICTORY_TIMELINE_HITCH`).
+    longest: u64,
+    kept: usize,
 }
 
 static STAGE: Mutex<Stage> = Mutex::new(Stage {
@@ -526,6 +543,8 @@ static STAGE: Mutex<Stage> = Mutex::new(Stage {
     made: 0,
     writing: false,
     before: None,
+    longest: 0,
+    kept: 0,
 });
 
 /// When the last present came back ([`ticks`]).
@@ -536,10 +555,19 @@ pub(crate) fn presented() {
     let Some(asked) = asked() else {
         return;
     };
-    LAST_PRESENT.store(ticks(), Ordering::Relaxed);
+    let now = ticks();
+    let previous = LAST_PRESENT.swap(now, Ordering::Relaxed);
     let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(&after) = asked.after.get(stage.made) else {
-        return;
+    if stage.began && previous != 0 {
+        stage.longest = stage.longest.max(now.saturating_sub(previous));
+    }
+    let after = match asked.hitch {
+        Some(_) if stage.kept >= asked.keep => return,
+        Some(_) => asked.after[0],
+        None => match asked.after.get(stage.made) {
+            Some(&after) => after,
+            None => return,
+        },
     };
     if stage.writing || asked.started.elapsed().as_secs_f64() < after {
         return;
@@ -571,7 +599,35 @@ pub(crate) fn presented() {
     if stage.frames < asked.frames {
         return;
     }
+    if let Some(ms) = asked.hitch {
+        let longest = micros(stage.longest) as f64 / 1000.0;
+        if longest < ms {
+            discard(stage);
+            return;
+        }
+        tracing::info!(longest_ms = format_args!("{longest:.0}"), "the timeline keeps a recording with a long frame (VICTORY_TIMELINE_HITCH)");
+        let mark = format!("hitch{}-{longest:.0}ms.", stage.kept);
+        write(asked, stage, after, &mark);
+        return;
+    }
     write(asked, stage, after, "");
+}
+
+/// A recording without a frame as long as `VICTORY_TIMELINE_HITCH` asks:
+/// thrown away, and the next one begins at the next present.
+fn discard(mut stage: std::sync::MutexGuard<'_, Stage>) {
+    stage.writing = true;
+    stage.before = None;
+    drop(stage);
+    let throw = move || {
+        drop(end());
+        crate::host::timeline_restart();
+        let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
+        (stage.began, stage.frames, stage.writing, stage.longest) = (false, 0, false, 0);
+    };
+    if std::thread::Builder::new().name("victory-timeline".into()).spawn(throw).is_err() {
+        tracing::warn!("no thread to throw a timeline away");
+    }
 }
 
 /// While a recording goes on: if no present comes for `VICTORY_TIMELINE_STALL`
@@ -604,6 +660,7 @@ fn watch() {
 /// ahead of the file's extension.
 fn write(asked: &Asked, mut stage: std::sync::MutexGuard<'_, Stage>, after: f64, mark: &str) {
     stage.writing = true;
+    let hitch = mark.starts_with("hitch");
     let before = stage.before.take().unwrap_or_default();
     let kind = asked.file.extension().map_or("json".into(), |e| e.to_string_lossy().into_owned());
     // Several recordings: a file each.
@@ -621,8 +678,11 @@ fn write(asked: &Asked, mut stage: std::sync::MutexGuard<'_, Stage>, after: f64,
         super::report::write(&file, data, &before, &after, crate::host::timeline_stamps());
         crate::host::timeline_restart();
         let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
-        (stage.began, stage.frames, stage.writing) = (false, 0, false);
+        (stage.began, stage.frames, stage.writing, stage.longest) = (false, 0, false, 0);
         stage.made += 1;
+        if hitch {
+            stage.kept += 1;
+        }
     };
     if std::thread::Builder::new().name("victory-timeline".into()).spawn(write).is_err() {
         tracing::warn!("no thread to write the timeline");

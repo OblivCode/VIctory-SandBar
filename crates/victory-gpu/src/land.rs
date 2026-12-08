@@ -56,6 +56,12 @@ fn threads() -> usize {
     })
 }
 
+/// Whether `VICTORY_LAND_READS` makes landed pages no-access
+/// (`crate::readback` leaves them to it).
+pub(crate) fn reads_on() -> bool {
+    reads::on()
+}
+
 /// Whether views of the title's pages are written through one of ours.
 fn beside_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -561,6 +567,14 @@ impl Notes {
         if self.pages.is_empty() && self.direct.is_empty() {
             return;
         }
+        // (Each piece told `crate::heapclass` when it was landed.)
+        if crate::heapclass::arms() {
+            return crate::heapclass::landing(|| self.flush_notes());
+        }
+        self.flush_notes();
+    }
+
+    fn flush_notes(&mut self) {
         let noting = std::time::Instant::now();
         if !self.direct.is_empty() {
             crate::watch::landed_direct(&self.direct);
@@ -621,8 +635,46 @@ pub(crate) unsafe fn piece(
     notes: &mut Notes,
     copy: *const crate::shadow::Shadow,
 ) -> u64 {
-    // SAFETY: the caller's.
-    unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) }
+    let census = crate::readback::on() && !copy.is_null();
+    let classes = crate::heapclass::arms();
+    if !census && !classes {
+        // SAFETY: the caller's.
+        return unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) };
+    }
+    // `crate::readback`: what the piece cost and which pages it put.
+    let started = std::time::Instant::now();
+    if census {
+        let _ = crate::readback::pages_put();
+    }
+    // `VICTORY_HEAP_CLASSES`: the other copies of these bytes are disarmed,
+    // the copy they came out of, which holds them, is not
+    // (`crate::heapclass::landing`).
+    let put = if classes {
+        // SAFETY: the caller's.
+        crate::heapclass::landing(|| unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) })
+    } else {
+        // SAFETY: the caller's.
+        unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) }
+    };
+    if census {
+        let ns = started.elapsed().as_nanos() as u64;
+        let pages = crate::readback::pages_put();
+        let fetched: usize = parts.iter().map(|p| p.1 - p.0).sum();
+        // SAFETY: the job holds its copies until it is done (`Notes::flush`).
+        let copy = unsafe { &*copy };
+        let beside = crate::readback::was_beside();
+        crate::readback::landed(copy.readback_key(), || copy.readback_facts(), fetched as u64, put, ns, &pages, beside);
+    }
+    if classes {
+        let len = parts.last().map_or(0, |p| p.1) as u64;
+        if copy.is_null() {
+            crate::heapclass::written(title as u64, len);
+        } else {
+            // SAFETY: the caller holds the copy it lands through.
+            unsafe { &*copy }.class_landed(title as u64, len);
+        }
+    }
+    put
 }
 
 /// [`piece`], and whether a view of ours is looked for.
@@ -649,6 +701,9 @@ unsafe fn piece_at(
     // ([`anytime`]), or the title's own address.
     let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
     let beside = if reading.is_some() || beside && anytime() { crate::inplace::beside(title, end) } else { None };
+    if crate::readback::on() {
+        crate::readback::piece_beside(beside.is_some());
+    }
     count(stat::PIECES, 1);
     count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
     // The pages that differ, before any is written: none, and the guard
@@ -702,6 +757,7 @@ unsafe fn piece_at(
         if reads::on() {
             reads::again(from, to - from);
         }
+        crate::readback::again(from, to - from);
         // (Bytes an earlier landing left waiting there go in first.)
         lazy::settle(from, to - from);
         crate::watch::landing_open_guards(from, to - from);
@@ -709,6 +765,14 @@ unsafe fn piece_at(
         spent(stat::NOTES, opening);
     }
     let into = beside.unwrap_or(title);
+    // `VICTORY_CPU_NEWER_DIRECT`: what is put where another copy in the
+    // card's memory keeps the memory from its refreshes is kept, so that its
+    // take of what the CPU wrote leaves it out (`crate::cpudirect`).
+    let over = crate::cpudirect::on().then(|| {
+        // SAFETY: the caller's copy, held for the landing (or none).
+        let id = unsafe { copy.as_ref() }.map_or(0, crate::shadow::Shadow::id);
+        crate::cpudirect::over(id, title, title + end)
+    });
     let since = crate::watch::changes();
     let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
     let mut span: Option<(usize, usize)> = None;
@@ -742,11 +806,26 @@ unsafe fn piece_at(
             // (What was new to the first try was new.)
             done.new = done.new.max(1);
         }
+        if done.new > 0
+            && let Some(over) = over
+        {
+            // SAFETY: the caller's: `now` holds the piece's parts.
+            crate::cpudirect::landed_over(over, title + from, unsafe { std::slice::from_raw_parts(now.add(from), n) });
+        }
+        #[cfg(feature = "diagnostics")]
+        if done.new > 0 && crate::cpunewer::on() {
+            // SAFETY: the caller's: `now` holds the piece's parts.
+            let landed = unsafe { std::slice::from_raw_parts(now.add(from), n) };
+            crate::cpunewer::landed(title + from, landed, if take { crate::cpunewer::who::LANDED_CARD } else { crate::cpunewer::who::LANDED_PC });
+        }
         blocks += done.new;
         dwords += done.dwords;
         missing += u64::from(!done.there);
         if done.new > 0 {
             new_pages += 1;
+            if crate::readback::on() {
+                crate::readback::page_put((title + from) / PAGE);
+            }
             if beside.is_some() {
                 let page = (title + from) / PAGE;
                 // (Two parts in one page.)

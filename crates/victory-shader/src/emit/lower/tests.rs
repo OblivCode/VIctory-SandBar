@@ -1349,6 +1349,41 @@ fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
         "scrub_nan must select 0.0 on NaN/Inf"
     );
 
+    // `VICTORY_HWRT_LIVE=1`: the scrub reads the flags (once) from
+    // `SLOT_LIVE`; of a buffer store's words only those computed as floats
+    // are touched.
+    {
+        use crate::emit::shader::{LIVE_IMAGE, LIVE_RAW, SLOT_LIVE};
+        let was = crate::emit::TEST_LIVE.replace(Some(true));
+        assert!(l.s.root_uavs.iter().all(|r| r.0 != SLOT_LIVE));
+        let live = l.scrub_nan(sample, LIVE_IMAGE, None);
+        assert_ne!(live, sample);
+        let flags = l.live_flags();
+        assert_eq!(l.live_flags(), flags, "read once");
+        assert_eq!(l.s.root_uavs.iter().filter(|r| r.0 == SLOT_LIVE).count(), 1);
+        let word = l.as_int(sample);
+        let mut args = vec![zero, zero, zero, word, word];
+        l.live_scrub_args(&mut args, 3, &[false, true], false, LIVE_RAW, None);
+        assert_eq!(args[3], word, "a word not known as a float is left alone");
+        assert_ne!(args[4], word, "a float is scrubbed");
+        crate::emit::TEST_LIVE.set(was);
+    }
+
+    // `VICTORY_NAN_SCRUB_INF_CLAMP=1`: NaN still 0, an infinity ±65504 (its
+    // sign or'ed onto 0x477F_E000), both found by integer compares.
+    let preds_before_inf = l.s.m.cmp_preds().len();
+    let held = l.scrub_nan_form(sample, true);
+    let inf_preds = &l.s.m.cmp_preds()[preds_before_inf..];
+    assert!(inf_preds.iter().all(|&p| p == pred::EQ || p == pred::IUGT), "integer compares only: {inf_preds:?}");
+    assert!(inf_preds.contains(&pred::EQ) && inf_preds.contains(&pred::IUGT));
+    let Some((_, t, inner)) = l.s.m.select_operands(held) else { panic!("a select") };
+    assert_eq!(t, zero, "NaN is 0");
+    assert!(
+        matches!(l.s.m.select_operands(inner), Some((_, t, f)) if t != zero && f == sample),
+        "an infinity is held, anything else kept"
+    );
+    assert_eq!(f32::from_bits(0x477F_E000), 65504.0);
+
     let preds_before_clamp = l.s.m.cmp_preds().len();
     let clamped = l.clamp_hdr_value(sample);
     let clamp_preds = &l.s.m.cmp_preds()[preds_before_clamp..];

@@ -79,6 +79,40 @@ fn measured<T>(name: &'static str, bytes: usize, call: impl FnOnce() -> T) -> T 
     result
 }
 
+/// `VICTORY_TIMELINE_SLOW_QUERY=<ms>` (diagnostics, with the timeline; off
+/// by default): a `VirtualQuery` that took longer logs its call stack, the
+/// first 64 of them, so the callers that wait for the address space's lock
+/// (behind the title's remaps) are named. Resolved with this build's own
+/// symbols, on this machine.
+fn slow_query_stack(started: std::time::Instant) {
+    static MS: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    thread_local!(static INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    let Some(ms) = *MS.get_or_init(|| std::env::var("VICTORY_TIMELINE_SLOW_QUERY").ok().and_then(|v| v.trim().parse().ok())) else {
+        return;
+    };
+    let took = started.elapsed().as_secs_f64() * 1000.0;
+    if took < ms || INSIDE.with(|i| i.replace(true)) {
+        return;
+    }
+    if SAID.fetch_add(1, Ordering::Relaxed) < 64 {
+        let mut ips = [std::ptr::null_mut::<std::ffi::c_void>(); 32];
+        // SAFETY: a buffer of 32 pointers; this thread's own stack.
+        let n = unsafe { windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(0, 32, ips.as_mut_ptr(), std::ptr::null_mut()) };
+        // SAFETY: this process's own image.
+        let base = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) } as usize;
+        let frames: Vec<String> = ips[..usize::from(n)]
+            .iter()
+            .map(|&ip| {
+                let ip = ip as usize;
+                if ip >= base && ip - base < 0x1000_0000 { format!("exe+{:#x}", ip - base) } else { format!("{ip:#x}") }
+            })
+            .collect();
+        tracing::info!(took_ms = format_args!("{took:.2}"), thread = ?std::thread::current().name(), frames = %frames.join(" "), "slow VirtualQuery (VICTORY_TIMELINE_SLOW_QUERY)");
+    }
+    INSIDE.with(|i| i.set(false));
+}
+
 /// The function `name` of the table, as the system has it.
 fn real(name: &str) -> usize {
     TABLE.iter().find(|t| t.0 == name).map_or(0, |t| t.1.load(Ordering::Relaxed))
@@ -192,7 +226,10 @@ wrapped! {
         measured("ReadProcessMemory", size, || unsafe { real(process, at, to, size, done) })
     };
     24 VirtualQuery(at: Handle, info: Handle, size: usize) -> usize => |real: unsafe extern "system" fn(Handle, Handle, usize) -> usize| {
-        measured("VirtualQuery", 0, || unsafe { real(at, info, size) })
+        let started = std::time::Instant::now();
+        let got = measured("VirtualQuery", 0, || unsafe { real(at, info, size) });
+        slow_query_stack(started);
+        got
     };
     25 VirtualAlloc(at: Handle, size: usize, kind: u32, protect: u32) -> Handle => |real: unsafe extern "system" fn(Handle, usize, u32, u32) -> Handle| {
         measured("VirtualAlloc", size, || unsafe { real(at, size, kind, protect) })
@@ -207,13 +244,32 @@ wrapped! {
         released("_Mtx_unlock", lock);
         unsafe { real(lock) }
     };
-    29 TryEnterCriticalSection(lock: Handle) -> u8 => |real: unsafe extern "system" fn(Handle) -> u8| unsafe { real(lock) };
-    30 TryAcquireSRWLockExclusive(lock: Handle) -> u8 => |real: unsafe extern "system" fn(Handle) -> u8| unsafe { real(lock) };
-    31 TryAcquireSRWLockShared(lock: Handle) -> u8 => |real: unsafe extern "system" fn(Handle) -> u8| unsafe { real(lock) };
+    29 WaitForMultipleObjectsEx(count: u32, objects: *const Handle, all: i32, ms: u32, alertable: i32) -> u32 => |real: unsafe extern "system" fn(u32, *const Handle, i32, u32, i32) -> u32| {
+        // (Named by the first of them.)
+        // SAFETY: the caller passes `count` handles.
+        let first = if count > 0 && !objects.is_null() { (unsafe { *objects }) as u64 } else { 0 };
+        wait("WaitForMultipleObjectsEx", first, || unsafe { real(count, objects, all, ms, alertable) })
+    };
+    30 SignalObjectAndWait(signal: Handle, object: Handle, ms: u32, alertable: i32) -> u32 => |real: unsafe extern "system" fn(Handle, Handle, u32, i32) -> u32| {
+        released("SignalObjectAndWait", signal);
+        wait("SignalObjectAndWait", object as u64, || unsafe { real(signal, object, ms, alertable) })
+    };
+    31 SwitchToThread() -> i32 => |real: unsafe extern "system" fn() -> i32| {
+        wait("SwitchToThread", 0, || unsafe { real() })
+    };
+    32 GetQueuedCompletionStatus(port: Handle, bytes: Handle, key: Handle, overlapped: Handle, ms: u32) -> i32 => |real: unsafe extern "system" fn(Handle, Handle, Handle, Handle, u32) -> i32| {
+        wait("GetQueuedCompletionStatus", port as u64, || unsafe { real(port, bytes, key, overlapped, ms) })
+    };
+    33 GetQueuedCompletionStatusEx(port: Handle, entries: Handle, count: u32, removed: Handle, ms: u32, alertable: i32) -> i32 => |real: unsafe extern "system" fn(Handle, Handle, u32, Handle, u32, i32) -> i32| {
+        wait("GetQueuedCompletionStatusEx", port as u64, || unsafe { real(port, entries, count, removed, ms, alertable) })
+    };
+    34 TryEnterCriticalSection(lock: Handle) -> u8 => |real: unsafe extern "system" fn(Handle) -> u8| unsafe { real(lock) };
+    35 TryAcquireSRWLockExclusive(lock: Handle) -> u8 => |real: unsafe extern "system" fn(Handle) -> u8| unsafe { real(lock) };
+    36 TryAcquireSRWLockShared(lock: Handle) -> u8 => |real: unsafe extern "system" fn(Handle) -> u8| unsafe { real(lock) };
 }
 
 /// The wrappers from here on are there for their real functions only.
-const ONLY_REAL: usize = 29;
+const ONLY_REAL: usize = 34;
 
 /// Asks the system for the real functions, and points our own import table
 /// at the wrappers: once, if a timeline is wanted.

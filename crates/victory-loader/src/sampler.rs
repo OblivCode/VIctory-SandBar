@@ -324,6 +324,7 @@ fn sample(thread: HANDLE, buffers: &mut Buffers) -> bool {
     let Some(len) = got else {
         return false;
     };
+    regs::noted(&context.0);
     buffers.copy[len..len + COPY_SLACK].fill(0);
     unwind_copy(context.0, &buffers.copy, len, &mut buffers.frames, DEPTH);
     !buffers.frames.is_empty()
@@ -684,6 +685,7 @@ impl Sampler {
                 .collect();
             report.push_str(&top_text(group, &threads, &top));
         }
+        regs::write(&self.dir);
         std::fs::write(self.dir.join("profile-top.txt"), report)
     }
 
@@ -1050,5 +1052,80 @@ mod tests {
         let folded = fold(stacks.iter().map(|(s, c)| ("victory-busy-7", s.as_slice(), *c)));
         assert!(folded.iter().all(|l| l.starts_with("victory-busy-7;")));
         assert!(folded.iter().any(|l| l.contains("spin_for_the_sampler")));
+    }
+}
+
+/// `VICTORY_PROFILE_REGS=<hex>`: for samples whose instruction lies in the
+/// title function starting at that offset in its image (as `profile-top.txt`
+/// names it, `fn_<hex>`), the general registers, written to
+/// `profile-regs.txt`: per instruction (offset in the function), how often,
+/// and per register its most frequent values. A loop's pointer is among them:
+/// which allocation it lies in says what the loop reads. Off by default.
+mod regs {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    const NAMES: [&str; 16] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+    /// At most this many samples kept.
+    const MOST: usize = 200_000;
+
+    static SEEN: Mutex<Vec<(u32, [u64; 16])>> = Mutex::new(Vec::new());
+
+    fn asked() -> Option<u32> {
+        static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        *ASKED.get_or_init(|| {
+            let v = std::env::var("VICTORY_PROFILE_REGS").ok()?;
+            u32::from_str_radix(v.trim().trim_start_matches("0x").trim_start_matches("fn_"), 16).ok()
+        })
+    }
+
+    /// After the thread is resumed: its registers kept if its instruction is in
+    /// the asked function.
+    pub(super) fn noted(c: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) {
+        let Some(want) = asked() else { return };
+        let rip = c.Rip;
+        let Some(base) = crate::threads::title_image_at(rip as usize) else { return };
+        if super::function_start(rip) != Some(want) {
+            return;
+        }
+        let r = [c.Rax, c.Rcx, c.Rdx, c.Rbx, c.Rsp, c.Rbp, c.Rsi, c.Rdi, c.R8, c.R9, c.R10, c.R11, c.R12, c.R13, c.R14, c.R15];
+        let at = (rip - base as u64) as u32 - want;
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() < MOST {
+            seen.push((at, r));
+        }
+    }
+
+    pub(super) fn write(dir: &std::path::Path) {
+        let Some(want) = asked() else { return };
+        let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut out = format!("registers in title fn_{want:x} (VICTORY_PROFILE_REGS): {} samples
+", seen.len());
+        let mut at: HashMap<u32, u64> = HashMap::new();
+        for (a, _) in &seen {
+            *at.entry(*a).or_default() += 1;
+        }
+        let mut at: Vec<_> = at.into_iter().collect();
+        at.sort_by_key(|x| std::cmp::Reverse(x.1));
+        out.push_str("by instruction (offset in the function: samples):");
+        for (a, n) in at.iter().take(24) {
+            out.push_str(&format!(" +{a:#x}:{n}"));
+        }
+        out.push('\n');
+        for (i, name) in NAMES.iter().enumerate() {
+            let mut vals: HashMap<u64, u64> = HashMap::new();
+            for (_, r) in &seen {
+                *vals.entry(r[i]).or_default() += 1;
+            }
+            let distinct = vals.len();
+            let mut vals: Vec<_> = vals.into_iter().collect();
+            vals.sort_by_key(|x| std::cmp::Reverse(x.1));
+            out.push_str(&format!("{name} ({distinct} distinct):"));
+            for (v, n) in vals.iter().take(8) {
+                out.push_str(&format!(" {v:#x}x{n}"));
+            }
+            out.push('\n');
+        }
+        let _ = std::fs::write(dir.join("profile-regs.txt"), out);
     }
 }

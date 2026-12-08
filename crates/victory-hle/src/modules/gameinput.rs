@@ -4070,7 +4070,24 @@ mod host {
     /// What `VICTORY_KEYS` times count from: when input started, or with
     /// [`from_world`] the world's first frame (none before it).
     fn script_base(start: Instant, world: Option<Instant>, from_world: bool) -> Option<Instant> {
+        if from_character() {
+            return victory_gpu::character_since();
+        }
         if from_world { world } else { Some(start) }
+    }
+
+    /// `VICTORY_KEYS_FROM=character`: scripted keys count from the first
+    /// frame that shows the player's character (`victory_gpu::character_since`:
+    /// after the world's first shot and its cut to black), none before it.
+    fn from_character() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("VICTORY_KEYS_FROM").is_ok_and(|v| v.trim().eq_ignore_ascii_case("character"));
+            if on {
+                tracing::info!("scripted keys count from the character's first frame (VICTORY_KEYS_FROM=character)");
+            }
+            on
+        })
     }
 
     /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for

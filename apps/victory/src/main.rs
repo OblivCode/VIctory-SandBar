@@ -6,6 +6,7 @@
 mod census;
 mod inspect;
 #[cfg(windows)]
+mod nvprofile;
 mod play;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;

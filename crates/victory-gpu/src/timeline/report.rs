@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
-use super::record::{COMPUTE, COPY_QUEUE, DEPTH, Data, Event, Kind, frequency};
+use super::record::{COMPUTE, COPY_QUEUE, PLAN, DEPTH, Data, Event, Kind, frequency};
 
 /// The process's threads at a moment.
 #[derive(Default)]
@@ -84,8 +84,8 @@ impl Threads {
     }
 }
 
-/// Names of addresses.
-pub(super) struct Names {
+/// Names of addresses (also for `crate::arena::probe`'s sites).
+pub(crate) struct Names {
     known: HashMap<usize, String>,
     symbols: Option<Symbols>,
 }
@@ -151,7 +151,7 @@ impl Symbols {
 }
 
 impl Names {
-    pub(super) fn new() -> Names {
+    pub(crate) fn new() -> Names {
         Names {
             known: HashMap::new(),
             symbols: Symbols::load(),
@@ -181,7 +181,7 @@ impl Names {
 
     /// A name for `address`: our own functions by their names, others by
     /// their module and place in it.
-    fn of(&mut self, address: usize) -> String {
+    pub(crate) fn of(&mut self, address: usize) -> String {
         if let Some(name) = self.known.get(&address) {
             return name.clone();
         }
@@ -246,6 +246,9 @@ pub(super) struct Run {
     pub(super) on: (u64, u64),
     /// A submission of a compute queue of the title's.
     pub(super) compute: bool,
+    /// The two queues' plan for it: planned at all (1), on the compute queue
+    /// (2), behind a wait for the other queue (4).
+    pub(super) plan: u8,
 }
 
 /// What was recorded, by thread and in order.
@@ -293,7 +296,7 @@ impl Trace {
                 }),
                 Kind::Wake => trace.wakes.entry(e.a).or_default().push((e.t0, e.thread)),
                 Kind::Sent => {
-                    let at = e.b & !COMPUTE;
+                    let at = e.b & !COMPUTE & !(7 << PLAN);
                     let on = (at as usize).checked_sub(1).and_then(|at| stamps.get(at)).copied().unwrap_or((0, 0));
                     trace.runs.push(Run {
                         fence: e.a,
@@ -302,6 +305,7 @@ impl Trace {
                         thread: e.thread,
                         on,
                         compute: e.b & COMPUTE != 0,
+                        plan: ((e.b >> PLAN) & 7) as u8,
                     });
                     trace.spans.entry(e.thread).or_default().push(i);
                 }
@@ -482,6 +486,58 @@ impl Trace {
 /// The cause of what a thread did outside every span.
 const OUTSIDE: &str = "outside our spans";
 
+/// What [`overlap`] finds.
+struct Overlap {
+    /// When each submission would be done.
+    ends: Vec<u64>,
+    /// The compute queue's running while the direct queue runs too.
+    beside: u64,
+    /// How much sooner the submissions would be done, summed.
+    sooner: u64,
+    compute: usize,
+    free: usize,
+    unplanned: usize,
+}
+
+/// The submissions `runs` (when sent, when begun and done on the card, the
+/// plan's bits; in the order sent) on two queues: each begins when it is
+/// sent, its queue is free and, if it waits, the other queue has done what
+/// was sent to it before; it runs as long as it did. An upper bound: the
+/// card runs two queues' work no faster than it can, and what is sent would
+/// be sent sooner too. `None`: none was planned.
+fn overlap(runs: &[(u64, u64, u64, u8)]) -> Option<Overlap> {
+    if runs.iter().all(|r| r.3 & 1 == 0) {
+        return None;
+    }
+    let mut o = Overlap { ends: Vec::new(), beside: 0, sooner: 0, compute: 0, free: 0, unplanned: 0 };
+    let mut free_at = [0u64; 2];
+    let mut direct: Vec<(u64, u64)> = Vec::new();
+    let mut computes: Vec<(u64, u64)> = Vec::new();
+    for &(sent, begun, done, plan) in runs {
+        let q = usize::from(plan & 3 == 3);
+        let waits = plan & 1 == 0 || plan & 4 != 0;
+        let begin = sent.max(free_at[q]).max(if waits { free_at[1 - q] } else { 0 });
+        // Never later than it was: the one queue's order is the worst case.
+        let end = (begin + (done - begun)).min(done);
+        let begin = end - (done - begun).min(end);
+        free_at[q] = end;
+        o.ends.push(end);
+        o.sooner += done - end;
+        o.unplanned += usize::from(plan & 1 == 0);
+        if q == 1 {
+            o.compute += 1;
+            o.free += usize::from(!waits);
+            computes.push((begin, end));
+        } else {
+            direct.push((begin, end));
+        }
+    }
+    for &(a, b) in &computes {
+        o.beside += direct.iter().map(|&(c, d)| b.min(d).saturating_sub(a.max(c))).sum::<u64>();
+    }
+    Some(o)
+}
+
 fn ms(ticks: u64) -> f64 {
     ticks as f64 * 1e3 / frequency() as f64
 }
@@ -591,6 +647,29 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
         ms(running) / frames,
         compute.len() as f64 / frames
     );
+    // With the plan (`VICTORY_ASYNC_QUEUE=plan`): the same submissions, sent
+    // when they were and running as long as they did, on two queues.
+    let timed: Vec<(u64, u64, u64, u8)> =
+        runs.iter().filter(|r| r.on.1 > r.on.0 && r.on.1 > start && r.on.0 < stop).map(|r| (r.t1, r.on.0, r.on.1, r.plan)).collect();
+    if let Some(o) = overlap(&timed) {
+        let _ = writeln!(
+            text,
+            "on two queues as planned (VICTORY_ASYNC_QUEUE=plan; each submission sent when it was and running as long as it did, a \
+             waiting one behind everything sent to the other queue before it): {:.2} ms a frame of the compute queue's running beside \
+             the direct queue's, the submissions done {:.2} ms sooner in the mean and the last before a present {:.2} ms sooner; {} \
+             of {} on the compute queue, {} without a wait, {} not planned (taken as the direct queue's)",
+            ms(o.beside) / frames,
+            ms(o.sooner) / timed.len().max(1) as f64,
+            {
+                let ends: Vec<u64> = trace.frames.iter().filter_map(|f| timed.iter().zip(&o.ends).filter(|(t, _)| t.2 <= f.0).map(|(t, &e)| t.2.saturating_sub(e)).next_back()).collect();
+                ms(ends.iter().sum::<u64>()) / ends.len().max(1) as f64
+            },
+            o.compute,
+            timed.len(),
+            o.free,
+            o.unplanned
+        );
+    }
 
     // Threads.
     let rate = (after.cycles.saturating_sub(before.cycles)) as f64 / ms(after.ticks.saturating_sub(before.ticks)).max(1e-9);
@@ -1069,5 +1148,18 @@ mod tests {
         assert!(json.starts_with(b"{\"traceEvents\""));
         let text = summary(&trace, &mut names, &data.stacks, &Threads::now(), &Threads::now());
         assert!(text.contains("frames in"));
+    }
+
+    /// Two queues as planned: a compute submission without a wait runs
+    /// beside the direct one before it; one that waits comes behind it, as
+    /// it did; without a plan there is nothing to say.
+    #[test]
+    fn overlap_of_a_planned_compute_submission() {
+        // Sent at 0 and 1; ran 10-20 and 20-30 on the one queue.
+        assert!(overlap(&[(0, 10, 20, 0), (1, 20, 30, 0)]).is_none());
+        let o = overlap(&[(0, 10, 20, 1), (1, 20, 30, 3)]).unwrap();
+        assert_eq!((o.ends.clone(), o.beside, o.sooner, o.compute, o.free), (vec![10, 11], 9, 29, 1, 1));
+        let o = overlap(&[(0, 10, 20, 1), (1, 20, 30, 7)]).unwrap();
+        assert_eq!((o.ends.clone(), o.beside, o.free), (vec![10, 20], 0, 0));
     }
 }

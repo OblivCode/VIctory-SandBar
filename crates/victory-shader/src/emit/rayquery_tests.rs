@@ -346,3 +346,35 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
     }
     assert_eq!(invalid, 0, "every lifted program validates");
 }
+
+/// `cargo test -p victory-shader --features host rayquery_tests -- --ignored`
+/// with `VICTORY_HWRT_SHADER` the path of a local copy of the title's compute
+/// program `f22a76fcb967ee59` (never in the repository). Its two interior
+/// tests (structure 232) commit the nearest back face and keep the nearest
+/// front face in a running minimum; with DXR's order a front face behind the
+/// committed back face could be in it, and the program compares it with
+/// tolerances from its constants (interiors flicker). Those minima, and the
+/// `v_min_f32` one its second and third queries carry, are kept only below
+/// `CommittedRayT`; the program still validates.
+#[test]
+#[ignore = "reads a local program of the title (VICTORY_HWRT_SHADER)"]
+fn a_running_minimum_of_hit_distances_keeps_only_those_before_the_hit() {
+    let Some(path) = std::env::var_os("VICTORY_HWRT_SHADER") else {
+        eprintln!("VICTORY_HWRT_SHADER not set: skipped");
+        return;
+    };
+    let bytes = std::fs::read(&path).expect("the program");
+    let _g = HwRt::on(true);
+    let mut hs = super::translate(&bytes).expect("translated");
+    assert_eq!((hs.ray_queries.lifted, hs.ray_queries.found), ([5, 0], [5, 0]));
+    let min_t = lower::rayquery::TEST_MIN_T.with_borrow(Clone::clone);
+    let flagged: Vec<usize> = min_t.iter().map(|q| q.iter().filter(|&&m| m).count()).collect();
+    // Q1 and Q2: the `v_min_f32` of one material class; Q3 and Q4: the
+    // nearest front face (their only accumulator).
+    assert_eq!(flagged, [0, 1, 1, 1, 1]);
+    assert_eq!(min_t[3], [true]);
+    assert_eq!(min_t[4], [true]);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut hs.dxil).expect("the lifted program validates");
+    }
+}

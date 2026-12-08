@@ -150,6 +150,17 @@ pub(crate) fn nan_scrub() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_NAN_SCRUB_INF_CLAMP=1` (off by default; with `VICTORY_NAN_SCRUB=1`):
+/// the scrub gives an infinity the largest finite half of its sign (±65504)
+/// instead of 0, as Darner's `nan_guard` (Darner 3ea0bbe) does: a highlight
+/// that overflowed stays the brightest value a half-float target holds
+/// rather than becoming a black hole in reflections and their history. NaN
+/// is still 0. In the shader cache key while on.
+pub(crate) fn nan_scrub_inf_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB_INF_CLAMP").is_some_and(|v| v == "1"))
+}
+
 /// Whether dword-or-wider `buffer_load_*`/`buffer_store_*` clear the two low
 /// bits of their byte address, as the console does in DWORD alignment mode
 /// (RDNA2 ISA 8.1.7). `VICTORY_VMEM_ALIGN4=0`: off. A console that runs
@@ -423,6 +434,9 @@ struct Lower<'a> {
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
+    /// `VICTORY_HWRT_LIVE=1`: the flags dword of `SLOT_LIVE`, read once in
+    /// the entry block ([`Lower::live_flags`]).
+    live_flags: Option<V>,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
@@ -1773,6 +1787,7 @@ impl<'a> Lower<'a> {
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
+            live_flags: None,
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
@@ -2780,8 +2795,10 @@ impl<'a> Lower<'a> {
             && !self.writes_uavs
             && !self.s.has_heap_uav
             && !self.emitted_real_discard
-            && self.s.root_uavs.len() == 1
-            && self.s.root_uavs[0].0 == super::shader::SLOT_SAMPLED
+            // (`SLOT_LIVE` too, `VICTORY_HWRT_LIVE=1`: ours alike, read
+            // for flags and counted into, never what the picture needs.)
+            && !self.s.root_uavs.is_empty()
+            && self.s.root_uavs.iter().all(|r| r.0 == super::shader::SLOT_SAMPLED || r.0 == super::shader::SLOT_LIVE)
             && let StageIo::Ps { db_shader_control, .. } = &self.x.native.io
             && (matches!((*db_shader_control >> 4) & 3, 1 | 3)
                 || (*db_shader_control & super::DEPTH_BEFORE_SHADER) != 0)
@@ -3963,12 +3980,16 @@ impl<'a> Lower<'a> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
+            let known = if super::hw_rt_live() { self.known_floats(inst, d, n) } else { Vec::new() };
             let (h, byte) = self.memory(lo, hi, guard, true);
             let mut args = vec![h, byte, iu];
             args.extend(&vals);
             args.resize(3 + 4, iu);
             args.push(self.s.m.i8((1u8 << n) - 1));
             args.push(align);
+            if known.contains(&true) {
+                self.live_scrub_args(&mut args, 3, &known, false, super::shader::LIVE_GLOBAL, guard);
+            }
             let at = self.begin_guarded(guard);
             self.s
                 .op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
@@ -4378,23 +4399,150 @@ impl<'a> Lower<'a> {
     /// colours pixel shaders write and on float image stores: one such value reaching the
     /// title's bloom, blur or the upscaler spreads into black patches that stay in its
     /// history (black blobs on NVIDIA). Not what the console does, so it is a switch.
-    fn scrub_nan(&mut self, f: V) -> V {
+    /// With `VICTORY_HWRT_LIVE=1` instead, as the flags say while the title
+    /// runs ([`Self::live_scrub`]); `kind` is the store's (`LIVE_COLOUR`,
+    /// `LIVE_IMAGE`), `guard` the lanes that store.
+    fn scrub_nan(&mut self, f: V, kind: u32, guard: Option<V>) -> V {
+        if super::hw_rt_live() {
+            return self.live_scrub(f, kind, super::shader::LIVE_SCRUB_IMAGES, guard);
+        }
         if !nan_scrub() {
             return f;
         }
         self.scrub_nan_value(f)
     }
 
+    /// `VICTORY_HWRT_LIVE=1`: the flags dword of `SLOT_LIVE`, loaded once in
+    /// the entry block (so it holds wherever it is used).
+    pub(super) fn live_flags(&mut self) -> V {
+        if let Some(v) = self.live_flags {
+            return v;
+        }
+        use super::shader::{LIVE_FLAGS, SLOT_LIVE};
+        let h = self.s.root_uav_handle(SLOT_LIVE);
+        let e = self.s.entry;
+        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let (iu, mask, align) = (self.s.m.undef(i32t), self.s.m.i8(1), self.s.m.i32(4));
+        let at = self.s.m.i32(LIVE_FLAGS * 4);
+        let r = self.s.op(e, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[h, at, iu, mask, align]);
+        let w = self.s.m.extract(e, r, 0);
+        let v = self.s.m.cast(e, Cast::Bitcast, w, i32t);
+        self.live_flags = Some(v);
+        v
+    }
+
+    /// `VICTORY_HWRT_LIVE=1`: whether `flag` is set now (an `i1`).
+    pub(super) fn live_on(&mut self, flag: u32) -> V {
+        let flags = self.live_flags();
+        let c = self.cur;
+        let k = self.s.m.i32(flag);
+        let set = self.s.m.bin(c, Bin::And, flags, k);
+        let zero = self.s.m.i32(0);
+        self.s.m.cmp(c, pred::NE, set, zero)
+    }
+
+    /// `VICTORY_HWRT_LIVE=1`: `f` (a float stored by a store of `kind`) with
+    /// NaN made 0 and an infinity 0, or ±65504 with `LIVE_INF_CLAMP`, where
+    /// `flag` is set; as it is otherwise. In diagnostics builds a non-finite
+    /// value is counted in `SLOT_LIVE` whatever the flags (of the lanes in
+    /// `guard`), so the counts say whether there are any without changing
+    /// the picture. Integer compares only, as [`Self::scrub_nan_value`].
+    fn live_scrub(&mut self, f: V, kind: u32, flag: u32, guard: Option<V>) -> V {
+        use super::shader::LIVE_INF_CLAMP;
+        let on = self.live_on(flag);
+        let clamp = self.live_on(LIVE_INF_CLAMP);
+        let c = self.cur;
+        let bits = self.as_int(f);
+        let mask = self.s.m.i32(0x7FFF_FFFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mask);
+        let inf = self.s.m.i32(0x7F80_0000);
+        let is_inf = self.s.m.cmp(c, pred::EQ, abs, inf);
+        let nan = self.s.m.cmp(c, pred::IUGT, abs, inf);
+        #[cfg(feature = "diagnostics")]
+        self.live_count(kind, nan, is_inf, guard);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (kind, guard);
+        let c = self.cur;
+        let zero = self.s.m.f32(0);
+        let sign_mask = self.s.m.i32(0x8000_0000);
+        let sign = self.s.m.bin(c, Bin::And, bits, sign_mask);
+        let half_max = self.s.m.i32(0x477F_E000);
+        let held = self.s.m.bin(c, Bin::Or, sign, half_max);
+        let held = self.as_float(held);
+        let inf_to = self.s.m.select(c, clamp, held, zero);
+        let fix_inf = self.s.m.bin(c, Bin::And, on, is_inf);
+        let fix_nan = self.s.m.bin(c, Bin::And, on, nan);
+        let f = self.s.m.select(c, fix_inf, inf_to, f);
+        self.s.m.select(c, fix_nan, zero, f)
+    }
+
+    /// Diagnostics builds, `VICTORY_HWRT_LIVE=1`: adds 1 to the NaN or
+    /// infinity count of `kind` in `SLOT_LIVE` for a lane (in `guard`) whose
+    /// value is either. Branches round the atomic: nothing is written while
+    /// every value is finite.
+    #[cfg(feature = "diagnostics")]
+    fn live_count(&mut self, kind: u32, nan: V, is_inf: V, guard: Option<V>) {
+        use super::shader::SLOT_LIVE;
+        let h = self.s.root_uav_handle(SLOT_LIVE);
+        let c = self.cur;
+        let mut bad = self.s.m.bin(c, Bin::Or, nan, is_inf);
+        if let Some(g) = guard {
+            bad = self.s.m.bin(c, Bin::And, bad, g);
+        }
+        let (nan_at, inf_at) = (self.s.m.i32((1 + 2 * kind) * 4), self.s.m.i32((2 + 2 * kind) * 4));
+        let byte = self.s.m.select(c, nan, nan_at, inf_at);
+        let at = self.begin_guarded(Some(bad));
+        let i32t = self.s.t.i32;
+        let (iu, add, one) = (self.s.m.undef(i32t), self.s.m.i32(0), self.s.m.i32(1));
+        self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, add, byte, iu, iu, one]);
+        self.end_guarded(at, &[]);
+    }
+
+    /// `VICTORY_HWRT_LIVE=1`: of the words a buffer or global store writes
+    /// (`args[first..]`, as i32 or, `typed`, f32), those the program
+    /// computed as floats (`known`) scrubbed as [`Self::live_scrub`] says for
+    /// buffers. Other words may be integers and are left alone.
+    fn live_scrub_args(&mut self, args: &mut [V], first: usize, known: &[bool], typed: bool, kind: u32, guard: Option<V>) {
+        use super::shader::LIVE_SCRUB_BUFFERS;
+        for (k, &float) in known.iter().enumerate() {
+            if !float {
+                continue;
+            }
+            let Some(&w) = args.get(first + k) else { continue };
+            let f = if typed { w } else { self.as_float(w) };
+            let f = self.live_scrub(f, kind, LIVE_SCRUB_BUFFERS, guard);
+            args[first + k] = if typed { f } else { self.as_int(f) };
+        }
+    }
+
     fn scrub_nan_value(&mut self, f: V) -> V {
+        self.scrub_nan_form(f, nan_scrub_inf_clamp())
+    }
+
+    /// [`Self::scrub_nan_value`], infinities held to ±65504 with `inf_clamp`.
+    fn scrub_nan_form(&mut self, f: V, inf_clamp: bool) -> V {
         // Integer bit test so host drivers (NVIDIA fast-math) cannot fold NaN checks away.
         let c = self.cur;
         let bits = self.as_int(f);
         let mask = self.s.m.i32(0x7FFF_FFFF);
         let abs = self.s.m.bin(c, Bin::And, bits, mask);
         let inf = self.s.m.i32(0x7F80_0000);
-        let bad = self.s.m.cmp(c, pred::IUGE, abs, inf);
         let zero = self.s.m.f32(0);
-        self.s.m.select(c, bad, zero, f)
+        if !inf_clamp {
+            let bad = self.s.m.cmp(c, pred::IUGE, abs, inf);
+            return self.s.m.select(c, bad, zero, f);
+        }
+        // `VICTORY_NAN_SCRUB_INF_CLAMP=1`: an infinity becomes ±65504 (its sign
+        // kept, `0x477F_E000` is 65504.0), NaN 0.
+        let is_inf = self.s.m.cmp(c, pred::EQ, abs, inf);
+        let nan = self.s.m.cmp(c, pred::IUGT, abs, inf);
+        let sign_mask = self.s.m.i32(0x8000_0000);
+        let sign = self.s.m.bin(c, Bin::And, bits, sign_mask);
+        let half_max = self.s.m.i32(0x477F_E000);
+        let held = self.s.m.bin(c, Bin::Or, sign, half_max);
+        let held = self.as_float(held);
+        let f = self.s.m.select(c, is_inf, held, f);
+        self.s.m.select(c, nan, zero, f)
     }
 
     fn unary(&mut self, op: u32, f: V) -> V {
@@ -4634,7 +4782,7 @@ impl<'a> Lower<'a> {
             // finite ones, and only where the finite one of two is 0.
             let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
             let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
+            if self.s.m.same_magnitude_source(a, b) || fa && fb || not_zero(self, a) || not_zero(self, b) {
                 return m;
             }
             let asked = match (fa, fb) {
@@ -6165,6 +6313,17 @@ impl<'a> Lower<'a> {
     }
 
     /// The values of VGPRs `reg..reg + n` as `inst` reads them.
+    /// Of `n` VGPRs from `op` an instruction reads, which hold a value a
+    /// float operation of the program wrote (`floats`).
+    fn known_floats(&self, inst: &Inst, op: &Operand, n: u8) -> Vec<bool> {
+        let Operand::Vector { reg, .. } = *op else {
+            return Vec::new();
+        };
+        (0..n)
+            .map(|k| inst.read(Reg::V(reg + u16::from(k))).is_some_and(|v| self.floats.contains_key(&v)))
+            .collect()
+    }
+
     fn vgprs(&mut self, inst: &Inst, op: &Operand, n: u8) -> Result<Vec<V>, Why> {
         let Operand::Vector { reg, .. } = *op else {
             return Err("a vector operand");
@@ -11027,7 +11186,7 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         let op = *v.src.get(k).ok_or("a missing operand")?;
-        let mut high = v.opsel >> k & 1 != 0;
+        let mut high = super::half_opsel(inst, v.opsel) >> k & 1 != 0;
         if let Some(sd) = v.sdwa {
             match sd.src_sel.get(k).copied().unwrap_or(6) {
                 4 => {}
@@ -11081,7 +11240,7 @@ impl<'a> Lower<'a> {
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a 16-bit result outside a VGPR");
         };
-        let mut high = v.opsel >> 3 & 1 != 0;
+        let mut high = super::half_opsel(inst, v.opsel) >> 3 & 1 != 0;
         // UNUSED_SEXT extends bit 15 only for WORD_0. WORD_1 has
         // nothing above it to extend, and its low word is zero-padded.
         let mut keep = true;
@@ -11245,7 +11404,7 @@ impl<'a> Lower<'a> {
                     return Err("an accumulator");
                 };
                 let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
-                let x = if v.opsel >> 3 & 1 != 0 {
+                let x = if super::half_opsel(inst, v.opsel) >> 3 & 1 != 0 {
                     let k16 = self.s.m.i32(16);
                     self.s.m.bin(c, Bin::LShr, x, k16)
                 } else {
@@ -13011,7 +13170,7 @@ impl<'a> Lower<'a> {
             }
             // `VICTORY_NAN_SCRUB=1` (see `scrub_nan`).
             for v in &mut vals {
-                *v = self.scrub_nan(*v);
+                *v = self.scrub_nan(*v, super::shader::LIVE_IMAGE, guard);
             }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
@@ -14106,8 +14265,15 @@ impl<'a> Lower<'a> {
         }
         if store {
             let regs = if d16 { count.div_ceil(2) } else { count };
-            let mut vals =
-                self.vgprs(inst, data.as_ref().ok_or("buffer store data")?, regs as u8)?;
+            let data_op = data.as_ref().ok_or("buffer store data")?;
+            // `VICTORY_HWRT_LIVE=1`: which words the program computed as
+            // floats (not d16 halves), the only ones its buffer scrub touches.
+            let known = if super::hw_rt_live() && !d16 {
+                self.known_floats(inst, data_op, regs as u8)
+            } else {
+                Vec::new()
+            };
+            let mut vals = self.vgprs(inst, data_op, regs as u8)?;
             if d16 {
                 // d16 data is taken as f16, widened for the 32-bit float
                 // store; through a view of an integer format it is a 16-bit
@@ -14184,6 +14350,10 @@ impl<'a> Lower<'a> {
             args.push(self.s.m.i8(if typed { 0xF } else { (1u8 << count) - 1 }));
             if !typed {
                 args.push(self.s.m.i32(4));
+            }
+            if known.contains(&true) {
+                let kind = if typed { super::shader::LIVE_TYPED } else { super::shader::LIVE_RAW };
+                self.live_scrub_args(&mut args, 3, &known, typed, kind, guard);
             }
             let at = self.begin_guarded(guard);
             let void = self.s.t.void;
@@ -14575,7 +14745,7 @@ impl<'a> Lower<'a> {
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => {
                     let f = self.as_float(x);
-                    (".f32", if colour { { let f = self.scrub_nan(f); self.clamp_hdr(f) } } else { f })
+                    (".f32", if colour { { let f = self.scrub_nan(f, super::shader::LIVE_COLOUR, guard); self.clamp_hdr(f) } } else { f })
                 }
                 9 => {
                     let f = match self.floats.get(&value) {
@@ -14585,7 +14755,7 @@ impl<'a> Lower<'a> {
                     // `VICTORY_NAN_SCRUB=1`: a colour a pixel shader writes is
                     // 0 where it is NaN, so one bad value does not spread
                     // through the title's blur and temporal passes.
-                    let f = if colour { let f = self.scrub_nan(f); self.clamp_hdr(f) } else { f };
+                    let f = if colour { let f = self.scrub_nan(f, super::shader::LIVE_COLOUR, guard); self.clamp_hdr(f) } else { f };
                     (".f32", f)
                 }
                 _ => (".i32", x),

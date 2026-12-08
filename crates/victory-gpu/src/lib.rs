@@ -36,6 +36,7 @@ pub mod cardpool;
 pub mod memory_model;
 #[cfg(windows)]
 mod arena;
+mod bink_planes;
 #[cfg(windows)]
 pub mod copycount;
 #[cfg(windows)]
@@ -48,6 +49,8 @@ pub mod screenshot;
 mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
+mod cardcensus;
+#[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 
 /// mimalloc instead of the Windows heap: our threads make and free many
@@ -59,6 +62,8 @@ mod copystat;
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod memprobe;
+#[cfg(windows)]
+mod poolprobe;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
@@ -155,6 +160,10 @@ pub fn take_settings_menu_wheel_notches() -> i32 {
 /// title's `XboxBvhBuilder` calls (`victory-hle`'s `xboxbvh` module).
 #[cfg(windows)]
 pub mod hwrt;
+/// Where the hardware ray-tracing path's inputs come from
+/// (`VICTORY_HWRT_SOURCES=1`, a measurement).
+#[cfg(windows)]
+mod rtsources;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
@@ -217,7 +226,21 @@ mod pairmiss;
 #[cfg(windows)]
 mod rtcard;
 #[cfg(windows)]
+mod rtlive;
+#[cfg(windows)]
 mod shadow;
+#[cfg(windows)]
+mod readback;
+#[cfg(windows)]
+mod shaderonly;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod unwatch;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod cpunewer;
+#[cfg(windows)]
+mod cpudirect;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod writers;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
@@ -262,6 +285,10 @@ mod facewatch;
 mod watch;
 #[cfg(windows)]
 mod texback;
+/// The title's declared CPU access of its heap 0/2 memory
+/// (`VICTORY_HEAP_CLASSES`, off by default), told by `victory-hle`'s hooks.
+#[cfg(windows)]
+pub mod heapclass;
 
 #[cfg(windows)]
 pub use spin::spin_stick;
@@ -341,6 +368,54 @@ pub(crate) fn world_frame(drawn: u64) {
     if WORLD_SINCE.get().is_none() && world_reached(before, drawn) && WORLD_SINCE.set(std::time::Instant::now()).is_ok() {
         tracing::info!(frames = frames_begun(), "the world: the first frame of 500 draws or more");
     }
+    character_frame(drawn.saturating_sub(before));
+}
+
+/// When the player's character was first shown: after the world's first
+/// frame the title holds a shot of the surroundings for as long as its
+/// loading takes, cuts to black for a second or so, then shows the
+/// character. The first frame of 500 draws or more after 0.5 s of frames
+/// under 100 draws that came after the world's first frame; or, with no such
+/// cut seen, 40 s after the world's first frame. Scripted keys count from it
+/// with `VICTORY_KEYS_FROM=character`, so a route starts at the same place
+/// whatever the loading took.
+pub fn character_since() -> Option<std::time::Instant> {
+    CHARACTER_SINCE.get().copied()
+}
+
+static CHARACTER_SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// At a present: the draws of the frame.
+#[cfg(windows)]
+fn character_frame(draws: u64) {
+    use std::sync::Mutex;
+    if CHARACTER_SINCE.get().is_some() {
+        return;
+    }
+    let Some(world) = world_since() else {
+        return;
+    };
+    // The cut's first frame, and whether it has lasted.
+    static CUT: Mutex<(Option<std::time::Instant>, bool)> = Mutex::new((None, false));
+    let mut cut = CUT.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if draws < 100 {
+        let since = *cut.0.get_or_insert(now);
+        if !cut.1 && now.duration_since(since).as_millis() >= 500 {
+            cut.1 = true;
+            tracing::info!(after_world_s = world.elapsed().as_secs_f32(), draws, "the character: the cut to black after the world's first shot");
+        }
+    } else if draws >= 500 && cut.1 {
+        if CHARACTER_SINCE.set(now).is_ok() {
+            let black_s = cut.0.map_or(0.0, |c| now.duration_since(c).as_secs_f32());
+            tracing::info!(after_world_s = world.elapsed().as_secs_f32(), black_s, draws, "the character: the first frame of 500 draws or more after the cut");
+        }
+    } else if !cut.1 {
+        cut.0 = None;
+        if world.elapsed().as_secs() >= 40 && CHARACTER_SINCE.set(now).is_ok() {
+            tracing::warn!("the character: no cut to black seen in 40 s after the world's first frame; counted from here");
+        }
+    }
 }
 
 /// Whether a frame that ran the draws from `before` to `drawn` is one of the world's.
@@ -349,7 +424,7 @@ fn world_reached(before: u64, drawn: u64) -> bool {
 }
 
 #[cfg(windows)]
-pub use cores::{title_affinities_again, title_affinity};
+pub use cores::{placing_title, refine_title, submit_free_core, title_affinities_again, title_affinity, title_order};
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
@@ -358,6 +433,163 @@ pub use shadow::{
 };
 #[cfg(windows)]
 pub use arena::arena_reserved;
+/// What the title's `XMemMapPhysicalPages` costs, by part
+/// (`VICTORY_REMAP_STATS=1`, diagnostics builds; `arena::remapcost`).
+#[cfg(windows)]
+pub use arena::remapcost::{RemapPart, Scope as RemapScope, Timer as RemapTimer, in_remap, on as remap_stats, pages as remap_pages, scope as remap_scope, tick as remap_tick, timer as remap_timer};
+/// Whether the mirror's tiles follow the title's remaps from the submitting
+/// thread (`VICTORY_REMAP_DEFERRED=1`; `arena::mirror`'s `deferred`).
+#[cfg(windows)]
+pub fn remap_deferred() -> bool {
+    arena::mirror::deferred()
+}
+/// Whether the title's physical pages the card reads are at home on the card
+/// (`VICTORY_PAGES_ON_CARD=1`): their writers copy what they write into the
+/// homes too ([`physical_page_written`]).
+#[cfg(windows)]
+pub fn pages_on_card() -> bool {
+    arena::homes::asked()
+}
+/// A writer wrote `bytes` bytes at `within` of the physical page of
+/// `section` at byte `offset`, read from `from`: into its home on the card,
+/// if it has one (`VICTORY_PAGES_ON_CARD=1`). `path`: DirectStorage's way
+/// ([`DS_PLAIN`], [`DS_WINDOW`], [`DS_SCATTERED`]); `direct`: `from` is the
+/// writer's own bytes, not our view of the section; `ram`: the whole page
+/// in title memory or our view (null: unknown), for
+/// `VICTORY_ARENA_DIRECT_CHECK`. Call [`direct_fence`] after the last, before
+/// the notices.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub fn physical_page_written(
+    section: usize,
+    offset: u64,
+    within: usize,
+    from: *const u8,
+    bytes: usize,
+    path: usize,
+    direct: bool,
+    ram: *const u8,
+) {
+    arena::homes::written(section, offset, within, from, bytes, path, direct, ram);
+}
+#[cfg(windows)]
+pub use arena::homes::{DS_PLAIN, DS_SCATTERED, DS_WINDOW, DsScope};
+/// Whether DirectStorage puts its bytes into the pages' homes itself
+/// (`VICTORY_ARENA_DIRECT_WRITES=1`, with `VICTORY_PAGES_ON_CARD=1`).
+#[cfg(windows)]
+pub fn direct_writes() -> bool {
+    arena::homes::direct_on()
+}
+/// A DirectStorage plain write put `src` at title address `at`: into the
+/// homes of its pages from `src` (`VICTORY_ARENA_DIRECT_WRITES=1` or
+/// `VICTORY_DSTORAGE_HOMES=1`; nothing without them). `direct`: `src` is the
+/// writer's own buffer, not title memory (for the counts). Inside a
+/// [`DsScope`], after the bytes are in title memory, before their notice.
+#[cfg(windows)]
+pub fn dstorage_plain_written(at: usize, src: &[u8], direct: bool) {
+    arena::homes::direct_plain(at, src, direct);
+}
+/// Whether DirectStorage decodes into a scratch and streams it into the
+/// homes of the destination's pages (`VICTORY_DSTORAGE_HOMES=1`, with
+/// `VICTORY_PAGES_ON_CARD=1`).
+#[cfg(windows)]
+pub fn dstorage_homes() -> bool {
+    arena::homes::ds_homes_on()
+}
+/// Whether any byte of title memory `[at, at + len)` lies on a physical page
+/// with a home on the card now.
+#[cfg(windows)]
+pub fn homes_under(at: usize, len: usize) -> bool {
+    arena::homes::homes_under(at, len)
+}
+/// Whether the physical page of `section` at byte `offset` has a home on the
+/// card now.
+#[cfg(windows)]
+pub fn physical_page_has_home(section: usize, offset: u64) -> bool {
+    arena::homes::has_home(section, offset)
+}
+/// A DirectStorage request of `bytes` bytes by way `path` went through a
+/// scratch into the homes (`scratch`), or the old way
+/// (`VICTORY_DSTORAGE_HOMES=1`'s counts).
+#[cfg(windows)]
+pub fn dstorage_homes_counted(path: usize, scratch: bool, bytes: usize) {
+    arena::homes::ds_homes_counted(path, scratch, bytes);
+}
+/// Whether [`dstorage_wrote`] is wanted (`VICTORY_DSTORAGE_HOMES_STATS=1`).
+#[cfg(windows)]
+pub fn dstorage_stats() -> bool {
+    arena::homes::ds_stats_on()
+}
+/// A DirectStorage request wrote `len` bytes, `bcpack` if BCPack
+/// (`VICTORY_DSTORAGE_HOMES_STATS=1`).
+#[cfg(windows)]
+pub fn dstorage_request(len: usize, bcpack: bool) {
+    arena::homes::ds_request(len, bcpack);
+}
+/// A DirectStorage plain write put `[at, at + len)` of title memory:
+/// counted by what was made over its pages' views in the arena and whether
+/// they have a home (`VICTORY_DSTORAGE_HOMES_STATS=1`).
+#[cfg(windows)]
+pub fn dstorage_wrote(at: usize, len: usize) {
+    arena::homes::ds_wrote(at, len);
+}
+/// DirectStorage wrote `bytes` bytes of the physical page of `section` at
+/// byte `offset` through a view of the runtime's: counted as
+/// [`dstorage_wrote`]'s.
+#[cfg(windows)]
+pub fn dstorage_wrote_page(section: usize, offset: u64, bytes: usize) {
+    arena::homes::ds_wrote_page(section, offset, bytes);
+}
+/// A DirectStorage decoder (`bcpack`, else zlib) put out `bytes` bytes in
+/// `nanos` nanoseconds (`VICTORY_DSTORAGE_HOMES_STATS=1`).
+#[cfg(windows)]
+pub fn dstorage_decoded(bcpack: bool, bytes: usize, nanos: u64) {
+    arena::homes::ds_decoded(bcpack, bytes, nanos);
+}
+/// After a writer's [`physical_page_written`]s, before its notices: their
+/// stores into the homes are out (`VICTORY_ARENA_DIRECT_WRITES=1`).
+#[cfg(windows)]
+pub fn direct_fence() {
+    arena::homes::direct_fence();
+}
+
+/// The title registered a Bink movie's frame planes, `(address, bytes)`
+/// each (`victory-hle`'s `bink`): with `VICTORY_BINK_FROM_RAM` the card reads
+/// them from the PC's memory (`bink_planes`).
+#[cfg(windows)]
+pub fn bink_planes_registered(movie: usize, planes: &[(usize, usize)]) {
+    bink_planes::registered(movie, planes);
+}
+/// The title closed a Bink movie: its planes' heaps in the PC's memory go.
+#[cfg(windows)]
+pub fn bink_planes_closed(movie: usize) {
+    bink_planes::closed(movie);
+}
+/// A frame was decoded into a Bink plane at `at`: whether the card reads it
+/// from the PC's memory (nothing to copy); `false`, tell it written
+/// ([`bink_frame_written`]) as before.
+#[cfg(windows)]
+pub fn bink_plane_decoded(movie: usize, at: usize, len: usize) -> bool {
+    bink_planes::decoded(movie, at, len)
+}
+
+/// The title asks Windows about `[at, at + len)` (`XMemVirtualQuery`): the
+/// arena's pages the no-access probe shut there are opened first, counted as
+/// the title's call (`VICTORY_ARENA_NOACCESS_PROBE=1`; nothing without it).
+#[cfg(windows)]
+#[track_caller]
+pub fn arena_probe_title_call(at: usize, len: usize) {
+    arena::probe::title_call(at, len);
+    arena::titleviews::open_range(at, len);
+}
+
+/// The title's `XMemVirtualAlloc` gave it `[at, at + len)`: noted with its
+/// caller for the title views' lines (`VICTORY_TITLE_WRITE_PLACES`,
+/// `VICTORY_TITLE_READS`; nothing without them).
+#[cfg(windows)]
+pub fn title_reserved(at: usize, len: usize, kind: u32, flags: u64, protect: u32) {
+    arena::titleviews::reserved(at, len, kind, flags, protect);
+}
 #[cfg(windows)]
 pub use watch::{
     SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,

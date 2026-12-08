@@ -77,7 +77,7 @@
 //! keeps the ranges the title's CPU writes beside shader writes coherent
 //! both ways, as the copy-back would, and nothing else ([`coherent_on`]).
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -106,7 +106,7 @@ pub(crate) const PIECE: usize = 4 << 20;
 /// the rest of the run.
 pub(crate) fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ARENA_MIRROR").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ARENA_MIRROR").is_some_and(|v| v == "1") || super::homes::asked())
 }
 
 /// Whether the mirror is in use: asked for, and the arena taken
@@ -114,6 +114,14 @@ pub(crate) fn asked() -> bool {
 #[inline]
 pub(crate) fn on() -> bool {
     asked() && super::range().is_some()
+}
+
+/// Whether the arena's tiles show the pages' homes on the card
+/// (`VICTORY_PAGES_ON_CARD=1`, `super::homes`): mapped as the title maps
+/// pages, nothing sent.
+#[inline]
+pub(crate) fn pages() -> bool {
+    super::homes::asked() && on()
 }
 
 /// Whether textures in the arena are detiled from the mirror
@@ -142,7 +150,7 @@ pub(crate) fn textures() -> bool {
 }
 
 /// `VICTORY_ARENA_COVER_STATS=1`: the due blocks' line ([`due`]).
-fn stats_on() -> bool {
+pub(crate) fn stats_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_ARENA_COVER_STATS").is_some_and(|v| v == "1"))
 }
@@ -184,6 +192,17 @@ struct Made {
     windows: Box<[OnceLock<Option<Window>>]>,
     committed: Box<[AtomicU64]>,
     mapped: Box<[AtomicU64]>,
+    /// With homes given back (`super::evict`; the arena's alone, empty
+    /// otherwise), per tile: the frame the card was last seen to use it
+    /// ([`touch`]); the number of the home it is mapped to, plus one (0:
+    /// none); a bit each, given back (taken out of `committed`, mapped to
+    /// nothing: a use makes it a home again, [`used`]).
+    used: Box<[AtomicU32]>,
+    home: Box<[AtomicU32]>,
+    evicted: Box<[AtomicU64]>,
+    /// With [`super::evict::unbound_on`], per tile: the title's buffers,
+    /// views and textures over it that stand now ([`Over`]).
+    bound: Box<[AtomicU32]>,
 }
 
 /// A window's reserved buffer and its card address.
@@ -347,6 +366,10 @@ fn region(idx: u8, at: usize, len: usize) -> Made {
         windows: (0..len.div_ceil(WINDOW)).map(|_| OnceLock::new()).collect(),
         committed: words(),
         mapped: words(),
+        used: if idx == 0 && super::evict::on() { (0..tiles).map(|_| AtomicU32::new(0)).collect() } else { Box::new([]) },
+        home: if idx == 0 && super::evict::on() { (0..tiles).map(|_| AtomicU32::new(0)).collect() } else { Box::new([]) },
+        evicted: if idx == 0 && super::evict::on() { words() } else { Box::new([]) },
+        bound: if idx == 0 && super::evict::unbound_on() { (0..tiles).map(|_| AtomicU32::new(0)).collect() } else { Box::new([]) },
     }
 }
 
@@ -372,6 +395,26 @@ fn pool_bytes(v: &str) -> Option<usize> {
 #[inline]
 pub(crate) fn in_pool(at: usize) -> bool {
     POOL.get().and_then(Option::as_ref).is_some_and(|m| (m.at..m.at + m.len).contains(&at))
+}
+
+/// Whether title address `at` lies in a tile of the pool's mirror that has
+/// card memory (for `super::remaps`' line).
+pub(crate) fn pool_on_card(at: usize) -> bool {
+    POOL.get().and_then(Option::as_ref).is_some_and(|m| (m.at..m.at + m.len).contains(&at) && m.is_committed((at - m.at) / TILE))
+}
+
+/// The pool the mirror is of, `[start, end)` (none before it is made, or
+/// with the mirror off).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn pool_range() -> Option<(usize, usize)> {
+    POOL.get().and_then(Option::as_ref).map(|m| (m.at, m.at + m.len))
+}
+
+/// The pool mirror's 64 KiB tiles that hold card memory, as runs of tile
+/// numbers from the pool's start (`[from, to)`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn pool_committed() -> Vec<(usize, usize)> {
+    POOL.get().and_then(Option::as_ref).map(|m| m.committed_runs(0, m.len.div_ceil(TILE))).unwrap_or_default()
 }
 
 /// Whether `[at, end)` meets the pool's mirror.
@@ -497,6 +540,9 @@ pub(crate) fn refreshed(from: usize, bytes: u64, us: u64) {
         e.1 += bytes;
         e.2 += us;
     }
+    if region == 1 {
+        super::lines::old_path(bytes, us);
+    }
     COUNTS[30 + region * 3].fetch_add(1, Relaxed);
     COUNTS[31 + region * 3].fetch_add(bytes, Relaxed);
     COUNTS[32 + region * 3].fetch_add(us, Relaxed);
@@ -602,6 +648,22 @@ fn census_write() {
     }
 }
 
+/// Whether the card reads title address `at` of the arena through the
+/// mirror: it lies in a tile that has memory (with the pages at home on the
+/// card, the home of the page the title shows there). For the homes' check.
+pub(crate) fn card_sees(at: usize) -> bool {
+    MADE.get()
+        .and_then(Option::as_ref)
+        .is_some_and(|made| (made.at..made.at + made.len).contains(&at) && made.is_committed((at - made.at) / TILE))
+}
+
+/// Whether the card reads any of title memory `[from, to)` in the arena
+/// through the mirror's buffers, views or textures, as far as the ranges
+/// noted with `VICTORY_ARENA_COVER_STATS=1` say; `None` without it.
+pub(crate) fn card_reads(from: usize, to: usize) -> Option<bool> {
+    stats_on().then(|| meets(&USED.lock().unwrap_or_else(|e| e.into_inner()), from, to))
+}
+
 /// A region's mirror by its index.
 fn made_by(idx: u8) -> Option<&'static Made> {
     match idx {
@@ -700,6 +762,9 @@ fn runs(bits: &[AtomicU64], from: usize, to: usize) -> Vec<(usize, usize)> {
 /// the copies of the next submission ([`map_pending`]): never from the
 /// title's threads, beside the queue's other calls.
 fn commit(made: &Made, at: usize, len: usize) -> Result<ID3D12Heap, Refused> {
+    if made.idx == 0 && pages() {
+        return commit_homes(made, at, len);
+    }
     let (from, to) = ((at - made.at) / TILE, (at + len - made.at).div_ceil(TILE));
     let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
     let missing: Vec<usize> = (from..to).filter(|&tile| !made.is_committed(tile)).collect();
@@ -751,6 +816,200 @@ fn commit(made: &Made, at: usize, len: usize) -> Result<ID3D12Heap, Refused> {
     heaps.heaps.first().cloned().ok_or(Refused::NoHeap)
 }
 
+/// [`commit`] with the pages at home on the card ([`pages`]): the tiles of
+/// `[at, at + len)` not yet the mirror's are, each mapped to the home of the
+/// page the title shows there now (made now if it has none); a tile over no
+/// page is left unmapped until the title shows one ([`shown`]). A heap of
+/// homes is given for the copy in place to hold.
+fn commit_homes(made: &Made, at: usize, len: usize) -> Result<ID3D12Heap, Refused> {
+    let (from, to) = ((at - made.at) / TILE, (at + len - made.at).div_ceil(TILE));
+    // Used now, before the tiles are looked at (homes given back: a look
+    // that takes them out of the mirror meanwhile sees this, [`uncommit`]).
+    touch(made, from, to);
+    let missing: Vec<usize> = (from..to).filter(|&tile| !made.is_committed(tile)).collect();
+    let mut kept: Option<ID3D12Heap> = None;
+    let mut mappings = Vec::with_capacity(missing.len());
+    for &tile in &missing {
+        let address = made.at + tile * TILE;
+        made.committed[tile / 64].fetch_or(1 << (tile % 64), SeqCst);
+        if let Some(word) = made.evicted.get(tile / 64) {
+            word.fetch_and(!(1 << (tile % 64)), SeqCst);
+        }
+        let Some((section, offset)) = crate::inplace::page_at(address) else {
+            continue;
+        };
+        // With homes given back, a home made again is filled from our own
+        // view of the page's section (its bytes whatever the title shows
+        // at the address meanwhile).
+        let from = if super::evict::on() { crate::inplace::section_at(section, offset).unwrap_or(address) } else { address };
+        let Some((heap, page)) = super::homes::home(section, offset, from, address, most_tiles()) else {
+            return Err(Refused::Full);
+        };
+        mappings.push((made.idx, tile as u32, 1, heap.clone(), page));
+        kept = Some(heap);
+    }
+    // (Homes given back: never a heap of homes, which could not be
+    // released while a copy in place held it.)
+    let kept = if super::evict::on() { None } else { kept };
+    let kept = match kept.or_else(super::homes::any_heap) {
+        Some(heap) => heap,
+        None => return Err(Refused::NoHeap),
+    };
+    let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    heaps.tiles += mappings.len() as u64;
+    heaps.pending.extend(mappings);
+    Ok(kept)
+}
+
+/// The title now shows `[at, at + len)` as `section` from `offset` on
+/// (`crate::inplace`'s `title_memory_view`): with the pages at home on the
+/// card ([`pages`]), the mirror's tiles there are mapped to those pages'
+/// homes (made now if they have none), at the next submission. With
+/// [`deferred`] only noted here; the submitting thread finds the homes
+/// ([`resolve_shown`]).
+pub(crate) fn shown(at: usize, len: usize, section: usize, offset: u64) {
+    if !pages() || len == 0 {
+        return;
+    }
+    let Some(made) = MADE.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let (lo, hi) = (at.max(made.at), (at + len).min(made.at + made.len));
+    if lo >= hi {
+        return;
+    }
+    if deferred() {
+        let _timer = super::remapcost::timer(super::remapcost::RemapPart::ShownLock);
+        SHOWN.lock().unwrap_or_else(|e| e.into_inner()).push(Shown { at, len, section, offset, when: std::time::Instant::now() });
+        super::remapcost::queued();
+        return;
+    }
+    let mut mappings = Vec::new();
+    let mut address = lo & !(TILE - 1);
+    while address < hi {
+        let tile = (address - made.at) / TILE;
+        if made.is_committed(tile) {
+            let page = offset + (address - at) as u64;
+            if let Some((heap, home)) = super::homes::home(section, page, address, address, most_tiles()) {
+                mappings.push((made.idx, tile as u32, 1, heap, home));
+            }
+        }
+        address += TILE;
+    }
+    if mappings.is_empty() {
+        return;
+    }
+    super::homes::counted(super::homes::COUNT_REMAPS, mappings.len() as u64);
+    let _timer = super::remapcost::timer(super::remapcost::RemapPart::ShownLock);
+    HEAPS.lock().unwrap_or_else(|e| e.into_inner()).pending.extend(mappings);
+}
+
+/// Whether the mirror's tiles follow the title's remaps from the submitting
+/// thread (`VICTORY_REMAP_DEFERRED=1`, with `VICTORY_PAGES_ON_CARD=1`; off
+/// by default). The title's `XMemMapPhysicalPages` only notes what it now
+/// shows ([`shown`]: one lock, one push); finding each tile's home (made
+/// now, if the page has none, from our own view of its section) is done
+/// where the mappings go to the queue anyway, by the submitting thread, in
+/// front of the submission's copies and lists ([`map_pending`]). So the card
+/// sees the new mapping before any submission after the call, as before;
+/// the title's CPU sees its memory mapped when the call returns, as before
+/// (nothing of the CPU side is deferred).
+///
+/// What differs: a page's home is made at the submission, not at the call.
+/// Its bytes come from our view of its section, the page's own bytes
+/// whatever the title maps meanwhile (not from the title's address, which
+/// may show another page by then). A remap that the title replaced before
+/// the submission is left out (the address shows another page now: that
+/// remap's note maps the tile), so a stale page gets no home. DirectStorage
+/// writes into a page whose home is not made yet reach title memory alone,
+/// and the home is filled from it when made, as for a page that had none.
+///
+/// Off by default: it moves the homes' work onto the submitting thread,
+/// which was busy 57 of 58.7 ms a frame in that timeline, and the timeline
+/// could not yet say whether the homes are what costs the title's thread
+/// (`VICTORY_REMAP_STATS=1` and the call's finer spans say).
+pub(crate) fn deferred() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = super::homes::asked() && std::env::var_os("VICTORY_REMAP_DEFERRED").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("pages on the card: the mirror's tiles follow the title's remaps from the submitting thread (VICTORY_REMAP_DEFERRED=1)");
+        }
+        on
+    })
+}
+
+/// A remap noted for the submitting thread ([`deferred`]).
+struct Shown {
+    at: usize,
+    len: usize,
+    section: usize,
+    offset: u64,
+    when: std::time::Instant,
+}
+
+/// Remaps noted by the title's threads, in the order they were made.
+static SHOWN: Mutex<Vec<Shown>> = Mutex::new(Vec::new());
+
+/// The tiles of a remap noted at `[at, at + len)` (title addresses, one per
+/// tile in `[lo, hi)`) with the page offset each would show: `(address,
+/// page offset)`.
+fn shown_tiles(at: usize, offset: u64, lo: usize, hi: usize) -> Vec<(usize, u64)> {
+    let mut out = Vec::new();
+    let mut address = lo & !(TILE - 1);
+    while address < hi {
+        // (A tile starting below `at`: its page is the one shown at `at`'s
+        // tile, as [`shown`] takes it.)
+        out.push((address, offset.wrapping_add(address.wrapping_sub(at) as u64)));
+        address += TILE;
+    }
+    out
+}
+
+/// [`deferred`]: the remaps noted since the last submission become tile
+/// mappings ([`HEAPS`]' pending), in their order, each tile mapped to the
+/// home of the page the title shows there now. A tile whose address shows
+/// another page now (a later remap, noted after this one, maps it) or none
+/// is left out.
+fn resolve_shown() {
+    let noted = std::mem::take(&mut *SHOWN.lock().unwrap_or_else(|e| e.into_inner()));
+    if noted.is_empty() {
+        return;
+    }
+    let _span = crate::timeline::span("mirror: remaps resolved for the submission");
+    let _timer = super::remapcost::timer(super::remapcost::RemapPart::Deferred);
+    let Some(made) = MADE.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let mut mappings = Vec::new();
+    let mut waited = 0u64;
+    for s in &noted {
+        waited += s.when.elapsed().as_nanos() as u64;
+        let (lo, hi) = (s.at.max(made.at), (s.at + s.len).min(made.at + made.len));
+        if lo >= hi {
+            continue;
+        }
+        for (address, page) in shown_tiles(s.at, s.offset, lo, hi) {
+            let tile = (address - made.at) / TILE;
+            if !made.is_committed(tile) || crate::inplace::page_at(address) != Some((s.section, page)) {
+                continue;
+            }
+            let Some(from) = crate::inplace::section_at(s.section, page) else {
+                continue;
+            };
+            if let Some((heap, home)) = super::homes::home(s.section, page, from, address, most_tiles()) {
+                mappings.push((made.idx, tile as u32, 1, heap, home));
+            }
+        }
+    }
+    super::remapcost::resolved(mappings.len(), waited);
+    if mappings.is_empty() {
+        return;
+    }
+    super::homes::counted(super::homes::COUNT_REMAPS, mappings.len() as u64);
+    HEAPS.lock().unwrap_or_else(|e| e.into_inner()).pending.extend(mappings);
+}
+
 /// Puts the mappings [`commit`] gave out on `queue`: on the submitting
 /// thread, before the submission's copies and lists go to the queue. Each is
 /// checked against its window and its heap first, and a tile already mapped
@@ -759,7 +1018,25 @@ fn commit(made: &Made, at: usize, len: usize) -> Result<ID3D12Heap, Refused> {
 /// heap are joined, and one call takes at most [`REGIONS`] of one window
 /// and one heap. The device is asked after them, so that a removal they
 /// caused is named.
-pub(crate) fn map_pending(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
+///
+/// With homes given back (`super::evict`), `fence` being the host fence's
+/// value signalled last: the homes given back now have their tiles mapped to
+/// nothing first.
+pub(crate) fn map_pending(device: &ID3D12Device, queue: &ID3D12CommandQueue, fence: u64) {
+    super::remapcost::tick();
+    if deferred() {
+        resolve_shown();
+    }
+    if super::evict::on()
+        && let Some(made) = MADE.get().and_then(Option::as_ref)
+    {
+        let given = super::evict::tick(fence);
+        unmap_tiles(queue, made, given.nulls);
+        // `VICTORY_HOMES_DRAIN`: the tiles of homes moved out of a draining
+        // heap get homes again now, mapped below, after their mapping to
+        // nothing and before the submission's lists.
+        rehome(made, &given.again);
+    }
     let pending = std::mem::take(&mut HEAPS.lock().unwrap_or_else(|e| e.into_inner()).pending);
     if pending.is_empty() {
         return;
@@ -773,16 +1050,48 @@ pub(crate) fn map_pending(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
     }
 }
 
+/// `tiles` of `made` (taken out of the mirror's, their homes moved out of a
+/// draining heap, `super::homes`' `drain_on`) are given homes again now, in
+/// other heaps, filled from title memory: as a use of them would
+/// ([`commit_homes`]). A tile refused a home is left given back, to be made
+/// again at its next use.
+fn rehome(made: &Made, tiles: &[u32]) {
+    if tiles.is_empty() {
+        return;
+    }
+    let mut tiles = tiles.to_vec();
+    tiles.sort_unstable();
+    tiles.dedup();
+    for tile in tiles {
+        if commit_homes(made, made.at + tile as usize * TILE, TILE).is_err() {
+            uncommit(&[tile]);
+        }
+    }
+}
+
 /// [`map_pending`] for one region's mappings.
 fn map_region(device: &ID3D12Device, queue: &ID3D12CommandQueue, made: &Made, mut pending: Vec<(u32, u32, ID3D12Heap, u32)>) {
     let tiles = made.len.div_ceil(TILE);
-    // Checked, and the tiles' mapped bits set (each tile once).
+    // Pages at home on the card: a tile is mapped again each time the title
+    // shows another page there; of a tile's mappings since the last
+    // submission, the last one is the one that stands (they are one tile
+    // each).
+    let again = made.idx == 0 && pages();
+    if again {
+        let mut seen = std::collections::HashSet::new();
+        pending.reverse();
+        pending.retain(|(first, _, _, _)| seen.insert(*first));
+        pending.reverse();
+    }
+    // Checked, and the tiles' mapped bits set (each tile once). (The homes'
+    // heaps are bigger than the mirror's own.)
+    let heap_tiles = if again { super::homes::heap_pages() } else { CHUNK_TILES } as usize;
     pending.retain(|(first, count, _, offset)| {
         let (first, count) = (*first as usize, *count as usize);
         let fits = count != 0
             && first + count <= tiles
             && first / WINDOW_TILES == (first + count - 1) / WINDOW_TILES
-            && *offset as usize + count <= CHUNK_TILES as usize;
+            && *offset as usize + count <= heap_tiles;
         if !fits {
             tracing::error!(first, count, offset, tiles, "arena mirror: a tile mapping out of range left out");
             return false;
@@ -790,12 +1099,41 @@ fn map_region(device: &ID3D12Device, queue: &ID3D12CommandQueue, made: &Made, mu
         let twice = (first..first + count)
             .filter(|&tile| made.mapped[tile / 64].fetch_or(1 << (tile % 64), SeqCst) & (1 << (tile % 64)) != 0)
             .count();
-        if twice != 0 {
+        if twice != 0 && !again {
             tracing::error!(first, count, twice, "arena mirror: tiles given out to be mapped again left out");
             return false;
         }
         true
     });
+    // Homes given back (`super::evict`): each tile's home noted; a mapping
+    // onto a home given back meanwhile (its section gone) is one to nothing.
+    if again && super::evict::on() {
+        let numbers = super::homes::live_numbers(&pending.iter().map(|p| (p.2.as_raw() as usize, p.3)).collect::<Vec<_>>());
+        let mut dead = Vec::new();
+        pending = pending
+            .into_iter()
+            .zip(numbers)
+            .filter_map(|(p, n)| match n {
+                Some(n) => {
+                    let old = made.home[p.0 as usize].swap(n + 1, Relaxed);
+                    showing_moved(p.0, old, n + 1);
+                    Some(p)
+                }
+                None => {
+                    dead.push(p.0);
+                    None
+                }
+            })
+            .collect();
+        // `VICTORY_HOMES_DRAIN`: a tile whose mapping went to a home given
+        // back meanwhile (a remap onto a page whose home a draining heap
+        // gave up at this submission) is taken out of the mirror's, so its
+        // next use makes the page a home again instead of reading nothing.
+        if super::homes::drain_on() {
+            uncommit(&dead);
+        }
+        unmap_tiles(queue, made, dead);
+    }
     // By window, then heap, then place: runs next to each other joined.
     pending.sort_by_key(|(first, _, heap, offset)| (*first as usize / WINDOW_TILES, heap.as_raw() as usize, *offset));
     let mut joined: Vec<(u32, u32, ID3D12Heap, u32)> = Vec::with_capacity(pending.len());
@@ -836,6 +1174,8 @@ fn map_region(device: &ID3D12Device, queue: &ID3D12CommandQueue, made: &Made, mu
         let offsets: Vec<u32> = group.iter().map(|g| g.3).collect();
         let counts: Vec<u32> = group.iter().map(|g| g.1).collect();
         let n = group.len() as u32;
+        let _span = crate::timeline::span("mirror: UpdateTileMappings");
+        let _timer = super::remapcost::timer(super::remapcost::RemapPart::UpdateTiles);
         // SAFETY: `n` regions and `n` ranges of the same sizes, inside the
         // window's buffer and the heap (checked above); the submitting
         // thread, which alone sends to the queue here.
@@ -869,6 +1209,561 @@ fn map_region(device: &ID3D12Device, queue: &ID3D12CommandQueue, made: &Made, mu
     }
 }
 
+/// Maps the arena's `tiles` to nothing on `queue` (homes given back,
+/// `super::evict`): on the submitting thread, in front of the submission's
+/// lists. Runs of tiles next to each other joined, one call per window and
+/// [`REGIONS`] runs.
+fn unmap_tiles(queue: &ID3D12CommandQueue, made: &Made, mut tiles: Vec<u32>) {
+    if tiles.is_empty() {
+        return;
+    }
+    tiles.sort_unstable();
+    tiles.dedup();
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for &tile in &tiles {
+        if let Some(h) = made.home.get(tile as usize) {
+            showing_moved(tile, h.swap(0, Relaxed), 0);
+        }
+        match runs.last_mut() {
+            Some(last) if last.0 + last.1 == tile && !(tile as usize).is_multiple_of(WINDOW_TILES) => last.1 += 1,
+            _ => runs.push((tile, 1)),
+        }
+    }
+    let mut i = 0;
+    while i < runs.len() {
+        let w = runs[i].0 as usize / WINDOW_TILES;
+        let mut end = i + 1;
+        while end < runs.len() && end - i < REGIONS && runs[end].0 as usize / WINDOW_TILES == w {
+            end += 1;
+        }
+        let group = &runs[i..end];
+        i = end;
+        let Some(window) = made.window(w) else {
+            continue;
+        };
+        let coordinates: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
+            group.iter().map(|g| D3D12_TILED_RESOURCE_COORDINATE { X: g.0 % WINDOW_TILES as u32, Y: 0, Z: 0, Subresource: 0 }).collect();
+        let regions: Vec<D3D12_TILE_REGION_SIZE> =
+            group.iter().map(|g| D3D12_TILE_REGION_SIZE { NumTiles: g.1, UseBox: false.into(), Width: g.1, Height: 1, Depth: 1 }).collect();
+        // One range to nothing over all the regions.
+        let total: u32 = group.iter().map(|g| g.1).sum();
+        let _span = crate::timeline::span("mirror: UpdateTileMappings to nothing (homes given back)");
+        // SAFETY: `group.len()` regions inside the window's buffer (tiles of
+        // the arena's mirror, cut at its windows); one range of as many tiles,
+        // mapped to nothing, so no heap; the submitting thread, which alone
+        // sends to the queue here.
+        unsafe {
+            queue.UpdateTileMappings(
+                &window.buffer,
+                group.len() as u32,
+                Some(coordinates.as_ptr()),
+                Some(regions.as_ptr()),
+                None::<&ID3D12Heap>,
+                1,
+                Some(&D3D12_TILE_RANGE_FLAG_NULL),
+                Some(&0),
+                Some(&total),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            )
+        };
+        COUNTS[MAPPINGS].fetch_add(1, Relaxed);
+    }
+}
+
+/// Tiles `[from, to)` of `made` are used now (homes given back,
+/// `super::evict`): their frame noted (not stored again if it is already
+/// this one), then a fence, so that a look taking them out of the mirror
+/// ([`uncommit`]) either sees it or is seen ([`commit_homes`], [`used`]).
+fn touch(made: &Made, from: usize, to: usize) {
+    if made.used.is_empty() {
+        return;
+    }
+    let now = super::evict::now();
+    for slot in made.used.get(from..to.min(made.used.len())).unwrap_or(&[]) {
+        if slot.load(Relaxed) != now {
+            slot.store(now, Relaxed);
+        }
+    }
+    std::sync::atomic::fence(SeqCst);
+}
+
+/// The card uses title memory `[at, at + len)` in this submission, as far as
+/// we see (homes given back, `super::evict`: a range a list refreshes over a
+/// copy in place, a texture it samples, a copy it makes): what of it lies in
+/// the arena's tiles is noted used, and those of them given back get homes
+/// again, filled from title memory, mapped in front of this submission's
+/// lists.
+pub(crate) fn used(at: usize, len: usize) {
+    if !super::evict::on() || len == 0 {
+        return;
+    }
+    let Some(made) = MADE.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let (lo, hi) = (at.max(made.at), at.saturating_add(len).min(made.at + made.len));
+    if lo >= hi {
+        return;
+    }
+    let (from, to) = ((lo - made.at) / TILE, (hi - made.at).div_ceil(TILE));
+    touch(made, from, to);
+    for (a, b) in runs(&made.evicted, from, to) {
+        let _ = commit_homes(made, made.at + a * TILE, (b - a) * TILE);
+    }
+}
+
+/// The card writes `[at, at + len)` of the arena: [`used`], and the homes of
+/// those pages are never given back (`super::homes`' `pin`).
+pub(crate) fn card_writes(at: usize, len: usize) {
+    if !super::evict::on() {
+        return;
+    }
+    // (Noted first: a home [`used`] makes now goes where pinned ones do,
+    // `VICTORY_HOMES_PINNED_HEAPS`.)
+    super::homes::note_card_writes(at, len);
+    used(at, len);
+    super::homes::pin(at, len);
+}
+
+/// A title buffer, view or texture over `[at, at + len)` of the arena's
+/// mirror that stands ([`super::evict::unbound_on`]): its tiles are counted
+/// bound while it lives. A tile no one binds can lose its home as soon as it
+/// goes unused for a few frames (`super::homes`' `give_back`), since only
+/// what reads the arena by address alone could still read it.
+pub(crate) struct Over {
+    from: usize,
+    to: usize,
+}
+
+impl Over {
+    /// `None` when not asked for or outside the arena's mirror.
+    pub(crate) fn new(at: u64, len: u64) -> Option<Over> {
+        let made = MADE.get().and_then(Option::as_ref).filter(|m| !m.bound.is_empty())?;
+        let (at, len) = (at as usize, len as usize);
+        if len == 0 || at < made.at || at + len > made.at + made.len {
+            return None;
+        }
+        let (from, to) = ((at - made.at) / TILE, (at + len - made.at).div_ceil(TILE));
+        for tile in from..to {
+            made.bound[tile].fetch_add(1, SeqCst);
+        }
+        Some(Over { from, to })
+    }
+}
+
+impl Drop for Over {
+    fn drop(&mut self) {
+        if let Some(made) = MADE.get().and_then(Option::as_ref) {
+            for tile in self.from..self.to {
+                made.bound[tile].fetch_sub(1, SeqCst);
+            }
+        }
+    }
+}
+
+/// Whether a title buffer, view or texture over tile `tile` stands ([`Over`]).
+pub(super) fn bound(tile: u32) -> bool {
+    MADE.get().and_then(Option::as_ref).and_then(|m| m.bound.get(tile as usize)).is_some_and(|b| b.load(SeqCst) != 0)
+}
+
+/// Buffers and views placed over the mirror ([`placed`]) that stand, by
+/// range: `crate::shadow` drops a placed copy without knowing whose it is,
+/// so [`placed_gone`] finds the [`Over`]s here.
+static PLACED_OVER: Mutex<Option<std::collections::HashMap<(u64, u64), Vec<Over>>>> = Mutex::new(None);
+
+fn placed_made(start: u64, len: u64) {
+    if let Some(over) = Over::new(start, len) {
+        PLACED_OVER.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry((start, len)).or_default().push(over);
+    }
+}
+
+/// A copy placed over `[start, start + len)` was dropped: if it was one of
+/// the mirror's, its tiles are bound once less.
+pub(crate) fn placed_gone(start: u64, len: u64) {
+    if !super::evict::unbound_on() {
+        return;
+    }
+    let mut guard = PLACED_OVER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut()
+        && let Some(list) = map.get_mut(&(start, len))
+    {
+        list.pop();
+        if list.is_empty() {
+            map.remove(&(start, len));
+        }
+    }
+}
+
+/// The homes journal (with homes given back, `super::evict::on`): for each
+/// home (its number), the mirror's tiles that show it, which are the arena
+/// addresses the title shows its page at; and, with
+/// [`super::evict::unshown_on`], the homes whose last tile went, with the
+/// frame it did. Kept where a tile's home is noted or forgotten
+/// ([`map_region`], [`unmap_tiles`]), both on the submitting thread, so it is
+/// exactly the tiles' `home` books by home: the eviction's looks read it
+/// ([`tiles_by_home`]) instead of going over every tile of the arena.
+struct Showing {
+    tiles: std::collections::HashMap<u32, Vec<u32>>,
+    unshown: Vec<(u32, u32)>,
+    /// The homes shown, oldest use first, as last known: a home is put at
+    /// the back when it is first shown, and when a look finds it used since
+    /// it was put there ([`HomesTiles::oldest`]). Uses themselves (stamps per
+    /// tile, many threads) do not move it: the order is put right lazily, a
+    /// home at most once a look. Entries of homes no longer shown are
+    /// dropped when met.
+    order: std::collections::VecDeque<u32>,
+    /// The homes in `order` (each once).
+    queued: std::collections::HashSet<u32>,
+}
+
+impl Showing {
+    fn queue(&mut self, home: u32) {
+        if self.queued.insert(home) {
+            self.order.push_back(home);
+        }
+    }
+}
+static SHOWING: Mutex<Option<Showing>> = Mutex::new(None);
+
+/// `VICTORY_HOMES_LIFE=1` (off by default, with homes given back): each
+/// home's life traced: when it was made, the spans the title showed it, the
+/// last frame the card was seen to use one of its tiles (`touch`, what the
+/// submissions name), and at its giving back its age and idle time; logged
+/// with the homes' line (`super::evict`).
+pub(super) fn life_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_HOMES_LIFE"))
+}
+
+/// A home's life so far ([`life_on`]), frames as `super::evict::now`.
+#[derive(Default, Clone, Copy)]
+struct Life {
+    made: u32,
+    /// Shown since (while `tiles` > 0), and the frame it was last unshown (0: never).
+    shown: u32,
+    unshown: u32,
+    tiles: u32,
+    /// The last use of a tile it was shown at, seen when the tile moved on (0: none).
+    used: u32,
+}
+
+/// Buckets of frames: up to 1, 4, 15, 60, 240, 900, 3600, more.
+const LIFE_EDGES: [u32; 7] = [1, 4, 15, 60, 240, 900, 3600];
+const LIFE_BUCKETS: usize = LIFE_EDGES.len() + 1;
+
+#[derive(Default)]
+struct LifeBook {
+    homes: std::collections::HashMap<u32, Life>,
+    /// Since the last line: spans shown (unshown - shown); gaps from unshown
+    /// to shown again; at giving back, age, and frames since the last use
+    /// (the last bucket past the end: never used), by why (0 unshown, 1
+    /// budget, 2 section gone).
+    shown_spans: [u64; LIFE_BUCKETS],
+    reshown: [u64; LIFE_BUCKETS],
+    gone_age: [[u64; LIFE_BUCKETS]; 3],
+    gone_idle: [[u64; LIFE_BUCKETS + 1]; 3],
+}
+
+static LIFE: Mutex<Option<LifeBook>> = Mutex::new(None);
+
+fn life_bucket(frames: u32) -> usize {
+    LIFE_EDGES.iter().position(|&e| frames <= e).unwrap_or(LIFE_EDGES.len())
+}
+
+fn tile_used(tile: u32) -> u32 {
+    MADE.get().and_then(Option::as_ref).and_then(|m| m.used.get(tile as usize)).map_or(0, |u| u.load(Relaxed))
+}
+
+/// [`life_on`]: tile `tile` went from home `old` to `new` (plus one, 0: none).
+fn life_moved(tile: u32, old: u32, new: u32) {
+    let now = super::evict::now();
+    let used = tile_used(tile);
+    let mut g = LIFE.lock().unwrap_or_else(|e| e.into_inner());
+    let book = g.get_or_insert_with(LifeBook::default);
+    if old != 0 {
+        let mut span = None;
+        if let Some(e) = book.homes.get_mut(&(old - 1)) {
+            if used >= e.shown {
+                e.used = e.used.max(used);
+            }
+            e.tiles = e.tiles.saturating_sub(1);
+            if e.tiles == 0 {
+                span = Some(now.wrapping_sub(e.shown));
+                e.unshown = now;
+            }
+        }
+        if let Some(span) = span {
+            book.shown_spans[life_bucket(span)] += 1;
+        }
+    }
+    if new != 0 {
+        let e = book.homes.entry(new - 1).or_insert(Life { made: now, ..Life::default() });
+        let mut gap = None;
+        if e.tiles == 0 {
+            e.shown = now;
+            if e.unshown != 0 {
+                gap = Some(now.wrapping_sub(e.unshown));
+            }
+        }
+        e.tiles += 1;
+        if let Some(gap) = gap {
+            book.reshown[life_bucket(gap)] += 1;
+        }
+    }
+}
+
+/// [`life_on`]: home `n` given back (`why`: 0 unshown, 1 budget, 2 its
+/// section gone), shown at `tiles` now.
+pub(super) fn life_gone(n: u32, why: usize, tiles: &[u32]) {
+    if !life_on() {
+        return;
+    }
+    let now = super::evict::now();
+    let mut g = LIFE.lock().unwrap_or_else(|e| e.into_inner());
+    let book = g.get_or_insert_with(LifeBook::default);
+    let Some(e) = book.homes.remove(&n) else {
+        return;
+    };
+    let used = tiles.iter().map(|&t| tile_used(t)).filter(|&u| u >= e.shown).fold(e.used, u32::max);
+    let why = why.min(2);
+    book.gone_age[why][life_bucket(now.wrapping_sub(e.made))] += 1;
+    book.gone_idle[why][if used == 0 { LIFE_BUCKETS } else { life_bucket(now.wrapping_sub(used)) }] += 1;
+}
+
+/// [`life_on`]: the line, with the homes' line (`super::evict`).
+pub(super) fn life_line() {
+    if !life_on() {
+        return;
+    }
+    let tiles: Vec<(u32, Vec<u32>)> = SHOWING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|s| s.tiles.iter().map(|(&n, t)| (n, t.clone())).collect())
+        .unwrap_or_default();
+    let now = super::evict::now();
+    let mut g = LIFE.lock().unwrap_or_else(|e| e.into_inner());
+    let book = g.get_or_insert_with(LifeBook::default);
+    // The homes shown now: frames since the card last used one of their tiles, and their age.
+    let mut idle = [0u64; LIFE_BUCKETS + 1];
+    let mut age = [0u64; LIFE_BUCKETS];
+    for (n, t) in &tiles {
+        let Some(e) = book.homes.get(n) else {
+            continue;
+        };
+        let used = t.iter().map(|&t| tile_used(t)).filter(|&u| u >= e.shown).fold(e.used, u32::max);
+        idle[if used == 0 { LIFE_BUCKETS } else { life_bucket(now.wrapping_sub(used)) }] += 1;
+        age[life_bucket(now.wrapping_sub(e.made))] += 1;
+    }
+    let fmt = |v: &[u64]| v.iter().map(u64::to_string).collect::<Vec<_>>().join("/");
+    tracing::info!(
+        "homes' lives (VICTORY_HOMES_LIFE), frames bucketed <=1/4/15/60/240/900/3600/more[/never used]: shown now {} homes, \
+         idle since the card's last use {} , age {}; since the last line: spans shown {}, unshown to shown again {}; \
+         given back unshown: age {} idle {}; by the budget: age {} idle {}; with their section: age {} idle {}",
+        tiles.len(),
+        fmt(&idle),
+        fmt(&age),
+        fmt(&book.shown_spans),
+        fmt(&book.reshown),
+        fmt(&book.gone_age[0]),
+        fmt(&book.gone_idle[0]),
+        fmt(&book.gone_age[1]),
+        fmt(&book.gone_idle[1]),
+        fmt(&book.gone_age[2]),
+        fmt(&book.gone_idle[2]),
+    );
+    book.shown_spans = Default::default();
+    book.reshown = Default::default();
+    book.gone_age = Default::default();
+    book.gone_idle = Default::default();
+}
+
+/// Tile `tile`'s home went from `old` to `new` (home numbers plus one, 0: none).
+fn showing_moved(tile: u32, old: u32, new: u32) {
+    if old == new || !super::evict::on() {
+        return;
+    }
+    if life_on() {
+        life_moved(tile, old, new);
+    }
+    let mut guard = SHOWING.lock().unwrap_or_else(|e| e.into_inner());
+    let s = guard.get_or_insert_with(|| Showing { tiles: std::collections::HashMap::new(), unshown: Vec::new(), order: std::collections::VecDeque::new(), queued: std::collections::HashSet::new() });
+    if new != 0 {
+        let list = s.tiles.entry(new - 1).or_default();
+        let first = list.is_empty();
+        list.push(tile);
+        if first {
+            s.queue(new - 1);
+        }
+    }
+    if old != 0
+        && let Some(list) = s.tiles.get_mut(&(old - 1))
+    {
+        if let Some(i) = list.iter().position(|&t| t == tile) {
+            list.swap_remove(i);
+        }
+        if list.is_empty() {
+            s.tiles.remove(&(old - 1));
+            if super::evict::unshown_on() {
+                s.unshown.push((old - 1, super::evict::now()));
+            }
+        }
+    }
+}
+
+/// Homes no tile has shown for `frames` frames and still shows none: taken
+/// out of the journal's list (those shown again meanwhile dropped, the
+/// younger kept for a later look).
+pub(super) fn take_unshown(frames: u32) -> Vec<u32> {
+    let now = super::evict::now();
+    let mut guard = SHOWING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = guard.as_mut() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let tiles = &s.tiles;
+    s.unshown.retain(|&(n, at)| {
+        if tiles.contains_key(&n) {
+            return false;
+        }
+        if now.wrapping_sub(at) < frames {
+            return true;
+        }
+        out.push(n);
+        false
+    });
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Homes [`take_unshown`] gave that were not given back (touched lately):
+/// looked at again later.
+pub(super) fn unshown_again(homes: &[u32]) {
+    if homes.is_empty() {
+        return;
+    }
+    let now = super::evict::now();
+    let mut guard = SHOWING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = guard.as_mut() {
+        s.unshown.extend(homes.iter().map(|&n| (n, now)));
+    }
+}
+
+/// Whether a tile shows home `n` now (the journal).
+pub(super) fn shows(n: u32) -> bool {
+    SHOWING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.tiles.contains_key(&n))
+}
+
+/// Homes the journal counts as shown, and homes waiting in its list.
+pub(super) fn showing_state() -> (usize, usize, usize) {
+    SHOWING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or((0, 0, 0), |s| (s.tiles.len(), s.unshown.len(), s.order.len()))
+}
+
+/// Every tile of the arena mapped to a home, by home number, read in place
+/// from the homes journal ([`Showing`]) while this is held: for a home, the
+/// last frame any of its tiles was used, and the tiles (`super::homes`'
+/// `give_back`). Held on the submitting thread, where the journal changes.
+pub(super) struct HomesTiles {
+    guard: std::sync::MutexGuard<'static, Option<Showing>>,
+    made: Option<&'static Made>,
+}
+
+impl HomesTiles {
+    pub(super) fn get(&self, home: &u32) -> Option<(u32, &[u32])> {
+        let made = self.made?;
+        let tiles = self.guard.as_ref()?.tiles.get(home)?;
+        let last = tiles.iter().map(|&t| made.used.get(t as usize).map_or(0, |u| u.load(Relaxed))).max().unwrap_or(0);
+        Some((last, &tiles[..]))
+    }
+}
+
+impl HomesTiles {
+    /// Up to `want` shown homes whose last use, as `last` gives it for the
+    /// home and its tiles' last use (`None`: never given back, a pinned one),
+    /// is at or before `cutoff`, taken from the front of the order: the
+    /// homes met used since are put at the back. At most `most` homes are
+    /// looked at (each once).
+    pub(super) fn oldest(&mut self, want: usize, cutoff: u32, most: usize, last: impl Fn(u32, u32) -> Option<u32>) -> Vec<(u32, u32)> {
+        let Some(made) = self.made else {
+            return Vec::new();
+        };
+        let Some(s) = self.guard.as_mut() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut looked = 0;
+        while out.len() < want && looked < most.min(s.order.len()) {
+            let Some(home) = s.order.pop_front() else {
+                break;
+            };
+            s.queued.remove(&home);
+            looked += 1;
+            let Some(tiles) = s.tiles.get(&home) else {
+                continue;
+            };
+            if !seen.insert(home) {
+                continue;
+            }
+            let used = tiles.iter().map(|&t| made.used.get(t as usize).map_or(0, |u| u.load(Relaxed))).max().unwrap_or(0);
+            match last(home, used) {
+                Some(at) if at <= cutoff => out.push((home, at)),
+                _ => s.queue(home),
+            }
+        }
+        out
+    }
+
+    /// A home [`oldest`](Self::oldest) gave that was kept after all: back
+    /// at the end of the order.
+    pub(super) fn kept(&mut self, home: u32) {
+        if let Some(s) = self.guard.as_mut() {
+            s.queue(home);
+        }
+    }
+}
+
+pub(super) fn tiles_by_home() -> HomesTiles {
+    HomesTiles { guard: SHOWING.lock().unwrap_or_else(|e| e.into_inner()), made: MADE.get().and_then(Option::as_ref) }
+}
+
+/// `tiles` are taken out of the mirror's (homes given back): no longer
+/// committed, marked given back. A fence after all of them before
+/// [`used_since`] (the caller's).
+pub(super) fn uncommit(tiles: &[u32]) {
+    let Some(made) = MADE.get().and_then(Option::as_ref) else {
+        return;
+    };
+    for &tile in tiles {
+        let (word, bit) = (tile as usize / 64, 1u64 << (tile % 64));
+        made.committed[word].fetch_and(!bit, SeqCst);
+        if let Some(w) = made.evicted.get(word) {
+            w.fetch_or(bit, SeqCst);
+        }
+    }
+}
+
+/// [`uncommit`] undone: the home stays.
+pub(super) fn recommit(tiles: &[u32]) {
+    let Some(made) = MADE.get().and_then(Option::as_ref) else {
+        return;
+    };
+    for &tile in tiles {
+        let (word, bit) = (tile as usize / 64, 1u64 << (tile % 64));
+        if let Some(w) = made.evicted.get(word) {
+            w.fetch_and(!bit, SeqCst);
+        }
+        made.committed[word].fetch_or(bit, SeqCst);
+    }
+}
+
+/// Whether any of `tiles` was used after frame `cutoff`.
+pub(super) fn used_since(tiles: &[u32], cutoff: u32) -> bool {
+    MADE.get()
+        .and_then(Option::as_ref)
+        .is_some_and(|made| tiles.iter().any(|&t| made.used.get(t as usize).is_some_and(|u| u.load(SeqCst) > cutoff)))
+}
+
 /// Whether `[at, at + len)` touches the arena with the mirror on (for the
 /// count of notices textures go by, `crate::cardpool`'s `card_written`).
 pub(crate) fn counts(at: u64, len: u64) -> bool {
@@ -899,6 +1794,11 @@ fn take(start: u64, len: u64) -> Option<(&'static Window, u64, ID3D12Heap)> {
     if arena.is_some() && too_big(len) {
         refused(Refused::TooBig);
         return None;
+    }
+    // A Bink plane read from the PC's memory under it is read from its homes
+    // now: copied from here on (`crate::bink_planes`).
+    if arena.is_some() {
+        crate::bink_planes::over_mirror(start, len, if TAKING_TEXTURE.get() { "texture" } else { "buffer or view" });
     }
     if (start - lo) / WINDOW != (start + len - 1 - lo) / WINDOW {
         refused(Refused::AcrossWindows);
@@ -942,18 +1842,37 @@ fn take(start: u64, len: u64) -> Option<(&'static Window, u64, ID3D12Heap)> {
 /// placed over the mirror (`crate::shadow`'s `Shadow::placed`).
 pub(crate) fn placed(start: u64, len: u64) -> Option<crate::inplace::Placed> {
     let (window, bias, heap) = take(start, len)?;
+    placed_made(start, len);
     COUNTS[BUFFERS].fetch_add(1, Relaxed);
     note_kind(&BUFFER_TILES, start, len);
+    note_use(start, len, 0);
     Some(crate::inplace::Placed { buffer: window.buffer.clone(), heap, gpu: window.gpu + bias, bias, keep: None })
 }
 
 /// A texture's memory `[start, start + len)` in the arena: the card's
 /// address of it in the mirror, for its detiling there.
 pub(crate) fn texture(start: u64, len: u64) -> Option<u64> {
-    let (window, offset, _) = take(start, len)?;
+    // Over pages read in place (`super::homes`'s `alias_in_place`): still
+    // detiled from the mirror (the layouts are tiled), counted.
+    if super::homes::alias_in_place() && super::homes::range_in_place(start as usize, len as usize).0 {
+        super::homes::in_place_counted(super::homes::IP_TEXTURES, 1);
+    }
+    // Read from the mirror: its blocks stay guarded (`VICTORY_ARENA_WRITTEN_IN_PLACE`).
+    super::homes::held_by_mirror(start as usize, len as usize);
+    TAKING_TEXTURE.set(true);
+    let taken = take(start, len);
+    TAKING_TEXTURE.set(false);
+    let (window, offset, _) = taken?;
     COUNTS[TEXTURES].fetch_add(1, Relaxed);
     note_kind(&TEXTURE_TILES, start, len);
+    note_use(start, len, 1);
     Some(window.gpu + offset)
+}
+
+thread_local! {
+    /// Whether this thread's [`take`] is for a texture (for `crate::bink_planes`'s
+    /// words).
+    static TAKING_TEXTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A texture of the mirror's was detiled anew ([`texture`]).
@@ -985,7 +1904,10 @@ static ARENA_BUFFERS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new()
 /// A buffer or view (`texture` false) or a texture over title memory
 /// `[start, start + len)` was made: noted by tile if it lies in the arena.
 pub(crate) fn made_over(texture: bool, start: u64, len: u64) {
-    if !kinds_on() || len == 0 {
+    if !texture {
+        crate::bink_planes::buffer_made(start, len);
+    }
+    if !(kinds_on() || super::homes::ds_stats_on()) || len == 0 {
         return;
     }
     let Some((lo, hi)) = super::range() else {
@@ -1000,6 +1922,14 @@ pub(crate) fn made_over(texture: bool, start: u64, len: u64) {
     if kinds_file().is_some() {
         MADE_OVER.lock().unwrap_or_else(|e| e.into_inner()).insert((start - lo, end - start, texture));
     }
+}
+
+/// `f` given the arena's tiles under textures and under buffers or views
+/// ([`made_over`]; noted with [`kinds_on`] or `VICTORY_DSTORAGE_HOMES_STATS=1`).
+pub(crate) fn with_tile_kinds<R>(f: impl FnOnce(&BTreeMap<usize, usize>, &BTreeMap<usize, usize>) -> R) -> R {
+    let textures = ARENA_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let buffers = ARENA_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+    f(&textures, &buffers)
 }
 
 /// `VICTORY_TILE_KINDS_FILE=<path>` (with [`kinds_on`]): every buffer, view
@@ -1019,6 +1949,7 @@ static ROOT_ASKS: Mutex<BTreeMap<(String, u8, &'static str), (u64, std::collecti
 /// A draw or dispatch bound a root view at title `address` for shader `hash`,
 /// root slot `slot`, of `kind` (cbv, srv or uav).
 pub(crate) fn root_asked(address: u64, hash: &str, slot: u8, kind: &'static str) {
+    crate::bink_planes::root_bound(address, hash, slot, kind);
     if !kinds_on() || kinds_file().is_none() {
         return;
     }
@@ -1105,6 +2036,38 @@ fn arena_map(textures: &BTreeMap<usize, usize>, buffers: &BTreeMap<usize, usize>
         });
     }
     (map, counts)
+}
+
+/// With `VICTORY_ARENA_COVER_STATS=1`: for each 64 KiB page of the arena,
+/// how many buffers or views (`[0]`) and textures (`[1]`) were taken over it
+/// since the start, so `crate::arena::homes`'s count of the title's writes
+/// through views outside the arena can say what the card reads those pages
+/// as, and how often.
+static PAGE_USE: Mutex<Option<std::collections::HashMap<usize, [u32; 2]>>> = Mutex::new(None);
+
+/// A take's pages counted at most (64 MiB): past that, its first pages only.
+const USE_PAGES_MOST: usize = 1024;
+
+/// `[start, start + len)` of the arena was taken for a buffer or view
+/// (`kind` 0) or a texture (1): [`PAGE_USE`].
+fn note_use(start: u64, len: u64, kind: usize) {
+    if !stats_on() || len == 0 {
+        return;
+    }
+    const PAGE64: usize = 64 << 10;
+    let (first, end) = (start as usize & !(PAGE64 - 1), (start + len) as usize);
+    let mut g = PAGE_USE.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(std::collections::HashMap::new);
+    for page in (first..end).step_by(PAGE64).take(USE_PAGES_MOST) {
+        let e = m.entry(page).or_default();
+        e[kind] = e[kind].saturating_add(1);
+    }
+}
+
+/// [`PAGE_USE`] of the arena's 64 KiB page at `page`: (buffers or views,
+/// textures) taken over it since the start.
+pub(crate) fn page_use(page: usize) -> [u32; 2] {
+    PAGE_USE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&page).copied()).unwrap_or_default()
 }
 
 /// `[start, start + len)` was taken over the pool's mirror for `kind`.
@@ -1207,6 +2170,18 @@ fn insert(set: &mut BTreeMap<usize, usize>, mut from: usize, mut to: usize) {
     if from >= to {
         return;
     }
+    if let Some((&a, &b)) = set.range(..=to).next_back() {
+        if b < from {
+            set.insert(from, to);
+            return;
+        }
+        if a <= from && b >= to {
+            return;
+        }
+    } else {
+        set.insert(from, to);
+        return;
+    }
     // The ranges that touch it are taken out and joined into it.
     let touching: Vec<(usize, usize)> = set.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&a, &b)| (a, b)).collect();
     for (a, b) in touching {
@@ -1259,6 +2234,10 @@ fn meets(set: &BTreeMap<usize, usize>, from: usize, to: usize) -> bool {
 
 /// `[at, at + len)` is to be sent: what of it lies in committed tiles.
 fn mark(made: &Made, at: usize, len: usize) {
+    // The pages at home on the card: their writers write the homes.
+    if made.idx == 0 && pages() {
+        return;
+    }
     let (from, to) = (at.max(made.at), (at + len).min(made.at + made.len));
     if from >= to {
         return;
@@ -1274,6 +2253,36 @@ fn mark(made: &Made, at: usize, len: usize) {
     for (a, b) in runs {
         let (a, b) = ((made.at + a * TILE).max(from), (made.at + b * TILE).min(to));
         insert(&mut dirty, a, b);
+    }
+}
+
+/// Batched [`mark`] for many `(start, end)` ranges under one `DIRTY` lock.
+fn mark_many(made: &Made, ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let mut dirty = {
+        let _locking = crate::timeline::span("mirror: the to-send lock");
+        DIRTY.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    let end_max = made.at + made.len;
+    for &(at, end) in ranges {
+        let (from, to) = (at.max(made.at), end.min(end_max));
+        if from >= to {
+            continue;
+        }
+        let first_tile = (from - made.at) / TILE;
+        let last_tile = (to - 1 - made.at) / TILE;
+        if first_tile == last_tile {
+            if made.is_committed(first_tile) {
+                insert(&mut dirty, from, to);
+            }
+            continue;
+        }
+        for (a, b) in made.committed_runs(first_tile, last_tile + 1) {
+            let (a, b) = ((made.at + a * TILE).max(from), (made.at + b * TILE).min(to));
+            insert(&mut dirty, a, b);
+        }
     }
 }
 
@@ -1320,6 +2329,11 @@ pub(crate) fn due(blocks: &[usize]) {
         if let Some(made) = made {
             mark(made, block * BLOCK, BLOCK);
         }
+        // With the pages at home on the card, `mark` sends nothing: what the
+        // title writes through another view of the page is not in its home
+        // (no copy from title memory here, by design: those stores are to
+        // reach the home by a hook at the writing code, `homes::outside_write`
+        // names the sites). Only the count goes up.
         crate::cardpool::card_written((block * BLOCK) as u64, BLOCK as u64);
     }
     if !stats_on() {
@@ -1351,17 +2365,24 @@ pub(crate) fn due(blocks: &[usize]) {
 /// the mirror's ranges any more, so this is where their due blocks come
 /// from. With `VICTORY_ARENA_COVER_STATS=1` the whole arena.
 pub(crate) fn sweep() {
+    super::homes::written_tick();
     sweep_pool();
     let Some(made) = MADE.get().and_then(Option::as_ref).filter(|_| on()) else {
         return;
     };
-    if stats_on() {
-        crate::watch::arena_sweep(made.at, made.at + made.len);
+    // `VICTORY_ARENA_SYNC_SKIP`: no view covered, no due block noted.
+    if super::sync_skipped() {
         return;
     }
-    for (a, b) in made.committed_runs(0, made.len.div_ceil(TILE)) {
-        crate::watch::arena_sweep(made.at + a * TILE, made.at + b * TILE);
+    let started = std::time::Instant::now();
+    if stats_on() {
+        crate::watch::arena_sweep(made.at, made.at + made.len);
+    } else {
+        for (a, b) in made.committed_runs(0, made.len.div_ceil(TILE)) {
+            crate::watch::arena_sweep(made.at + a * TILE, made.at + b * TILE);
+        }
     }
+    super::homes::in_place_counted(super::homes::IP_SWEEP_US, started.elapsed().as_micros() as u64);
 }
 
 /// The pool's part of [`sweep`]: what the write watch's journal has of the
@@ -2093,6 +3114,15 @@ fn inside(set: &BTreeMap<usize, usize>, at: usize, end: usize) -> Vec<(usize, us
     out
 }
 
+/// Total bytes of `[at, end)` covered by `set`, without allocating.
+fn overlap_bytes(set: &BTreeMap<usize, usize>, at: usize, end: usize) -> usize {
+    set.range(..end)
+        .rev()
+        .take_while(|&(_, &e)| e > at)
+        .map(|(&a, &b)| b.min(end) - a.max(at))
+        .sum()
+}
+
 /// Takes `[a, b)` out of the ranges of `set` (a range over its edges cut).
 fn remove(set: &mut BTreeMap<usize, usize>, a: usize, b: usize) {
     if a >= b {
@@ -2159,6 +3189,14 @@ fn read_title(a: usize, b: usize) -> Box<[u32]> {
     let mut words = vec![0u32; (b - a) / 4].into_boxed_slice();
     crate::host::copy_mapped(words.as_mut_ptr().cast(), a as *const u8, words.len() * 4, false);
     words
+}
+
+/// [`read_title`] into a reused scratch buffer.
+fn read_title_into(buf: &mut Vec<u32>, a: usize, b: usize) {
+    let words = (b - a) / 4;
+    buf.resize(words, 0);
+    buf.fill(0);
+    crate::host::copy_mapped(buf.as_mut_ptr().cast(), a as *const u8, words * 4, false);
 }
 
 /// The title's CPU wrote `[at, end)` of the pool: the parts to send, and of
@@ -2375,26 +3413,75 @@ fn coherent_sweep(made: &Made, blocks: &[(usize, usize)]) {
     // byte runs to send; and joins sent whole ([`Mode::Diff`]).
     let mut diffed: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
     let mut whole: Vec<(usize, usize)> = Vec::new();
+    let mut direct: Vec<DirectWindow> = Vec::new();
+    let mut direct_meta: Vec<(usize, usize, usize, Vec<(usize, usize)>)> = Vec::new();
+    let mut sent_direct = vec![false; blocks.len()];
     // [`narrow_on`]: the blocks seen in conflict, their copy now and runs.
     let mut fresh: BTreeMap<usize, (Box<[u32]>, Vec<(usize, usize)>)> = BTreeMap::new();
     let mut joinable: Vec<(usize, usize)> = Vec::with_capacity(blocks.len());
-    for &(a, b) in blocks {
+    let mut scratch: Vec<u32> = Vec::new();
+    for (block_idx, &(a, b)) in blocks.iter().enumerate() {
         if co.synced_whole(a, b) {
             if quiet > 0 {
                 co.last.insert(a, (b, now));
             }
             if mode == Mode::Diff {
-                let cur = read_title(a, b);
-                read += cur.len() * 4;
+                read_title_into(&mut scratch, a, b);
+                read += scratch.len() * 4;
                 match co.shadows.get_mut(&a) {
                     Some(old) => {
-                        let runs = diff_runs(old, &cur).into_iter().map(|(x, y)| (a + x * 4, a + y * 4)).collect();
-                        *old = cur;
-                        diffed.push((a, runs));
+                        let dword_runs = diff_runs(old, &scratch);
+                        if old.len() == scratch.len() {
+                            for &(x, y) in &dword_runs {
+                                old[x..y].copy_from_slice(&scratch[x..y]);
+                            }
+                        } else {
+                            *old = scratch.as_slice().into();
+                        }
+                        if dword_runs.is_empty() {
+                            sent_direct[block_idx] = true;
+                        } else if a >= made.at
+                            && b <= made.at + made.len
+                            && (a & 3) == 0
+                            && (b & 3) == 0
+                            && (a - made.at) / TILE == (b - 1 - made.at) / TILE
+                            && (a - made.at) / WINDOW == (b - 1 - made.at) / WINDOW
+                            && made.is_committed((a - made.at) / TILE)
+                            && let Some((window, offset)) = made.window_of(a)
+                        {
+                            let win_idx = (a - made.at) / WINDOW;
+                            let dw = match direct.iter_mut().find(|w| w.gpu == window.gpu) {
+                                Some(w) => w,
+                                None => {
+                                    direct.push(DirectWindow {
+                                        buffer: window.buffer.clone(),
+                                        gpu: window.gpu,
+                                        base_addr: made.at + win_idx * WINDOW,
+                                        pairs: Vec::new(),
+                                        blocks: Vec::new(),
+                                    });
+                                    direct.last_mut().expect("just pushed")
+                                }
+                            };
+                            let mut block_bytes = 0usize;
+                            for &(x, y) in &dword_runs {
+                                block_bytes += (y - x) * 4;
+                                let base_off = offset as u32 + (x * 4) as u32;
+                                for (k, &w) in scratch[x..y].iter().enumerate() {
+                                    dw.pairs.push([base_off + (k as u32) * 4, w]);
+                                }
+                            }
+                            dw.blocks.push((a, b - a));
+                            direct_meta.push((a, b, block_bytes, dword_runs));
+                            sent_direct[block_idx] = true;
+                        } else {
+                            let runs = dword_runs.into_iter().map(|(x, y)| (a + x * 4, a + y * 4)).collect();
+                            diffed.push((a, runs));
+                        }
                     }
                     // (None: not met; kept from now on, sent as outside the set.)
                     None => {
-                        co.shadows.insert(a, cur);
+                        co.shadows.insert(a, scratch.as_slice().into());
                     }
                 }
             }
@@ -2409,31 +3496,35 @@ fn coherent_sweep(made: &Made, blocks: &[(usize, usize)]) {
         if co.not_held(a, b).is_empty() || !meets(&GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()), a, b) {
             continue;
         }
-        let cur = read_title(a, b);
-        read += cur.len() * 4;
-        match co.candidates.remove(&a) {
-            Some(old) => {
-                co.candidate_bytes -= old.len() * 4;
-                let runs: Vec<(usize, usize)> = diff_runs(&old, &cur).into_iter().map(|(x, y)| (a + x * 4, a + y * 4)).collect();
-                let conflict = {
-                    let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-                    runs.iter().any(|&(x, y)| meets(&gpu, x, y))
-                };
-                if conflict {
-                    COH[COH_CONFLICTS].fetch_add(1, Relaxed);
-                    joinable.push((a, b));
-                    fresh.insert(a, (cur, runs));
-                } else {
-                    co.candidate_bytes += cur.len() * 4;
-                    co.candidates.insert(a, cur);
+        read_title_into(&mut scratch, a, b);
+        read += scratch.len() * 4;
+        if let Some(old) = co.candidates.get_mut(&a) {
+            let dword_runs = diff_runs(old, &scratch);
+            let conflict = !dword_runs.is_empty() && {
+                let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+                dword_runs.iter().any(|&(x, y)| meets(&gpu, a + x * 4, a + y * 4))
+            };
+            if old.len() == scratch.len() {
+                for &(x, y) in &dword_runs {
+                    old[x..y].copy_from_slice(&scratch[x..y]);
                 }
+            } else {
+                let old_bytes = old.len() * 4;
+                *old = scratch.as_slice().into();
+                co.candidate_bytes = co.candidate_bytes - old_bytes + scratch.len() * 4;
             }
-            None => {
-                if co.candidate_bytes + cur.len() * 4 <= coherent_most() {
-                    co.candidate_bytes += cur.len() * 4;
-                    co.candidates.insert(a, cur);
-                }
+            if conflict
+                && let Some(cur) = co.candidates.remove(&a)
+            {
+                let runs: Vec<(usize, usize)> = dword_runs.into_iter().map(|(x, y)| (a + x * 4, a + y * 4)).collect();
+                co.candidate_bytes -= cur.len() * 4;
+                COH[COH_CONFLICTS].fetch_add(1, Relaxed);
+                joinable.push((a, b));
+                fresh.insert(a, (cur, runs));
             }
+        } else if co.candidate_bytes + scratch.len() * 4 <= coherent_most() {
+            co.candidate_bytes += scratch.len() * 4;
+            co.candidates.insert(a, scratch.as_slice().into());
         }
     }
     let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -2475,35 +3566,66 @@ fn coherent_sweep(made: &Made, blocks: &[(usize, usize)]) {
             co.candidates.insert(x, cur);
         }
     }
-    let sent_here: std::collections::BTreeSet<usize> = diffed.iter().map(|d| d.0).chain(whole.iter().map(|w| w.0)).collect();
+    if !direct_meta.is_empty() {
+        let (mut sent, mut brought, mut count) = (0usize, 0usize, 0usize);
+        {
+            let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+            for (a, b, block_bytes, dword_runs) in &direct_meta {
+                sent += *block_bytes;
+                count += dword_runs.len();
+                if gpu.range(..=*a).next_back().is_some_and(|(_, &end)| end >= *b) {
+                    brought += *block_bytes;
+                } else {
+                    brought += dword_runs.iter().map(|&(x, y)| overlap_bytes(&gpu, a + x * 4, a + y * 4)).sum::<usize>();
+                }
+            }
+        }
+        COH[COH_SENT].fetch_add(sent as u64, Relaxed);
+        COH[COH_BROUGHT].fetch_add(brought as u64, Relaxed);
+        COH[COH_DIFF_RUNS].fetch_add(count as u64, Relaxed);
+    }
+    if !direct.is_empty() {
+        let mut pending = DIRECT_SCATTERS.lock().unwrap_or_else(|e| e.into_inner());
+        for dw in direct {
+            if let Some(existing) = pending.iter_mut().find(|e| e.gpu == dw.gpu) {
+                existing.pairs.extend(dw.pairs);
+                existing.blocks.extend(dw.blocks);
+            } else {
+                pending.push(dw);
+            }
+        }
+    }
     if !diffed.is_empty() || !whole.is_empty() {
         let (mut sent, mut brought, mut count) = (0usize, 0usize, 0usize);
         let mut send: Vec<(usize, usize)> = Vec::new();
         {
             let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
             for (_, runs) in &diffed {
-                brought += runs.iter().flat_map(|&(a, b)| inside(&gpu, a, b)).map(|(a, b)| b - a).sum::<usize>();
+                brought += runs.iter().map(|&(a, b)| overlap_bytes(&gpu, a, b)).sum::<usize>();
                 send.extend(coalesce(runs, DIFF_GAP, &gpu));
             }
             let air = DECLARED_AIR.lock().unwrap_or_else(|e| e.into_inner());
             for &(x, y) in &whole {
                 for (a, b) in outside(&air, x, y) {
-                    brought += inside(&gpu, a, b).iter().map(|(s, e)| e - s).sum::<usize>();
+                    brought += overlap_bytes(&gpu, a, b);
                     send.push((a, b));
                 }
             }
         }
-        for (a, b) in send {
+        for &(a, b) in &send {
             sent += b - a;
             count += 1;
-            mark(made, a, b - a);
         }
+        mark_many(made, &send);
         COH[COH_SENT].fetch_add(sent as u64, Relaxed);
         COH[COH_BROUGHT].fetch_add(brought as u64, Relaxed);
         COH[COH_DIFF_RUNS].fetch_add(count as u64, Relaxed);
     }
-    for &(from, to) in blocks {
-        if !sent_here.contains(&from) {
+    for (block_idx, &(from, to)) in blocks.iter().enumerate() {
+        if !sent_direct[block_idx]
+            && !diffed.iter().any(|d| d.0 == from)
+            && !whole.iter().any(|w| w.0 == from)
+        {
             mark_cpu_in(&co, made, from, to - from);
         }
     }
@@ -3006,14 +4128,42 @@ fn outside(set: &BTreeMap<usize, usize>, at: usize, end: usize) -> Vec<(usize, u
     out
 }
 
-/// The ranges to send, taken (cut at the windows' edges): title address,
-/// bytes, the window's buffer and the offset in it.
-pub(crate) fn take_dirty() -> Vec<(usize, usize, ID3D12Resource, u64)> {
+/// Pre-read `[offset_in_window, dword]` pairs queued directly by `coherent_sweep`
+/// to avoid `DIRTY` BTreeMap churn and redundant `copy_mapped` re-reads.
+struct DirectWindow {
+    buffer: ID3D12Resource,
+    gpu: u64,
+    base_addr: usize,
+    pairs: Vec<[u32; 2]>,
+    blocks: Vec<(usize, usize)>,
+}
+
+static DIRECT_SCATTERS: std::sync::Mutex<Vec<DirectWindow>> = std::sync::Mutex::new(Vec::new());
+
+/// Dirty ranges taken for one submission, with deduplicated window handles.
+pub(crate) struct DirtyBatch {
+    /// Distinct mirror window buffers: `(buffer, gpu_va)`.
+    pub(crate) windows: Vec<(ID3D12Resource, u64)>,
+    /// Ranges cut at window edges: `(title_addr, bytes, window_idx, offset_in_window)`.
+    pub(crate) ranges: Vec<(usize, usize, usize, u64)>,
+    /// Pre-read dword pairs per window: `(window_idx, win_base_title_addr, pairs, block_spans)`.
+    pub(crate) direct_scatters: Vec<(usize, usize, Vec<[u32; 2]>, Vec<(usize, usize)>)>,
+}
+
+/// The ranges to send, taken (cut at the windows' edges): deduplicated windows
+/// plus `(title_addr, bytes, window_idx, offset_in_window)` and pre-read scatter pairs.
+pub(crate) fn take_dirty() -> DirtyBatch {
+    let mut batch = DirtyBatch {
+        windows: Vec::new(),
+        ranges: Vec::new(),
+        direct_scatters: Vec::new(),
+    };
     if !on() && !pool_on() {
-        return Vec::new();
+        return batch;
     }
     let taken = std::mem::take(&mut *DIRTY.lock().unwrap_or_else(|e| e.into_inner()));
-    let mut out = Vec::with_capacity(taken.len());
+    let direct_taken = std::mem::take(&mut *DIRECT_SCATTERS.lock().unwrap_or_else(|e| e.into_inner()));
+    batch.ranges.reserve(taken.len());
     for (mut a, b) in taken {
         let Some(made) = region_of(a) else {
             continue;
@@ -3022,14 +4172,38 @@ pub(crate) fn take_dirty() -> Vec<(usize, usize, ID3D12Resource, u64)> {
         while a < b {
             let end = b.min(made.at + ((a - made.at) / WINDOW + 1) * WINDOW);
             match made.window_of(a) {
-                Some((window, offset)) => out.push((a, end - a, window.buffer.clone(), offset)),
+                Some((window, offset)) => {
+                    let win_idx = match batch.windows.iter().position(|w| w.1 == window.gpu) {
+                        Some(idx) => idx,
+                        None => {
+                            let idx = batch.windows.len();
+                            batch.windows.push((window.buffer.clone(), window.gpu));
+                            idx
+                        }
+                    };
+                    batch.ranges.push((a, end - a, win_idx, offset));
+                }
                 // (Marked only in committed tiles, whose window is made first.)
                 None => tracing::error!(at = format_args!("{a:#x}"), "arena mirror: a range to send in a window without a buffer dropped"),
             }
             a = end;
         }
     }
-    out
+    for dw in direct_taken {
+        if dw.pairs.is_empty() {
+            continue;
+        }
+        let win_idx = match batch.windows.iter().position(|w| w.1 == dw.gpu) {
+            Some(idx) => idx,
+            None => {
+                let idx = batch.windows.len();
+                batch.windows.push((dw.buffer, dw.gpu));
+                idx
+            }
+        };
+        batch.direct_scatters.push((win_idx, dw.base_addr, dw.pairs, dw.blocks));
+    }
+    batch
 }
 
 /// Ranges `(at, len)` a submission could not send ([`Refused::NoUpload`]):
@@ -3039,6 +4213,18 @@ pub(crate) fn again(ranges: &[(usize, usize)]) {
     let mut dirty = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
     for &(at, len) in ranges {
         insert(&mut dirty, at, at + len);
+    }
+}
+
+/// Bytes submissions sent into the arena's mirror (the rest of [`sent`]'s
+/// are the pool's), since the last line.
+static SENT_ARENA: AtomicU64 = AtomicU64::new(0);
+
+/// `bytes` of what a submission sent lay at title address `at`: counted as
+/// the arena's if they lie there.
+pub(crate) fn sent_at(at: usize, bytes: u64) {
+    if MADE.get().and_then(Option::as_ref).is_some_and(|m| (m.at..m.at + m.len).contains(&at)) {
+        SENT_ARENA.fetch_add(bytes, Relaxed);
     }
 }
 
@@ -3053,6 +4239,9 @@ pub(crate) fn sent(ranges: u64, bytes: u64, us: u64) {
 /// The frame line.
 pub(crate) fn line(frames: f64) {
     crate::cardpool::census();
+    super::hooks::line(frames);
+    super::lines::line(frames);
+    super::pagecensus::line();
     if !asked() && !pool_on() {
         return;
     }
@@ -3108,10 +4297,11 @@ pub(crate) fn line(frames: f64) {
     let windows = WINDOWS.load(Relaxed);
     let committed_mb = (HEAPS.lock().unwrap_or_else(|e| e.into_inner()).tiles * TILE as u64) as f64 / f64::from(1 << 20);
     tracing::info!(
-        "mirror (arena VICTORY_ARENA_MIRROR, pool VICTORY_POOL_MIRROR): {committed_mb:.0} MB of tiles in {windows} reserved windows; a frame: {:.1} ranges sent ({:.2} MB, {:.2} ms reading, \
+        "mirror (arena VICTORY_ARENA_MIRROR, pool VICTORY_POOL_MIRROR): {committed_mb:.0} MB of tiles in {windows} reserved windows; a frame: {:.1} ranges sent ({:.2} MB, {:.2} MB of them in the arena, {:.2} ms reading, \
          {:.1} submissions), {:.1} buffers/views and {:.1} textures made over it, {:.1} textures detiled from it, {:.1} tile mappings; refused a frame: [{}]",
         per(sent),
         per(bytes) / 1e6,
+        per(SENT_ARENA.swap(0, Relaxed)) / 1e6,
         per(us) / 1e3,
         per(submissions),
         per(buffers),
@@ -3120,6 +4310,9 @@ pub(crate) fn line(frames: f64) {
         per(mappings),
         refusals.join(", "),
     );
+    if pages() {
+        tracing::info!("mirror{}", super::homes::line(frames));
+    }
     if stats_on() {
         let [blocks, read, committed, rest] = std::array::from_fn(|i| DUE[i].swap(0, Relaxed));
         tracing::info!(
@@ -3131,12 +4324,30 @@ pub(crate) fn line(frames: f64) {
             per(committed),
             per(rest),
         );
+        #[cfg(feature = "diagnostics")]
+        {
+            let [opened, own, changed, uncoverable, remapped, reguarded, still] = crate::watch::due_why().map(per);
+            tracing::info!(
+                "arena due blocks by why, a frame (VICTORY_ARENA_COVER_STATS=1): newly due {opened:.1} by a write opening a guarded                  view of their page, {own:.1} by a write fault at the arena's own address, {changed:.1} because their views changed                  (seen at the cover), {uncoverable:.1} with a view that could not be made read-only, {remapped:.1} remapped (the                  title's mapping calls), {reguarded:.1} guarded again; {still:.1} noted again, a view still open"
+            );
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A deferred remap's tiles: one per 64 KiB from the tile holding the
+    /// range's start, each with the page offset the title shows there.
+    #[test]
+    fn deferred_remaps_name_each_tile_and_its_page() {
+        let at = 0x1_0000_0000;
+        assert_eq!(shown_tiles(at, 0x30000, at, at + 3 * TILE), vec![(at, 0x30000), (at + TILE, 0x40000), (at + 2 * TILE, 0x50000)]);
+        // Clipped to the mirror at its lower end: the pages follow.
+        assert_eq!(shown_tiles(at, 0, at + TILE, at + 2 * TILE), vec![(at + TILE, TILE as u64)]);
+        assert!(shown_tiles(at, 0, at, at).is_empty());
+    }
 
     /// Committed tiles are told apart by what they were taken for, and
     /// texture tiles by whether shaders write them.
